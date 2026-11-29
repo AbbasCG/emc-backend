@@ -201,13 +201,14 @@ class AutomationEngineService
             return;
         }
 
-        \App\Models\Task::create([
+        // No human hands this task over: the request that happened to trigger the rule must not be recorded as its assigner.
+        \App\Services\AssignmentNotifier::actingAs(null, fn () => \App\Models\Task::create([
             'title'       => $this->interpolate($action['title'] ?? 'Auto-created task', $context),
             'description' => $this->interpolate($action['description'] ?? '', $context),
             'assigned_to' => $action['assigned_to'] ?? data_get($context, 'user_id'),
             'status'      => 'open',
             'created_by'  => null,
-        ]);
+        ]));
     }
 
     /** Simple {{variable}} interpolation in strings. */

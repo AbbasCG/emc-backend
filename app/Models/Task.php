@@ -2,12 +2,15 @@
 
 namespace App\Models;
 
+use App\Observers\TaskAssignmentObserver;
+use Illuminate\Database\Eloquent\Attributes\ObservedBy;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 
+#[ObservedBy([TaskAssignmentObserver::class])]
 class Task extends Model
 {
     // Task Scope / Size constants
@@ -53,6 +56,9 @@ class Task extends Model
         'locked_by',
     ];
 
+    /** The assignment round is internal bookkeeping for notifications (TaskAssignmentObserver): never serialised. */
+    protected $hidden = ['assigned_by_id', 'assigned_at'];
+
     protected $casts = [
         'tags'                => 'array',
         'start_date'          => 'date',
@@ -75,6 +81,12 @@ class Task extends Model
     public function section(): BelongsTo
     {
         return $this->belongsTo(DepartmentSection::class, 'section_id');
+    }
+
+    /** Who handed the task to its current assignee in the current round (NULL when unknown). */
+    public function assigner(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'assigned_by_id');
     }
 
     public function assignedTo(): BelongsTo

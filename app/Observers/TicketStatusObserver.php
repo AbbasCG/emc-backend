@@ -31,6 +31,7 @@ use Throwable;
  *   report     (OLD_ISSUE)      any state  -> RESOLVED            => ticket_resolved
  *   suggestion (NEW_SUGGESTION) PENDING_APPROVAL -> ASSIGNED      => suggestion_approved
  *   suggestion (NEW_SUGGESTION) any state  -> RESOLVED            => suggestion_implemented
+ *   any ticket                  any state  -> REJECTED_BY_ADMIN   => ticket_rejected_by_admin (with the reason the head wrote FOR the submitter)
  *
  * For suggestions, ASSIGNED reached from PENDING_APPROVAL is the management
  * approval (TicketController::approve); RESOLVED is "completed / added to the
@@ -66,15 +67,25 @@ class TicketStatusObserver
         $title = (string) $ticket->title;
         $submitterId = $ticket->created_by_id ? (int) $ticket->created_by_id : null;
         $actorId = request()?->user()?->id;
+        // For the rejection: the ticket number, whether it is a suggestion, and the reason written for the submitter.
+        $facts = [
+            'number'     => $ticket->ticket_number ? (string) $ticket->ticket_number : null,
+            'suggestion' => (string) $ticket->ticket_category === 'NEW_SUGGESTION',
+            'reason'     => trim((string) $ticket->admin_rejection_reason) !== '' ? trim((string) $ticket->admin_rejection_reason) : null,
+        ];
 
-        DB::afterCommit(function () use ($kind, $ticketId, $title, $submitterId, $actorId) {
-            $this->notify($kind, $ticketId, $title, $submitterId, $actorId);
+        DB::afterCommit(function () use ($kind, $ticketId, $title, $submitterId, $actorId, $facts) {
+            $this->notify($kind, $ticketId, $title, $submitterId, $actorId, $facts);
         });
     }
 
     private function transitionKind(string $category, string $from, string $to): ?string
     {
         $isSuggestion = $category === 'NEW_SUGGESTION';
+
+        if ($to === 'REJECTED_BY_ADMIN' && $from !== 'REJECTED_BY_ADMIN') {
+            return 'ticket_rejected_by_admin';
+        }
 
         if ($to === 'RESOLVED' && $from !== 'RESOLVED') {
             return $isSuggestion ? 'suggestion_implemented' : 'ticket_resolved';
@@ -87,7 +98,8 @@ class TicketStatusObserver
         return null;
     }
 
-    private function notify(string $kind, int $ticketId, string $title, ?int $submitterId, ?int $actorId): void
+    /** @param array{number: ?string, suggestion: bool, reason: ?string} $facts */
+    private function notify(string $kind, int $ticketId, string $title, ?int $submitterId, ?int $actorId, array $facts = ['number' => null, 'suggestion' => false, 'reason' => null]): void
     {
         // User::find excludes soft-deleted accounts. An anonymous / legacy ticket
         // with no submitter, or a submitter who is gone or deactivated, is
@@ -112,6 +124,7 @@ class TicketStatusObserver
                 'ticket_resolved'        => NotificationService::ticketResolved($submitter->id, $ticketId, $title),
                 'suggestion_approved'    => NotificationService::suggestionApproved($submitter->id, $ticketId, $title),
                 'suggestion_implemented' => NotificationService::suggestionImplemented($submitter->id, $ticketId, $title),
+                'ticket_rejected_by_admin' => NotificationService::ticketRejectedByAdmin($submitter->id, $ticketId, $title, $facts['number'], $facts['suggestion'], $facts['reason'], $actorId !== null ? (int) $actorId : null, ($t = \App\Models\Ticket::find($ticketId)) ? \App\Services\AssignmentNotifier::ticketLink($submitter, $t) : null),
             };
         } catch (Throwable $e) {
             // The status change has already committed; telling the user is

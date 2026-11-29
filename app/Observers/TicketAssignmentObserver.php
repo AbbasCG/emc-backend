@@ -4,6 +4,7 @@ namespace App\Observers;
 
 use App\Models\Ticket;
 use App\Models\User;
+use App\Services\AssignmentNotifier;
 use App\Services\NotificationService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -29,11 +30,16 @@ use Throwable;
  *
  * Skipped quietly: an assignee who is gone or inactive, and someone assigning a
  * ticket to themselves (they already know).
+ *
+ * The assignee's ANSWER (accept / decline) is announced from here too, to whoever assigned the
+ * ticket in the current round (see announceDecision and AssignmentNotifier).
  */
 class TicketAssignmentObserver
 {
     public function updated(Ticket $ticket): void
     {
+        $this->announceDecision($ticket);
+
         if (! $ticket->assigned_to_id) {
             return;
         }
@@ -55,6 +61,24 @@ class TicketAssignmentObserver
 
         $previous = $ticket->getOriginal('assigned_to_id');
         $this->queue($ticket, $previous ? (int) $previous : null);
+    }
+
+    /**
+     * The assignee's ANSWER to an assignment: ASSIGNED -> IN_PROGRESS with accepted_at set (accepted) or ASSIGNED -> REJECTED_BY_ASSIGNEE
+     * (declined) tells whoever assigned the ticket in the current round (AssignmentNotifier). Accepting is not the completion approval
+     * and not the approval of a suggestion: only these two transitions count.
+     */
+    private function announceDecision(Ticket $ticket): void
+    {
+        if (! $ticket->wasChanged('status') || $ticket->getOriginal('status') !== 'ASSIGNED') {
+            return;
+        }
+
+        if ($ticket->status === 'IN_PROGRESS' && $ticket->wasChanged('accepted_at') && $ticket->accepted_at !== null) {
+            AssignmentNotifier::ticketDecided('accepted', $ticket);
+        } elseif ($ticket->status === 'REJECTED_BY_ASSIGNEE') {
+            AssignmentNotifier::ticketDecided('rejected', $ticket);
+        }
     }
 
     private function queue(Ticket $ticket, ?int $previousAssigneeId): void

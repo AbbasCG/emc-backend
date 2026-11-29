@@ -1946,6 +1946,128 @@ class NotificationService
         );
     }
 
+    // ── Assignment decisions: tasks and operations tickets ───────────────────
+    //
+    // In-app only (the bell, the list and the unread counter), no email and no new preference key. AssignmentNotifier / the observers decide
+    // WHO is told and WHEN (after the commit, once per assignment round, never to the person who acted); these only say WHAT. A link is passed
+    // only when the recipient may open the page, and a reason only when they may read it.
+
+    /** A task was handed to $assigneeId (create with an assignee, edit, reassign): the NEW assignee, once per assignment round. */
+    public static function taskAssigned(
+        int $assigneeId,
+        int $taskId,
+        string $taskTitle,
+        string $round,
+        ?int $assignedById = null,
+        ?string $assignerName = null,
+        ?string $url = null,
+        bool $awaitingResponse = true,
+    ): void {
+        $title = self::shortTitle($taskTitle);
+        $by = $assignerName ? "أسند إليك {$assignerName}" : 'أُسندت إليك';
+
+        // «Awaiting your acceptance or decline» is only true while the task really is pending; a task that was born accepted (a meeting
+        // action item, an automation rule) has no accept button, so the notice must not promise one.
+        self::send($assigneeId, 'task_assigned',
+            'أُسندت إليك مهمة',
+            "{$by} المهمة \"{$title}\"".($awaitingResponse ? ' وهي بانتظار قبولك أو اعتذارك.' : '.')
+                .($url ? ' اضغط لمراجعتها.' : ''),
+            self::assignmentExtra('task', $taskId, NotificationIdempotencyKey::fromComponents('task_assigned', [$taskId, $assigneeId, $round]), $url, 'user-check', 'blue', $assignedById)
+        );
+    }
+
+    /** The assignee accepted a task: tell whoever assigned it in this round. */
+    public static function taskAcceptedByAssignee(int $assignerId, int $taskId, string $taskTitle, string $assigneeName, int $assigneeId, string $round, ?string $url = null, ?string $onBehalfBy = null): void
+    {
+        $title = self::shortTitle($taskTitle);
+
+        self::send($assignerId, 'task_accepted',
+            'قبل المكلّف المهمة',
+            $onBehalfBy ? "قبل {$onBehalfBy} نيابةً عن {$assigneeName} استلام المهمة \"{$title}\"." : "قبل {$assigneeName} استلام المهمة \"{$title}\".",
+            self::assignmentExtra('task', $taskId, NotificationIdempotencyKey::fromComponents('task_accepted', [$taskId, $assigneeId, $round]), $url, 'check-circle', 'green', $assigneeId)
+        );
+    }
+
+    /** The assignee declined a task: tell whoever assigned it in this round (the reason only when they may read it). */
+    public static function taskRejectedByAssignee(int $assignerId, int $taskId, string $taskTitle, string $assigneeName, int $assigneeId, string $round, ?string $url = null, ?string $reason = null, ?string $onBehalfBy = null): void
+    {
+        $title = self::shortTitle($taskTitle);
+
+        self::send($assignerId, 'task_rejected',
+            'اعتذر المكلّف عن المهمة',
+            ($onBehalfBy ? "سجّل {$onBehalfBy} اعتذار {$assigneeName} عن استلام المهمة \"{$title}\"." : "اعتذر {$assigneeName} عن استلام المهمة \"{$title}\".")
+                .($reason ? ' السبب: '.mb_strimwidth($reason, 0, 200, '…') : ''),
+            self::assignmentExtra('task', $taskId, NotificationIdempotencyKey::fromComponents('task_rejected', [$taskId, $assigneeId, $round]), $url, 'x-circle', 'amber', $assigneeId)
+        );
+    }
+
+    /** The assignee accepted an operations ticket: tell whoever assigned it in this round. */
+    public static function ticketAcceptedByAssignee(int $assignerId, int $ticketId, string $ticketTitle, ?string $ticketNumber, string $assigneeName, int $assigneeId, string $round, ?string $url = null, ?string $onBehalfBy = null): void
+    {
+        $title = self::shortTitle($ticketTitle);
+        $label = $ticketNumber ? "التذكرة {$ticketNumber} \"{$title}\"" : "التذكرة \"{$title}\"";
+
+        self::send($assignerId, 'ticket_accepted',
+            'قبل المكلّف التذكرة',
+            $onBehalfBy ? "قبل {$onBehalfBy} نيابةً عن {$assigneeName} استلام {$label} وبدأ العمل عليها." : "قبل {$assigneeName} استلام {$label} وبدأ العمل عليها.",
+            self::assignmentExtra('ticket', $ticketId, NotificationIdempotencyKey::fromComponents('ticket_accepted', [$ticketId, $assigneeId, $round]), $url, 'check-circle', 'green', $assigneeId)
+        );
+    }
+
+    /** The assignee declined an operations ticket: tell whoever assigned it in this round (the reason only when they may read it). */
+    public static function ticketRejectedByAssignee(int $assignerId, int $ticketId, string $ticketTitle, ?string $ticketNumber, string $assigneeName, int $assigneeId, string $round, ?string $url = null, ?string $reason = null, ?string $onBehalfBy = null): void
+    {
+        $title = self::shortTitle($ticketTitle);
+        $label = $ticketNumber ? "التذكرة {$ticketNumber} \"{$title}\"" : "التذكرة \"{$title}\"";
+
+        self::send($assignerId, 'ticket_rejected_by_assignee',
+            'اعتذر المكلّف عن التذكرة',
+            ($onBehalfBy ? "سجّل {$onBehalfBy} اعتذار {$assigneeName} عن استلام {$label} وهي بانتظار إعادة توجيهها." : "اعتذر {$assigneeName} عن استلام {$label} وهي بانتظار إعادة توجيهها.")
+                .($reason ? ' السبب: '.mb_strimwidth($reason, 0, 200, '…') : ''),
+            self::assignmentExtra('ticket', $ticketId, NotificationIdempotencyKey::fromComponents('ticket_rejected_by_assignee', [$ticketId, $assigneeId, $round]), $url, 'x-circle', 'amber', $assigneeId)
+        );
+    }
+
+    /**
+     * Management rejected a ticket: tell its submitter. The reason is the one the department head writes FOR the submitter (the reporter's own
+     * view of the ticket shows it), so it is included.
+     */
+    public static function ticketRejectedByAdmin(int $submitterId, int $ticketId, string $ticketTitle, ?string $ticketNumber, bool $isSuggestion, ?string $reason = null, ?int $rejectedById = null, ?string $url = null): void
+    {
+        $title = self::shortTitle($ticketTitle);
+        $noun = $isSuggestion ? 'المقترح' : 'التذكرة';
+        $label = $ticketNumber ? "{$noun} {$ticketNumber} \"{$title}\"" : "{$noun} \"{$title}\"";
+
+        self::send($submitterId, 'ticket_rejected_by_admin',
+            $isSuggestion ? 'رُفض مقترحك' : 'رُفضت تذكرتك',
+            "رفضت الإدارة {$label}."
+                .($reason ? ' السبب: '.mb_strimwidth($reason, 0, 200, '…') : '')
+                .($url ? ' اضغط لمراجعتها.' : ''),
+            self::assignmentExtra('ticket', $ticketId,
+                // Class A — a ticket is rejected by management once (REJECTED_BY_ADMIN is final); the key is stable per ticket.
+                NotificationIdempotencyKey::forEntity('ticket_rejected_by_admin', $ticketId),
+                $url, 'x-circle', 'red', $rejectedById)
+        );
+    }
+
+    /** The shared `extra` of the assignment notifications; `action_url` only when the recipient may open the page. */
+    private static function assignmentExtra(string $entityType, int $entityId, string $key, ?string $url, string $icon, string $color, ?int $createdBy): array
+    {
+        $extra = [
+            'entity_type'     => $entityType,
+            'entity_id'       => $entityId,
+            'idempotency_key' => $key,
+            'icon'            => $icon,
+            'color'           => $color,
+            'created_by'      => $createdBy,
+        ];
+        if ($url !== null) {
+            $extra['action_url'] = $url;
+        }
+
+        return $extra;
+    }
+
     /**
      * A support ticket was assigned to $assigneeId (SupportTicketController::assign / updateStatus).
      * The in-app row keeps the original wording, type and link; the email is new and starts off

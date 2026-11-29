@@ -4,6 +4,7 @@ namespace App\AI\Tools;
 
 use App\Models\Task;
 use App\Models\User;
+use App\Services\AssignmentNotifier;
 use App\Services\TaskWorkflowService;
 use App\Services\TaskWriteAccess;
 
@@ -79,7 +80,8 @@ class CreateTaskTool implements AiToolInterface
         // Same acceptance rule as TaskController::store: someone else's assignment waits for them, the creator's own is accepted.
         $pending = $assignee !== null && $assignee !== (int) $user->id;
 
-        $task = Task::create([
+        // The assistant runs in a queue worker (no request user): the assigner is the person it acts for.
+        $task = AssignmentNotifier::actingAs((int) $user->id, fn () => Task::create([
             'title'             => $args['title'],
             'description'       => $args['description'] ?? null,
             'assigned_to'       => $assignee,
@@ -90,7 +92,7 @@ class CreateTaskTool implements AiToolInterface
             'created_by'        => $user->id,
             'acceptance_status' => $pending ? Task::ACCEPTANCE_PENDING : Task::ACCEPTANCE_ACCEPTED,
             'accepted_at'       => $pending ? null : now(),
-        ]);
+        ]));
 
         return [
             'task_id' => $task->id,
