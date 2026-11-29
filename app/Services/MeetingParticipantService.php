@@ -195,14 +195,19 @@ class MeetingParticipantService
     private function composition(array $ids): array
     {
         $ids = array_values(array_unique(array_map('intval', $ids)));
-        $rows = $ids === [] ? collect() : User::query()->whereIn('id', $ids)->get(['id', 'is_active', 'role']);
+        // One aggregate over the same predicates the pool uses (inactive, or an LMS-only student), never a hydrated model per person.
+        $row = $ids === [] ? null : User::query()->whereIn('id', $ids)->selectRaw(
+            'COUNT(*) AS existing, SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS inactive, SUM(CASE WHEN is_active = 1 AND role = ? THEN 1 ELSE 0 END) AS students',
+            ['student']
+        )->first();
 
-        $inactive = $rows->where('is_active', false)->count();
-        $students = $rows->where('is_active', true)->where('role', 'student')->count();
+        $existing = (int) ($row->existing ?? 0);
+        $inactive = (int) ($row->inactive ?? 0);
+        $students = (int) ($row->students ?? 0);
 
         return [
             'audience_total' => count($ids),
-            'eligible'       => $rows->count() - $inactive - $students,
+            'eligible'       => $existing - $inactive - $students,
             'inactive'       => $inactive,
             'students'       => $students,
         ];

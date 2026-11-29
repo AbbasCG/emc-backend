@@ -479,7 +479,7 @@ class MeetingParticipationTest extends TestCase
 
     public function test_a_department_of_fifty_volunteers_is_listed_in_full_for_scheduling_and_for_the_report(): void
     {
-        $people = $this->fiftyMembers();
+        $this->fiftyMembers();
         $m = $this->meeting($this->deptA);
 
         $scheduling = $this->as($this->admin)->getJson("/api/department/meeting-participants?department_id={$this->deptA->id}")->assertOk();
@@ -493,7 +493,6 @@ class MeetingParticipationTest extends TestCase
             $this->assertSame(53, $res->json('meta.eligible'));
             $this->assertSame(53, $res->json('meta.audience_total'));
         }
-        $this->assertCount(50, $people);
     }
 
     public function test_people_the_rules_leave_out_are_counted_so_the_gap_can_be_explained(): void
@@ -542,6 +541,21 @@ class MeetingParticipationTest extends TestCase
         $this->assertSame('explicit', $res->json('audience'));
         $this->assertCount(2, $res->json('data'));
         $this->assertSame(['audience_total' => 3, 'eligible' => 2, 'inactive' => 1, 'students' => 0], $res->json('meta'));
+    }
+
+    public function test_a_leaders_counts_leave_out_other_departments_inactive_people_and_a_meeting_with_no_department_uses_the_scope(): void
+    {
+        $this->user('volunteer', 'موقوف الشراكات', ['is_active' => false])->departments()->attach($this->deptB->id);
+        $this->user('volunteer', 'موقوف البرامج', ['is_active' => false])->departments()->attach($this->deptA->id);
+
+        $this->assertSame(1, $this->as($this->leaderA)->getJson('/api/department/meeting-participants')->assertOk()->json('meta.inactive'), 'only the inactive account inside the leader own scope');
+        $this->assertSame(2, $this->as($this->admin)->getJson('/api/department/meeting-participants')->assertOk()->json('meta.inactive'));
+
+        // a meeting with no department and no invitees falls back to the same scope
+        $general = $this->meeting(null, ['type' => 'general']);
+        $res = $this->as($this->admin)->getJson("/api/department/meetings/{$general->id}/participants")->assertOk();
+        $this->assertSame('general', $res->json('audience'));
+        $this->assertSame(2, $res->json('meta.inactive'));
     }
 
     public function test_the_forty_first_and_the_last_member_can_be_invited_and_have_their_attendance_recorded(): void
