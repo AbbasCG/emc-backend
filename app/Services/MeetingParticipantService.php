@@ -57,11 +57,43 @@ class MeetingParticipantService
     /** EMC members inside the viewer's scope, for a meeting with no department. */
     public function candidatesForViewerScope(User $viewer): Collection
     {
+        $firstDept = $this->scopeMembership($viewer);
+        if ($firstDept === []) {
+            return collect();
+        }
+
+        $deptNames = Department::query()->get(['id', 'name', 'name_ar'])
+            ->mapWithKeys(fn ($d) => [(int) $d->id => $d->name_ar ?: $d->name]);
+
+        return User::query()
+            ->whereIn('id', array_keys($firstDept))
+            ->where('is_active', true)
+            ->where('role', '!=', 'student')
+            ->orderBy('name')
+            ->get(['id', 'name', 'role'])
+            ->map(fn (User $u) => [
+                'id'         => (int) $u->id,
+                'name'       => (string) $u->name,
+                'role'       => $u->role,
+                'role_title' => null,
+                'department' => isset($firstDept[$u->id]) ? ($deptNames[$firstDept[$u->id]] ?? null) : null,
+            ])
+            ->values();
+    }
+
+    /**
+     * Every user who belongs to a department inside the viewer's scope, BEFORE the eligibility rules (active account, not an LMS-only
+     * student): user id => the first department found for them. The scope is the viewer's own (all departments for a global viewer).
+     *
+     * @return array<int, int>
+     */
+    private function scopeMembership(User $viewer): array
+    {
         $scopeAll = $this->departments->isGlobal($viewer) || $this->departments->isReadOnlyGlobal($viewer);
         $deptIds = $scopeAll ? null : $this->departments->getAccessibleDepartmentIds($viewer)->all();
 
         if ($deptIds !== null && $deptIds === []) {
-            return collect();
+            return [];
         }
 
         $pairs = collect();
@@ -93,27 +125,7 @@ class MeetingParticipantService
             $firstDept[(int) $pair->user_id] ??= (int) $pair->department_id;
         }
 
-        $deptNames = Department::query()->get(['id', 'name', 'name_ar'])
-            ->mapWithKeys(fn ($d) => [(int) $d->id => $d->name_ar ?: $d->name]);
-
-        if ($firstDept === []) {
-            return collect();
-        }
-
-        return User::query()
-            ->whereIn('id', array_keys($firstDept))
-            ->where('is_active', true)
-            ->where('role', '!=', 'student')
-            ->orderBy('name')
-            ->get(['id', 'name', 'role'])
-            ->map(fn (User $u) => [
-                'id'         => (int) $u->id,
-                'name'       => (string) $u->name,
-                'role'       => $u->role,
-                'role_title' => null,
-                'department' => isset($firstDept[$u->id]) ? ($deptNames[$firstDept[$u->id]] ?? null) : null,
-            ])
-            ->values();
+        return $firstDept;
     }
 
     /** The pool for SCHEDULING: a department's roster, or the viewer's scope when none is chosen. */
@@ -143,6 +155,57 @@ class MeetingParticipantService
         }
 
         return $this->candidatesForScheduling($viewer, $meeting->department_id !== null ? (int) $meeting->department_id : null);
+    }
+
+    /**
+     * HOW the pool was formed, as numbers only: how many people belong to the audience, how many of them the eligibility rules let
+     * through, and why the others were left out. It exists so a person looking at "40" can see that 10 more belong to the department
+     * but cannot be invited (inactive account, or an LMS-only student account), instead of guessing that the list was cut short.
+     * It counts exactly the people the pool itself was drawn from (never other departments), so it reveals nothing the viewer
+     * could not already reach.
+     *
+     * @return array{audience_total: int, eligible: int, inactive: int, students: int}
+     */
+    public function compositionForScheduling(User $viewer, ?int $departmentId): array
+    {
+        if ($departmentId !== null) {
+            $department = Department::query()->find($departmentId);
+            $ids = $department ? array_map(fn (array $m) => (int) $m['id'], $this->roster->members($department)) : [];
+
+            return $this->composition($ids);
+        }
+
+        return $this->composition(array_keys($this->scopeMembership($viewer)));
+    }
+
+    /** @return array{audience_total: int, eligible: int, inactive: int, students: int} */
+    public function compositionForMeeting(Meeting $meeting, User $viewer): array
+    {
+        if ($meeting->hasExplicitAudience()) {
+            return $this->composition($meeting->participants()->where('source', MeetingParticipant::SOURCE_INVITED)->pluck('user_id')->all());
+        }
+
+        return $this->compositionForScheduling($viewer, $meeting->department_id !== null ? (int) $meeting->department_id : null);
+    }
+
+    /**
+     * @param  array<int, int|string>  $ids
+     * @return array{audience_total: int, eligible: int, inactive: int, students: int}
+     */
+    private function composition(array $ids): array
+    {
+        $ids = array_values(array_unique(array_map('intval', $ids)));
+        $rows = $ids === [] ? collect() : User::query()->whereIn('id', $ids)->get(['id', 'is_active', 'role']);
+
+        $inactive = $rows->where('is_active', false)->count();
+        $students = $rows->where('is_active', true)->where('role', 'student')->count();
+
+        return [
+            'audience_total' => count($ids),
+            'eligible'       => $rows->count() - $inactive - $students,
+            'inactive'       => $inactive,
+            'students'       => $students,
+        ];
     }
 
     /** @return array<int, true> keyed by user id */

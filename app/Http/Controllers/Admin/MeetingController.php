@@ -447,6 +447,7 @@ class MeetingController extends Controller
         return response()->json([
             'success' => true,
             'data'    => $this->participants->candidatesForScheduling($user, $departmentId)->all(),
+            'meta'    => $this->participants->compositionForScheduling($user, $departmentId),
         ]);
     }
 
@@ -477,6 +478,7 @@ class MeetingController extends Controller
         return response()->json([
             'success'  => true,
             'data'     => $pool,
+            'meta'     => $this->participants->compositionForMeeting($meeting, $user),
             'audience' => $meeting->hasExplicitAudience() ? 'explicit' : ($meeting->department_id !== null ? 'department' : 'general'),
         ]);
     }
