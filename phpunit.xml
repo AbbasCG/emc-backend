@@ -36,5 +36,8 @@
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
+        <env name="LIFEOS_INTEGRATION_ENABLED" value="false" force="true"/>
+        <env name="LIFEOS_ALLOWED_USER_IDS" value="" force="true"/>
+        <env name="LIFEOS_ALLOWED_HOSTS" value="life.softbuild.nl" force="true"/>
     </php>
 </phpunit>

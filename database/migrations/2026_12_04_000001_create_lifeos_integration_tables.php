@@ -54,7 +54,7 @@ return new class extends Migration
             $table->engine = 'InnoDB';
             $table->id();
             $table->foreignId('user_id')->constrained('users')->cascadeOnDelete();
-            $table->string('account_key', 64)->default('default');
+            $this->asciiBin($table->string('account_key', 64)->default('default'));
             $table->string('lifeos_host', 253);
             $this->asciiBin($table->char('public_id', 36));
             // HMAC secret. Encrypted at rest (APP_KEY); wiped (NULL) on disconnect.
@@ -88,7 +88,7 @@ return new class extends Migration
             $table->unique(['user_id', 'account_key', 'live_marker'], 'lifeos_conn_one_live_per_account');
             $table->index('owner_ref', 'lifeos_conn_owner_ref_idx');
             $table->index(['status', 'circuit_state'], 'lifeos_conn_status_circuit_idx');
-            $table->index('public_id', 'lifeos_conn_public_id_idx');
+            $table->unique(['public_id', 'live_marker'], 'lifeos_conn_one_live_public_id');
         });
 
         Schema::create('lifeos_ticket_states', function (Blueprint $table) {
@@ -173,6 +173,8 @@ return new class extends Migration
             $table->timestamps();
 
             $table->unique(['connection_id', 'ticket_id'], 'lifeos_stream_conn_ticket_unique');
+            // Target of the outbox composite FK: an outbox row can only name its own stream's connection and ticket.
+            $table->unique(['id', 'connection_id', 'ticket_id'], 'lifeos_stream_identity_unique');
             $table->index(['ticket_id'], 'lifeos_stream_ticket_idx');
             $table->index(['lease_until'], 'lifeos_stream_lease_idx');
             $table->index(['next_due_at'], 'lifeos_stream_due_idx');
@@ -182,7 +184,7 @@ return new class extends Migration
         Schema::create('lifeos_outbox', function (Blueprint $table) {
             $table->engine = 'InnoDB';
             $table->id();
-            $table->foreignId('stream_id')->constrained('lifeos_delivery_streams')->cascadeOnDelete();
+            $table->unsignedBigInteger('stream_id');
             $table->foreignId('connection_id')->constrained('lifeos_connections')->cascadeOnDelete();
             // Generation of the connection when the row was written; a worker sends only if it
             // still equals lifeos_connections.generation.
@@ -226,6 +228,11 @@ return new class extends Migration
             $table->timestamp('body_purged_at')->nullable();
             $table->timestamps();
 
+            // (stream_id, connection_id, ticket_id) must be the stream's own triple, so a row can never be
+            // signed for, or sent to, a connection other than its stream's.
+            $table->foreign(['stream_id', 'connection_id', 'ticket_id'], 'lifeos_outbox_stream_identity_fk')
+                ->references(['id', 'connection_id', 'ticket_id'])->on('lifeos_delivery_streams')->cascadeOnDelete();
+
             $table->unique('event_id', 'lifeos_outbox_event_id_unique');
             $table->unique(['stream_id', 'version'], 'lifeos_outbox_stream_version_unique');
             $table->index(['status', 'next_attempt_at'], 'lifeos_outbox_due_idx');
@@ -237,7 +244,14 @@ return new class extends Migration
         });
 
         if (DB::getDriverName() === 'mysql') {
-            $this->addMysqlChecks();
+            try {
+                $this->addMysqlChecks();
+            } catch (Throwable $e) {
+                // MySQL DDL is not transactional: undo the tables so a re-run starts clean.
+                $this->down();
+
+                throw $e;
+            }
         }
     }
 
@@ -275,6 +289,8 @@ return new class extends Migration
                 'lifeos_conn_owner_ref_chk' => "owner_ref IS NULL OR REGEXP_LIKE(owner_ref, '^own_[a-z2-7]{26}$', 'c')",
                 'lifeos_conn_public_id_chk' => "REGEXP_LIKE(public_id, '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', 'c')",
                 'lifeos_conn_disconnected_chk' => "status <> 'disconnected' OR (disconnected_at IS NOT NULL AND secret_encrypted IS NULL)",
+                'lifeos_conn_account_key_chk' => "REGEXP_LIKE(account_key, '^[a-z0-9_-]{1,64}$', 'c')",
+                'lifeos_conn_host_chk' => "REGEXP_LIKE(lifeos_host, '^[a-z0-9.-]{1,253}$', 'c')",
                 'lifeos_conn_active_chk' => "status <> 'active' OR (secret_encrypted IS NOT NULL AND owner_ref IS NOT NULL AND verified_at IS NOT NULL)",
             ],
             'lifeos_ticket_states' => [
@@ -308,6 +324,8 @@ return new class extends Migration
                 'lifeos_outbox_claim_pair_chk' => '(claim_token IS NULL) = (claimed_until IS NULL)',
                 'lifeos_outbox_sending_chk' => "status <> 'sending' OR claim_token IS NOT NULL",
                 'lifeos_outbox_hashes_chk' => "REGEXP_LIKE(body_sha256, '^[0-9a-f]{64}$', 'c') AND REGEXP_LIKE(content_sha256, '^[0-9a-f]{64}$', 'c')",
+                'lifeos_outbox_body_purge_chk' => '(body_encrypted IS NULL) = (body_purged_at IS NOT NULL)',
+                'lifeos_outbox_body_present_chk' => "status NOT IN ('pending','sending','retry_wait') OR body_encrypted IS NOT NULL",
                 'lifeos_outbox_applied_chk' => "applied_version IS NULL OR applied_version BETWEEN 1 AND {$max}",
             ],
         ];

@@ -16,9 +16,12 @@ class AssignmentCycle extends Model
 {
     protected $table = 'lifeos_assignment_cycles';
 
+    /**
+     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
+     * explicit integration code (forceFill / atomic updates), never from request input.
+     */
     protected $fillable = [
-        'ticket_id', 'cycle_number', 'assignment_id', 'assignee_user_id',
-        'started_at', 'started_version', 'ended_at', 'ended_version', 'end_reason',
+        'started_at', 'ended_at', 'end_reason',
     ];
 
     protected function casts(): array

@@ -43,7 +43,7 @@ class LifeOsMigrationTest extends TestCase
         if (DB::getDriverName() === 'mysql') {
             $checks = DB::table('information_schema.CHECK_CONSTRAINTS')
                 ->where('CONSTRAINT_SCHEMA', DB::getDatabaseName())->where('CONSTRAINT_NAME', 'like', 'lifeos\_%')->count();
-            $this->assertSame(33, $checks);
+            $this->assertSame(37, $checks);
         }
     }
 }

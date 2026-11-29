@@ -19,12 +19,12 @@ class Connection extends Model
 {
     protected $table = 'lifeos_connections';
 
+    /**
+     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
+     * explicit integration code (forceFill / atomic updates), never from request input.
+     */
     protected $fillable = [
-        'user_id', 'account_key', 'lifeos_host', 'public_id', 'secret_encrypted', 'owner_ref',
-        'status', 'generation', 'title_mode', 'schema_version',
-        'circuit_state', 'consecutive_failures', 'circuit_opened_at', 'circuit_retry_at',
-        'last_failure_at', 'last_error_code',
-        'verified_at', 'last_ping_at', 'initial_sync_completed_at', 'disconnected_at', 'disconnect_reason',
+        'account_key', 'lifeos_host', 'public_id', 'title_mode', 'schema_version', 'circuit_state', 'consecutive_failures', 'circuit_opened_at', 'circuit_retry_at', 'last_failure_at', 'last_error_code', 'last_ping_at', 'initial_sync_completed_at', 'disconnect_reason',
     ];
 
     protected $hidden = ['secret_encrypted'];

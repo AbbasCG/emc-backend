@@ -32,12 +32,13 @@ class LifeOsMysqlSchemaTest extends TestCase
         }
     }
 
-    private function assertRejected(callable $write, string $why): void
+    /** 3819 = CHECK constraint violated, 1452 = foreign key violated, 1062 = duplicate key. */
+    private function assertRejected(callable $write, string $why, int $code = 3819): void
     {
         try {
             DB::transaction(fn () => $write());
         } catch (QueryException $e) {
-            $this->assertContains((int) ($e->errorInfo[1] ?? 0), [1062, 3819, 1452], "{$why}: ".$e->getMessage());
+            $this->assertSame($code, (int) ($e->errorInfo[1] ?? 0), "{$why}: ".$e->getMessage());
 
             return;
         }
@@ -83,7 +84,7 @@ class LifeOsMysqlSchemaTest extends TestCase
 
         $checks = DB::table('information_schema.CHECK_CONSTRAINTS')
             ->where('CONSTRAINT_SCHEMA', DB::getDatabaseName())->where('CONSTRAINT_NAME', 'like', 'lifeos\_%')->count();
-        $this->assertSame(33, $checks);
+        $this->assertSame(37, $checks);
     }
 
     public function test_version_bounds_are_enforced(): void
@@ -146,12 +147,41 @@ class LifeOsMysqlSchemaTest extends TestCase
         $this->assertRejected(fn () => $chain['state']->fresh()->update(['sync_required' => true]), 'sync_required without timestamp');
     }
 
+    public function test_outbox_row_must_match_its_stream_and_body_rules(): void
+    {
+        $chain = $this->seedFullChain();
+        $other = $this->lifeosConnection(User::factory()->create(), ['owner_ref' => 'own_cccccccccccccccccccccccccc']);
+        $otherTicket = $this->lifeosTicket();
+
+        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['connection_id' => $other->id]), 'stream of another connection', 1452);
+        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['ticket_id' => $otherTicket->id]), 'stream of another ticket', 1452);
+        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['body_encrypted' => null]), 'pending row without body');
+        $this->assertRejected(fn () => $chain['event']->fresh()->forceFill(['body_purged_at' => now()])->save(), 'purged flag with body kept');
+        $chain['event']->fresh()->forceFill(['status' => 'confirmed', 'confirmed_at' => now(), 'body_encrypted' => null, 'body_purged_at' => now()])->save();
+        $this->assertNull(DB::table('lifeos_outbox')->value('body_encrypted'));
+    }
+
+    public function test_connection_key_formats_and_live_public_id_are_enforced(): void
+    {
+        $chain = $this->seedFullChain();
+        $user = User::factory()->create();
+
+        $this->assertRejected(fn () => $this->lifeosConnection($user, ['account_key' => 'Work']), 'uppercase account_key');
+        $this->assertRejected(fn () => $this->lifeosConnection($user, ['account_key' => 'work ']), 'account_key with space');
+        $this->assertRejected(fn () => $this->lifeosConnection($user, ['lifeos_host' => 'Life.softbuild.nl']), 'uppercase host');
+        $this->assertRejected(fn () => $this->lifeosConnection($user, ['public_id' => $chain['connection']->public_id]), 'live public_id reused', 1062);
+
+        // Distinct-case account keys cannot exist, so "work" is its own identity.
+        $this->lifeosConnection($user, ['account_key' => 'work']);
+        $this->assertSame(1, DB::table('lifeos_connections')->where('user_id', $user->id)->count());
+    }
+
     public function test_foreign_keys_reject_orphans(): void
     {
         $chain = $this->seedFullChain();
 
-        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['connection_id' => 999999]), 'unknown connection');
-        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['stream_id' => 999999]), 'unknown stream');
-        $this->assertRejected(fn () => DB::table('lifeos_ticket_states')->insert(['ticket_id' => 999999, 'version' => 0, 'last_cycle_number' => 0, 'sync_required' => 0]), 'unknown ticket');
+        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['connection_id' => 999999]), 'unknown connection', 1452);
+        $this->assertRejected(fn () => $this->lifeosOutbox($chain['stream'], 2, ['stream_id' => 999999]), 'unknown stream', 1452);
+        $this->assertRejected(fn () => DB::table('lifeos_ticket_states')->insert(['ticket_id' => 999999, 'version' => 0, 'last_cycle_number' => 0, 'sync_required' => 0]), 'unknown ticket', 1452);
     }
 }

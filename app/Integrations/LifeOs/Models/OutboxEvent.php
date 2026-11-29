@@ -18,14 +18,12 @@ class OutboxEvent extends Model
 {
     protected $table = 'lifeos_outbox';
 
+    /**
+     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
+     * explicit integration code (forceFill / atomic updates), never from request input.
+     */
     protected $fillable = [
-        'stream_id', 'connection_id', 'connection_generation', 'ticket_id', 'assignment_cycle_id',
-        'event_id', 'version', 'event_type', 'assignment_status', 'reason', 'origin',
-        'body_encrypted', 'body_sha256', 'body_bytes', 'content_sha256',
-        'status', 'attempts', 'next_attempt_at', 'first_attempt_at', 'last_attempt_at',
-        'claim_token', 'claimed_until', 'last_http_status', 'error_code', 'applied_version',
-        'accepted_at', 'confirmed_at', 'next_status_check_at', 'dead_at', 'superseded_at',
-        'abandoned_at', 'body_purged_at',
+        'event_type', 'assignment_status', 'reason', 'origin', 'attempts', 'next_attempt_at', 'first_attempt_at', 'last_attempt_at', 'last_http_status', 'error_code', 'accepted_at', 'confirmed_at', 'next_status_check_at', 'dead_at', 'superseded_at', 'abandoned_at', 'body_purged_at',
     ];
 
     protected $hidden = ['body_encrypted', 'claim_token'];
@@ -70,7 +68,7 @@ class OutboxEvent extends Model
         return $this->belongsTo(DeliveryStream::class, 'stream_id');
     }
 
-    public function connection(): BelongsTo
+    public function lifeosConnection(): BelongsTo
     {
         return $this->belongsTo(Connection::class, 'connection_id');
     }

@@ -11,6 +11,7 @@ use App\Integrations\LifeOs\Models\DeliveryStream;
 use App\Integrations\LifeOs\Models\OutboxEvent;
 use App\Integrations\LifeOs\Models\TicketState;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
@@ -140,6 +141,29 @@ class LifeOsFoundationTest extends TestCase
         $this->assertArrayNotHasKey('lease_token', $chain['stream']->fresh()->toArray());
     }
 
+    public function test_control_fields_are_not_mass_assignable(): void
+    {
+        Model::reguard();
+        $connection = new Connection;
+        $connection->fill([
+            'user_id' => 5, 'generation' => 9, 'secret_encrypted' => 'x', 'status' => 'active',
+            'owner_ref' => self::OWNER_REF, 'title_mode' => 'generic',
+        ]);
+
+        $this->assertNull($connection->getAttributes()['user_id'] ?? null);
+        $this->assertSame(1, $connection->generation);
+        $this->assertNull($connection->getAttributes()['secret_encrypted'] ?? null);
+        $this->assertSame(ConnectionStatus::Pending, $connection->status);
+        $this->assertSame('generic', $connection->title_mode->value);
+
+        $event = (new OutboxEvent)->fill(['version' => 7, 'event_id' => 'e', 'claim_token' => 't', 'connection_generation' => 3, 'body_encrypted' => 'b']);
+        $this->assertSame([], array_intersect(array_keys($event->getAttributes()), ['version', 'event_id', 'claim_token', 'connection_generation', 'body_encrypted']));
+
+        $stream = (new DeliveryStream)->fill(['required_version' => 9, 'confirmed_version' => 9, 'lease_token' => 'x', 'connection_id' => 1]);
+        $this->assertSame(0, $stream->required_version);
+        $this->assertNull($stream->getAttributes()['lease_token'] ?? null);
+    }
+
     // ── connection identity ────────────────────────────────────────────────
 
     public function test_connection_stores_generation_owner_ref_and_defaults(): void
@@ -267,10 +291,10 @@ class LifeOsFoundationTest extends TestCase
         $event = OutboxEvent::first();
 
         $this->assertTrue($event->stream->is($chain['stream']));
-        $this->assertTrue($event->connection->is($chain['connection']));
+        $this->assertTrue($event->lifeosConnection->is($chain['connection']));
         $this->assertTrue($event->cycle->is($chain['cycle']));
         $this->assertTrue($event->ticket->is($chain['ticket']));
-        $this->assertTrue($chain['stream']->connection->user->is($chain['assignee']));
+        $this->assertTrue($chain['stream']->lifeosConnection->user->is($chain['assignee']));
         $this->assertTrue($chain['cycle']->assignee->is($chain['assignee']));
         $this->assertCount(1, $chain['connection']->streams);
         $this->assertCount(1, $chain['state']->cycles);
@@ -327,10 +351,11 @@ class LifeOsFoundationTest extends TestCase
     public function test_ticket_lifecycle_writes_nothing_and_sends_nothing(): void
     {
         Http::preventStrayRequests();
-        config(['lifeos.enabled' => true]);
 
         $ticket = $this->lifeosTicket();
         $assignee = User::factory()->create();
+        // Fully enabled for everyone involved: a future capture hook would have to fire here.
+        config(['lifeos.enabled' => true, 'lifeos.allowed_user_ids' => [$assignee->id, $ticket->created_by_id]]);
         $ticket->update(['assigned_to_id' => $assignee->id, 'status' => 'ASSIGNED']);
         $ticket->update(['status' => 'IN_PROGRESS', 'accepted_at' => now()]);
         $ticket->update(['status' => 'RESOLVED', 'resolved_at' => now()]);

@@ -10,11 +10,23 @@ use App\Integrations\LifeOs\Models\TicketState;
 use App\Models\Department;
 use App\Models\Ticket;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 
 trait BuildsLifeOsFixtures
 {
     protected const OWNER_REF = 'own_abcdefghijklmnopqrstuvwxyz';
+
+    /** Fixtures write control fields directly (they are not mass-assignable in app code). */
+    protected function setUpBuildsLifeOsFixtures(): void
+    {
+        Model::unguard();
+    }
+
+    protected function tearDownBuildsLifeOsFixtures(): void
+    {
+        Model::reguard();
+    }
 
     protected function lifeosTicket(array $over = []): Ticket
     {

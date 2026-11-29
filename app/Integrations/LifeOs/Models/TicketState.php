@@ -18,8 +18,11 @@ class TicketState extends Model
 
     protected $table = 'lifeos_ticket_states';
 
+    /**
+     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
+     * explicit integration code (forceFill / atomic updates), never from request input.
+     */
     protected $fillable = [
-        'ticket_id', 'version', 'last_cycle_number', 'closed_at', 'closed_status',
         'sync_required', 'sync_reason', 'sync_required_at',
     ];
 

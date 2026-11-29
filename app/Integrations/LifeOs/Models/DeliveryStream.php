@@ -15,12 +15,12 @@ class DeliveryStream extends Model
 {
     protected $table = 'lifeos_delivery_streams';
 
+    /**
+     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
+     * explicit integration code (forceFill / atomic updates), never from request input.
+     */
     protected $fillable = [
-        'connection_id', 'ticket_id', 'assignment_cycle_id',
-        'required_version', 'confirmed_version', 'last_accepted_version', 'ended_at_version',
-        'sync_required', 'sync_reason', 'sync_required_at', 'last_sync_at', 'last_auto_sync_at',
-        'blocked_at', 'blocked_error_code', 'blocked_content_sha256', 'last_snapshot_sha256',
-        'lease_token', 'lease_until', 'leased_generation', 'next_due_at',
+        'sync_required', 'sync_reason', 'sync_required_at', 'last_sync_at', 'last_auto_sync_at', 'last_snapshot_sha256', 'next_due_at',
     ];
 
     protected $hidden = ['lease_token'];
@@ -50,7 +50,7 @@ class DeliveryStream extends Model
         ];
     }
 
-    public function connection(): BelongsTo
+    public function lifeosConnection(): BelongsTo
     {
         return $this->belongsTo(Connection::class, 'connection_id');
     }
