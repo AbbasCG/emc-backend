@@ -12,6 +12,7 @@ use App\Models\TaskChecklistItem;
 use App\Models\TaskComment;
 use App\Models\TaskEvaluation;
 use App\Services\ActivityLogger;
+use App\Services\AssignmentNotifier;
 use App\Services\TaskAcceptanceService;
 use App\Services\TaskCollaborationService;
 use App\Services\TaskStatusService;
@@ -343,7 +344,11 @@ class TaskController extends Controller
 
         $task = DB::transaction(function () use ($data, $request, $assignedUsers, $user) {
             // المهمة الرئيسية
-            $mainTask = Task::create($data);
+            // The parent of a collective task is a container (the form also sends the first member as its assigned_to): every member,
+            // that first one included, is told through their own task, so the parent itself sends no assignment notice.
+            $mainTask = ! empty($assignedUsers)
+                ? AssignmentNotifier::silently(fn () => Task::create($data))
+                : Task::create($data);
 
             // حفظ المرفقات إن وجدت
             if ($request->hasFile('attachments')) {

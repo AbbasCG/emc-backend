@@ -73,8 +73,14 @@ Maps every real `NotificationService` scenario method (56, verified by `grep -c 
 | 63 | `ticketCompletionApproved` | Tickets (operations) | department leader / global role (via `TicketCreditService`, after commit) | the assignee who did the work (never the approver) | in_app | A | **Adopted** — `ticket_completion_approved:{ticketId}` |
 | 64 | `ticketReturnedForRework` | Tickets (operations) | department leader / global role (via `TicketActions::returnForRework`, after commit) | the assignee the work is returned to (never the reviewer) | in_app | C (a ticket can be returned more than once) | **Adopted** — `ticket_returned_for_rework:{ticketId}:{assigneeId}:{returnedAtMicros}` |
 | 65 | `ticketLiveVerificationRequired` | Tickets (operations) | department leader / global role (via `TicketDeploymentService::markDeployed`, after commit) | the assignee who must verify the change on the live site | in_app | C (one per ticket and review round) | **Adopted** — `ticket_live_verification_required:{ticketId}:{round}` |
+| 66 | `taskAssigned` | Tasks | the person who assigns (via `TaskAssignmentObserver`: create with an assignee, edit, reassign, collective-task children, claim, meeting action item, AI tool) | the new assignee (never someone assigning to themselves; skipped if inactive) | in_app | C (a later assignment round is a new event) | **Adopted** — `task_assigned:{taskId}:{assigneeId}:{assignedAtMicros}` |
+| 67 | `taskAcceptedByAssignee` | Tasks | the assignee (via `TaskAcceptanceService::accept`, both routes, only when the state really changed) | whoever assigned the task in the current round (`tasks.assigned_by_id`; skipped when unknown, self, inactive) | in_app | C | **Adopted** — `task_accepted:{taskId}:{assigneeId}:{assignedAtMicros}` |
+| 68 | `taskRejectedByAssignee` | Tasks | the assignee (via `TaskAcceptanceService::reject`, both routes, only when the state really changed) | whoever assigned the task in the current round; the reason only when that person manages the task | in_app | C | **Adopted** — `task_rejected:{taskId}:{assigneeId}:{assignedAtMicros}` |
+| 69 | `ticketAcceptedByAssignee` | Tickets (operations) | the assignee (via `TicketAssignmentObserver`: ASSIGNED -> IN_PROGRESS with `accepted_at`) | the performer of the latest `APPROVED_AND_ASSIGNED` / `REASSIGNED` row (skipped when none, self, inactive) | in_app | C | **Adopted** — `ticket_accepted:{ticketId}:{assigneeId}:{assignmentRowId}` |
+| 70 | `ticketRejectedByAssignee` | Tickets (operations) | the assignee (via `TicketAssignmentObserver`: ASSIGNED -> REJECTED_BY_ASSIGNEE) | the same assigner; the reason only when they may read internal rows | in_app | C | **Adopted** — `ticket_rejected_by_assignee:{ticketId}:{assigneeId}:{assignmentRowId}` |
+| 71 | `ticketRejectedByAdmin` | Tickets (operations) | department leader / global role (via `TicketStatusObserver`: -> REJECTED_BY_ADMIN) | the ticket's submitter (never the rejecter; skipped if inactive) with the reason written for them | in_app | A | **Adopted** — `ticket_rejected_by_admin:{ticketId}` |
 
-`grep -c "public static function" app/Services/NotificationService.php` returns **66** — `send()` (the core dispatcher, not a scenario) plus the **65 real scenario methods** above, one row each.
+`grep -c "public static function" app/Services/NotificationService.php` returns **72** — `send()` (the core dispatcher, not a scenario) plus the **71 real scenario methods** above, one row each.
 
 ## Legitimate-repeat decisions made explicit this pass
 
@@ -155,6 +161,12 @@ Source of truth: `App\Support\NotificationChannelPolicy::POLICY`. Verified this 
 | `operations_ticket_assigned` | in_app | false | existing_separate | none | Operations ticket assigned for review; TicketAssignedMail sent separately (EmailSettingsController key `operations_ticket_assigned`); admin in-app switch in `notification_channel_settings` |
 | `ticket_assigned` | in_app | false | existing_separate | none | Support ticket assigned (original key); SupportTicketAssignedMail sent separately, off by default (key `ticket_assigned`); admin in-app switch in `notification_channel_settings` |
 | `ticket_completion_approved` | in_app | false | none | none | Final approval of a ticket's completion: the assignee is told the ticket is closed and what was credited (in-app only; no new email or preference key) |
+| `task_assigned` | in_app | false | none | none | A task was handed to this member; the new assignee only, once per assignment round (Class C) |
+| `task_accepted` | in_app | false | none | none | The assignee accepted a task: the person who assigned it in the current round is told (Class C) |
+| `task_rejected` | in_app | false | none | none | The assignee declined a task: same recipient; the reason only when they may read it (Class C) |
+| `ticket_accepted` | in_app | false | none | none | The assignee accepted an operations ticket: the assigner of the current round is told (Class C) |
+| `ticket_rejected_by_assignee` | in_app | false | none | none | The assignee declined an operations ticket: the assigner of the current round is told (Class C) |
+| `ticket_rejected_by_admin` | in_app | false | none | none | Management rejected a ticket: its submitter is told with the reason written for them (Class A) |
 | `ticket_returned_for_rework` | in_app | false | none | none | The reviewer returned the work to the assignee with a reason; nothing credited (in-app only) |
 | `ticket_live_verification_required` | in_app | false | none | none | The change is live: the assignee must verify it on the live site (the step that closes and credits the ticket); in-app only |
 | `ambassador_application` | in_app | false | existing_separate | none | AmbassadorApplicationAdminMail already sent |
