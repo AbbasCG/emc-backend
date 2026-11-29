@@ -462,6 +462,123 @@ class MeetingParticipationTest extends TestCase
         $this->as($this->quality)->getJson("/api/department/meetings/{$m->id}/participants")->assertForbidden();
     }
 
+    // ═══ A large department: nothing is cut off, and what is left out is counted ═════
+
+    /** @return array<int, User> fifty department-A members named «عضو 01» … «عضو 50» */
+    private function fiftyMembers(string $role = 'volunteer'): array
+    {
+        $people = [];
+        for ($i = 1; $i <= 50; $i++) {
+            $u = $this->user($role, sprintf('عضو %02d', $i));
+            $u->departments()->attach($this->deptA->id);
+            $people[] = $u;
+        }
+
+        return $people;
+    }
+
+    public function test_a_department_of_fifty_volunteers_is_listed_in_full_for_scheduling_and_for_the_report(): void
+    {
+        $this->fiftyMembers();
+        $m = $this->meeting($this->deptA);
+
+        $scheduling = $this->as($this->admin)->getJson("/api/department/meeting-participants?department_id={$this->deptA->id}")->assertOk();
+        $pool = $this->as($this->leaderA)->getJson("/api/department/meetings/{$m->id}/participants")->assertOk();
+
+        foreach ([$scheduling, $pool] as $res) {
+            $names = array_column($res->json('data'), 'name');
+            $this->assertCount(53, $names, 'the 50 volunteers plus the leader, سارة and أحمد: no page size, no cap');
+            $this->assertContains('عضو 41', $names);
+            $this->assertContains('عضو 50', $names);
+            $this->assertSame(53, $res->json('meta.eligible'));
+            $this->assertSame(53, $res->json('meta.audience_total'));
+        }
+    }
+
+    public function test_people_the_rules_leave_out_are_counted_so_the_gap_can_be_explained(): void
+    {
+        $this->fiftyMembers();
+        // ten more belong to the department but hold an LMS student account / an inactive account
+        for ($i = 1; $i <= 7; $i++) {
+            $this->user('student', "طالب {$i}")->departments()->attach($this->deptA->id);
+        }
+        for ($i = 1; $i <= 3; $i++) {
+            $this->user('volunteer', "موقوف {$i}", ['is_active' => false])->departments()->attach($this->deptA->id);
+        }
+        $m = $this->meeting($this->deptA);
+
+        $res = $this->as($this->admin)->getJson("/api/department/meeting-participants?department_id={$this->deptA->id}")->assertOk();
+        $names = array_column($res->json('data'), 'name');
+
+        $this->assertCount(53, $names);
+        $this->assertSame(['audience_total' => 63, 'eligible' => 53, 'inactive' => 3, 'students' => 7], $res->json('meta'));
+        $this->assertNotContains('طالب 1', $names, 'the eligibility rule itself is unchanged');
+        $this->assertSame($res->json('meta'), $this->as($this->leaderA)->getJson("/api/department/meetings/{$m->id}/participants")->json('meta'));
+    }
+
+    public function test_the_counts_never_reach_into_departments_outside_the_viewers_scope(): void
+    {
+        $this->user('student', 'طالب الشراكات')->departments()->attach($this->deptB->id);
+        $this->user('student', 'طالب البرامج')->departments()->attach($this->deptA->id);
+
+        $mine = $this->as($this->leaderA)->getJson('/api/department/meeting-participants')->assertOk();
+        $everyone = $this->as($this->admin)->getJson('/api/department/meeting-participants')->assertOk();
+
+        $this->assertSame(1, $mine->json('meta.students'), 'only the student inside department A, the leader\'s own scope');
+        $this->assertSame(2, $everyone->json('meta.students'));
+        $this->as($this->leaderA)->getJson("/api/department/meeting-participants?department_id={$this->deptB->id}")->assertForbidden();
+    }
+
+    public function test_an_invite_only_meeting_reports_its_own_audience(): void
+    {
+        $left = $this->user('instructor', 'أُوقف بعد الدعوة');
+        $m = $this->meeting($this->deptA);
+        $this->invite($m, $this->memberA1, $this->memberA2, $left);
+        $left->update(['is_active' => false]);
+
+        $res = $this->as($this->leaderA)->getJson("/api/department/meetings/{$m->id}/participants")->assertOk();
+
+        $this->assertSame('explicit', $res->json('audience'));
+        $this->assertCount(2, $res->json('data'));
+        $this->assertSame(['audience_total' => 3, 'eligible' => 2, 'inactive' => 1, 'students' => 0], $res->json('meta'));
+    }
+
+    public function test_a_leaders_counts_leave_out_other_departments_inactive_people_and_a_meeting_with_no_department_uses_the_scope(): void
+    {
+        $this->user('volunteer', 'موقوف الشراكات', ['is_active' => false])->departments()->attach($this->deptB->id);
+        $this->user('volunteer', 'موقوف البرامج', ['is_active' => false])->departments()->attach($this->deptA->id);
+
+        $this->assertSame(1, $this->as($this->leaderA)->getJson('/api/department/meeting-participants')->assertOk()->json('meta.inactive'), 'only the inactive account inside the leader own scope');
+        $this->assertSame(2, $this->as($this->admin)->getJson('/api/department/meeting-participants')->assertOk()->json('meta.inactive'));
+
+        // a meeting with no department and no invitees falls back to the same scope
+        $general = $this->meeting(null, ['type' => 'general']);
+        $res = $this->as($this->admin)->getJson("/api/department/meetings/{$general->id}/participants")->assertOk();
+        $this->assertSame('general', $res->json('audience'));
+        $this->assertSame(2, $res->json('meta.inactive'));
+    }
+
+    public function test_the_forty_first_and_the_last_member_can_be_invited_and_have_their_attendance_recorded(): void
+    {
+        $people = $this->fiftyMembers();
+        $ids = array_map(fn (User $u) => $u->id, $people);
+
+        $created = $this->as($this->admin)->postJson('/api/department/meetings', $this->payload(['participant_ids' => $ids]))->assertCreated();
+        $meetingId = $created->json('data.id');
+        $this->assertSame(50, MeetingParticipant::where('meeting_id', $meetingId)->count());
+
+        $pool = $this->as($this->admin)->getJson("/api/department/meetings/{$meetingId}/participants")->assertOk();
+        $this->assertCount(50, $pool->json('data'));
+
+        $attendance = array_map(fn (User $u) => ['user_id' => $u->id, 'attended' => in_array($u->name, ['عضو 41', 'عضو 50'], true)], $people);
+        $this->as($this->admin)->postJson("/api/department/meetings/{$meetingId}/report", $this->reportBody(['attendance' => $attendance]))->assertSuccessful();
+
+        $this->assertSame(2, MeetingParticipant::where('meeting_id', $meetingId)->where('status', 'attended')->count());
+        $this->assertSame(48, MeetingParticipant::where('meeting_id', $meetingId)->where('status', 'absent')->count());
+        $this->assertSame('attended', MeetingParticipant::where('meeting_id', $meetingId)->where('user_id', $people[40]->id)->value('status'));
+        $this->assertSame('attended', MeetingParticipant::where('meeting_id', $meetingId)->where('user_id', $people[49]->id)->value('status'));
+    }
+
     // ═══ The official report: attendance, decisions, action items ════════════
 
     private function file(Meeting $m, User $as, array $over = [])
