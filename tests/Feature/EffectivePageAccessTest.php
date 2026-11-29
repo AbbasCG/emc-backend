@@ -61,6 +61,7 @@ class EffectivePageAccessTest extends TestCase
         'personal.volunteer_hr_profile',
         'personal.student_learning',
         'operations.my_tasks',
+        'personal.ambassador_profile',
     ];
 
     /** @param array<int,string> $extra */
@@ -933,7 +934,7 @@ class EffectivePageAccessTest extends TestCase
     {
         $svc = app(RolePageDefaultService::class);
 
-        $this->assertCount(132, $svc->eligibleKeys());
+        $this->assertCount(133, $svc->eligibleKeys());
         $this->assertNotContains(self::PROTECTED_PAGE, $svc->eligibleKeys());
     }
 
@@ -941,8 +942,8 @@ class EffectivePageAccessTest extends TestCase
     {
         $svc = app(DepartmentPageDefaultService::class);
 
-        $this->assertCount(49, $svc->eligibleKeys(DepartmentPageAudience::Member));
-        $this->assertCount(51, $svc->eligibleKeys(DepartmentPageAudience::Leader));
+        $this->assertCount(50, $svc->eligibleKeys(DepartmentPageAudience::Member));
+        $this->assertCount(52, $svc->eligibleKeys(DepartmentPageAudience::Leader));
         $this->assertNotContains(self::LEADER_ONLY_PAGE, $svc->eligibleKeys(DepartmentPageAudience::Member));
         $this->assertContains(self::LEADER_ONLY_PAGE, $svc->eligibleKeys(DepartmentPageAudience::Leader));
     }
@@ -952,7 +953,7 @@ class EffectivePageAccessTest extends TestCase
         $svc = app(UserPageAccessOverrideService::class);
         $target = $this->ordinaryUser();
 
-        $this->assertCount(132, $svc->eligibleKeys());
+        $this->assertCount(133, $svc->eligibleKeys());
         $this->assertSame([], $svc->getOverrides($target));
 
         $svc->setOverride($this->superAdmin(), $target, self::MEMBER_PAGE, UserPageAccessState::Allow);
@@ -969,7 +970,7 @@ class EffectivePageAccessTest extends TestCase
     {
         $all = PageAccessCatalog::all();
 
-        $this->assertCount(141, $all);
+        $this->assertCount(142, $all);
         $this->assertTrue(PageAccessCatalog::find(self::PROTECTED_PAGE)->isProtected());
         $this->assertFalse(PageAccessCatalog::find(self::MEMBER_PAGE)->isProtected());
     }

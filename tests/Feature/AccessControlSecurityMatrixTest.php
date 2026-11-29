@@ -338,7 +338,7 @@ class AccessControlSecurityMatrixTest extends TestCase
         $baseline = array_map(fn (PageAccessEntry $e) => $e->key, array_filter(
             PageAccessCatalog::all(), fn (PageAccessEntry $e) => $e->authenticatedBaseline
         ));
-        $this->assertCount(8, $baseline);
+        $this->assertCount(9, $baseline);
 
         foreach (self::PERSONAS as $role) {
             if (in_array($role, self::ROOT, true)) {

@@ -33,6 +33,7 @@ class RoleSeeder extends Seeder
         ['name' => 'instructor',        'display_name' => 'Instructor',          'description' => 'Manages assigned courses, sessions, assignments, and attendance.', 'is_system' => true],
         ['name' => 'student',           'display_name' => 'Student',             'description' => 'Enrolled learner with access to own data only.',                   'is_system' => true],
         ['name' => 'volunteer',         'display_name' => 'Volunteer',           'description' => 'Community contributor with limited operational access.',           'is_system' => true],
+        ['name' => 'ambassador',        'display_name' => 'Ambassador — سفير EMC', 'description' => 'Approved EMC ambassador: reads their own ambassador profile and changes their own photo. Carries no other permission.', 'is_system' => true],
         ['name' => 'partner',           'display_name' => 'Partner',             'description' => 'External partner with access to own programs and reports.',        'is_system' => true],
         // ── New roles added in Phase 1 ────────────────────────────────────────
         ['name' => 'programs_manager',   'display_name' => 'Programs Manager — مدير البرامج والمسارات',   'description' => 'Manages courses, programs, learning paths, and instructor assignment.', 'is_system' => true],

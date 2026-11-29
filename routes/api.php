@@ -2518,6 +2518,20 @@ Route::middleware(['auth:sanctum', 'role:super_admin,tech_admin'])->prefix('admi
     Route::put('/{department}/page-access', [\App\Http\Controllers\Admin\DepartmentPageDefaultController::class, 'update']);
 });
 
+// ─── «ملف السفير»: the signed-in account's OWN ambassador profile (any authenticated account) ────────────────
+// No id of any kind is taken from the client: the record is found through user_id = the caller, so there is nothing to tamper with.
+// Whether the page is even offered is the sidebar's job; an account with no linked record gets 404 here.
+Route::middleware('auth:sanctum')->prefix('ambassador')->group(function () {
+    Route::get('/profile', [\App\Http\Controllers\Ambassador\AmbassadorProfileController::class, 'show'])->middleware('throttle:60,1');
+    Route::post('/profile/photo', [\App\Http\Controllers\Ambassador\AmbassadorProfileController::class, 'updatePhoto'])->middleware('throttle:20,1');
+});
+
+// ─── Ambassador STATUS (active / paused / former): the `ambassadors.change_status` action permission, independent of the application
+// workflow routes above. The controller re-checks it.
+Route::middleware(['auth:sanctum', 'permission:ambassadors.change_status'])->group(function () {
+    Route::patch('admin/ambassador-applications/{ambassadorApplication}/ambassador-status', [AdminAmbassadorApplicationController::class, 'updateAmbassadorStatus']);
+});
+
 // ─── «مهامي»: the signed-in user's OWN assigned tasks, for any authenticated member ───────────────
 // The management routes (/admin/tasks/my, /operations/tasks/{task}/accept) are role-restricted, so an ordinary
 // member could not see or accept a task assigned to them. These are own-only (assigned_to = the caller) and have

@@ -204,7 +204,7 @@ class TechnicalAdministrationBoundaryTest extends TestCase
     public function test_catalog_size_and_other_risk_levels_are_unchanged(): void
     {
         $all = PageAccessCatalog::all();
-        $this->assertCount(141, $all);
+        $this->assertCount(142, $all);
 
         $byRisk = [];
         foreach ($all as $e) {
@@ -241,8 +241,8 @@ class TechnicalAdministrationBoundaryTest extends TestCase
         // capabilities, and operations.volunteers_management moved from ADMIN_ONLY to SAFE_DELEGATABLE
         // (ADMIN_ONLY 84 -> 83, SAFE_DELEGATABLE 46 -> 49).
         $this->assertSame(83, $byRisk['ADMIN_ONLY']);
-        $this->assertSame(49, $byRisk['SAFE_DELEGATABLE']);
-        $this->assertSame(141, array_sum($byRisk));
+        $this->assertSame(50, $byRisk['SAFE_DELEGATABLE']);
+        $this->assertSame(142, array_sum($byRisk));
     }
 
     // ── 2. PAGE ACCESS != BUSINESS AUTHORIZATION ─────────────────────────────

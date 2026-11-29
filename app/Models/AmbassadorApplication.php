@@ -13,8 +13,23 @@ class AmbassadorApplication extends Model
 {
     use Auditable, SoftDeletes;
 
+    /**
+     * The ambassador's OWN status (ambassador_status), separate from the application's workflow `status` and from the account's
+     * is_active. NULL means the person is not an ambassador (the application was never approved).
+     */
+    public const AMBASSADOR_ACTIVE = 'active';
+    public const AMBASSADOR_PAUSED = 'paused';
+    public const AMBASSADOR_FORMER = 'former';
+
+    public const AMBASSADOR_STATUS_LABELS = [
+        self::AMBASSADOR_ACTIVE => 'نشط',
+        self::AMBASSADOR_PAUSED => 'متوقف',
+        self::AMBASSADOR_FORMER => 'لم يعد سفيرًا',
+    ];
+
     protected $fillable = [
         'uuid', 'status', 'is_draft', 'draft_token',
+        'user_id', 'ambassador_number', 'ambassador_status',
         'full_name', 'email', 'mobile_phone', 'nationality', 'gender', 'date_of_birth', 'country', 'city',
         'university_name', 'university_type', 'faculty', 'major', 'study_year', 'student_number',
         'student_status', 'expected_graduation_date',
@@ -72,6 +87,12 @@ class AmbassadorApplication extends Model
 
     // ── Relationships ─────────────────────────────────────────────────────────
 
+    /** The account this ambassador signs in with (null until linked). */
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'user_id');
+    }
+
     public function reviewer(): BelongsTo
     {
         return $this->belongsTo(User::class, 'reviewed_by');
@@ -107,6 +128,16 @@ class AmbassadorApplication extends Model
     public static function allowedStatuses(): array
     {
         return ['new', 'under_review', 'interview_scheduled', 'approved', 'rejected', 'waitlisted', 'cancelled'];
+    }
+
+    public static function ambassadorStatuses(): array
+    {
+        return array_keys(self::AMBASSADOR_STATUS_LABELS);
+    }
+
+    public function ambassadorStatusLabel(): ?string
+    {
+        return $this->ambassador_status ? (self::AMBASSADOR_STATUS_LABELS[$this->ambassador_status] ?? $this->ambassador_status) : null;
     }
 
     public function cvStoragePath(): ?string

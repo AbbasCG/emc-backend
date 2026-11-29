@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\AmbassadorProfileService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 use Illuminate\Support\Facades\Storage;
@@ -18,6 +19,20 @@ class AmbassadorApplicationResource extends JsonResource
             'uuid'       => $this->uuid,
             'status'     => $this->status,
             'is_draft'   => (bool) $this->is_draft,
+
+            // «ملف السفير»: the number is plain reference data; the ambassador's OWN status field (and the linked account) exist only
+            // for a viewer who may change it, so the field's presence follows the permission.
+            'ambassador_number'            => $this->ambassador_number,
+            'can_change_ambassador_status' => $canChangeAmbassador = AmbassadorProfileService::canChangeStatus($request->user()),
+            $this->mergeWhen($canChangeAmbassador && $this->ambassador_status !== null, fn () => [
+                'ambassador_status'       => $this->ambassador_status,
+                'ambassador_status_label' => $this->ambassadorStatusLabel(),
+            ]),
+            $this->mergeWhen($canChangeAmbassador, fn () => [
+                'linked_account' => $this->user_id
+                    ? ['id' => (int) $this->user_id, 'name' => $this->user?->name, 'email' => $this->user?->email]
+                    : null,
+            ]),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
 

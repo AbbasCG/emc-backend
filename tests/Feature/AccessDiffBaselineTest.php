@@ -348,7 +348,7 @@ class AccessDiffBaselineTest extends TestCase
         );
 
         $this->assertFileExists($dir.'/baseline.json');
-        $this->assertCount(141, $catalog);
+        $this->assertCount(142, $catalog);
         $this->assertNotEmpty($unseeded);
         $this->assertNotEmpty($seeded);
     }
@@ -375,7 +375,7 @@ class AccessDiffBaselineTest extends TestCase
             array_filter(PageAccessCatalog::all(), fn (PageAccessEntry $e) => $e->authenticatedBaseline)
         ));
         sort($expected);
-        $this->assertCount(8, $expected);
+        $this->assertCount(9, $expected);
 
         $ordinary = $this->makeUser('finance_manager');
         $ordinaryKeys = $this->resolver()->allowedKeys($ordinary);

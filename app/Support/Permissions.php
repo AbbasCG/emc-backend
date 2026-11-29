@@ -113,6 +113,15 @@ final class Permissions
     const HR_TASKS_VIEW = 'hr_tasks.view';
 
     /**
+     * Change an ambassador's STATUS (active / paused / no longer an ambassador) on the ambassador record behind an approved
+     * application: PATCH /api/admin/ambassador-applications/{id}/ambassador-status. The status is the ambassador's own, separate from
+     * the application's status and from the account's is_active; who changed it, when, and from/to values go to the audit log.
+     * Part of all(): super_admin / tech_admin hold it; nobody else by default (no role, no migration grant) — grant it per person
+     * under «مركز التحكم بالوصول ← المستخدمون ← صلاحيات الإجراءات» or to a role.
+     */
+    const AMBASSADORS_CHANGE_STATUS = 'ambassadors.change_status';
+
+    /**
      * Operational TASK writes on the global board (/dashboard/operations/board) and the task screens. Three independent keys:
      * holding one never implies another (create + assign does NOT allow editing an existing task, and editing does not allow
      * assigning). Reading the board stays with its own role list / page access; hr_tasks.view stays read-only.
@@ -294,7 +303,7 @@ final class Permissions
             self::VIEW_DEPARTMENTS, self::MANAGE_DEPARTMENTS, self::VIEW_TASKS, self::MANAGE_TASKS,
             self::VIEW_MEETINGS, self::MANAGE_MEETINGS, self::VIEW_FORMS, self::MANAGE_FORMS,
             // HR
-            self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW,
+            self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW, self::AMBASSADORS_CHANGE_STATUS,
             // Task writes (the board): create / assign / update, independently grantable
             self::TASKS_CREATE, self::TASKS_ASSIGN, self::TASKS_UPDATE, self::TASKS_MANAGE_ALL_DEPARTMENTS,
             // Partnerships
@@ -548,6 +557,9 @@ final class Permissions
                 self::VIEW_TASKS, self::VIEW_MEETINGS, self::VIEW_FORMS, self::VIEW_KNOWLEDGE,
             ],
 
+            // An ambassador's own area is self-service: it reads the caller's own record, so the role needs no permission key.
+            'ambassador' => [],
+
             'partner' => [
                 self::VIEW_PARTNERS, self::VIEW_PARTNER_REPORTS, self::VIEW_PROGRAMS, self::VIEW_REPORTS,
             ],
@@ -566,7 +578,7 @@ final class Permissions
             'finance'      => [self::VIEW_PAYMENTS, self::MANAGE_PAYMENTS, self::VIEW_REVENUE, self::MANAGE_COUPONS, self::MANAGE_SCHOLARSHIPS, self::VIEW_FINANCIAL_REPORTS],
             'certificates' => [self::VIEW_CERTIFICATES, self::MANAGE_CERTIFICATES, self::ISSUE_CERTIFICATES, self::REVOKE_CERTIFICATES],
             'operations'   => [self::VIEW_DEPARTMENTS, self::MANAGE_DEPARTMENTS, self::VIEW_TASKS, self::MANAGE_TASKS, self::VIEW_MEETINGS, self::MANAGE_MEETINGS, self::VIEW_FORMS, self::MANAGE_FORMS],
-            'hr'           => [self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW],
+            'hr'           => [self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW, self::AMBASSADORS_CHANGE_STATUS],
             'tasks'        => [self::TASKS_CREATE, self::TASKS_ASSIGN, self::TASKS_UPDATE, self::TASKS_MANAGE_ALL_DEPARTMENTS],
             'partnerships' => [self::VIEW_PARTNERS, self::MANAGE_PARTNERS, self::VIEW_PARTNER_REPORTS],
             'marketing'    => [self::VIEW_MARKETING, self::MANAGE_MARKETING],
