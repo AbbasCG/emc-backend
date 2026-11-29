@@ -208,7 +208,7 @@ class RoleDefaultSimulationTest extends TestCase
             PageAccessCatalog::all(), fn (PageAccessEntry $e) => $e->authenticatedBaseline
         ));
 
-        $this->assertCount(8, $baseline);
+        $this->assertCount(9, $baseline);
 
         foreach (RoleDefaultMap::all() as $role => $keys) {
             foreach ($baseline as $b) {

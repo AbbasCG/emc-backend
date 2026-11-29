@@ -6,6 +6,7 @@ use App\Http\Resources\UserResource;
 use App\Models\Instructor;
 use App\Models\User;
 use App\Services\AuditLogService;
+use App\Services\AvatarService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -123,20 +124,10 @@ class ProfileController extends Controller
 
     public function uploadAvatar(Request $request): JsonResponse
     {
-        $request->validate([
-            'avatar' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:3072'], // 3 MB
-        ]);
+        $request->validate(['avatar' => AvatarService::RULES]);
 
         $user = $request->user();
-
-        if ($user->avatar) {
-            Storage::disk('public')->delete($user->avatar);
-        }
-
-        $path = $request->file('avatar')->store('avatars', 'public');
-        $url  = Storage::disk('public')->url($path);
-
-        $user->update(['avatar' => $path]);
+        $url  = AvatarService::replace($user, $request->file('avatar'));
 
         return response()->json([
             'success'           => true,

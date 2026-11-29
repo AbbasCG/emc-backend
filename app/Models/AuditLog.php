@@ -28,6 +28,7 @@ class AuditLog extends Model
         'deleted'        => ['label' => 'حذف',            'color' => 'red',     'icon' => 'trash'],
         'restored'       => ['label' => 'استعادة',        'color' => 'teal',    'icon' => 'refresh'],
         'status_changed' => ['label' => 'تغيير الحالة',  'color' => 'amber',   'icon' => 'switch-horizontal'],
+        'ambassador.status_changed' => ['label' => 'تغيير حالة السفير', 'color' => 'amber', 'icon' => 'switch-horizontal'],
         'role_changed'   => ['label' => 'تغيير الدور',   'color' => 'purple',  'icon' => 'badge-check'],
         'approved'       => ['label' => 'موافقة',          'color' => 'green',   'icon' => 'check'],
         'rejected'       => ['label' => 'رفض',            'color' => 'red',     'icon' => 'x'],

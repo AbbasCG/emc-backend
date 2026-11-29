@@ -364,6 +364,10 @@ final class PageAccessCatalog
             ['personal.notifications', '/dashboard/notifications', 'الإشعارات', $C::Personal, $R::SafeDelegatable, false, null, false, [], true],
             ['personal.notification_preferences', '/dashboard/settings/notifications', 'تفضيلات الإشعارات', $C::Personal, $R::SafeDelegatable, false, null, false, [], true],
             ['personal.volunteer_hr_profile', '/dashboard/volunteer/hr-profile', 'ملف المتطوع', $C::Personal, $R::SafeDelegatable, false, null, false, [], true],
+            // The ambassador's own profile (ملف السفير). Self-scoped like the volunteer profile: every authenticated account may open the
+            // page, and GET /api/ambassador/profile answers only with the record linked to the caller's own account (404 otherwise), so
+            // opening the page grants no data. Only the sidebar entry is conditional (an ambassador role, or an account linked to a record).
+            ['personal.ambassador_profile', '/dashboard/ambassador/profile', 'ملف السفير', $C::Personal, $R::SafeDelegatable, false, null, false, [], true],
             ['personal.resource_center_courses', '/dashboard/resources/courses', 'مركز الموارد', $C::Personal, $R::SafeDelegatable, false, null, false, []],
             // The learner space (دوراتي and everything behind it). Learning is not a role: every authenticated account opens it, and
             // a role added later inherits it. Page access only; each learner endpoint reads the caller's own registrations,
