@@ -317,7 +317,7 @@ class AmbassadorProfileTest extends TestCase
         }
     }
 
-    public function test_leaving_approved_retires_the_ambassador_and_re_approving_restores_them_with_the_same_number(): void
+    public function test_leaving_approved_retires_the_ambassador_and_re_approving_never_revives_them(): void
     {
         $a = $this->application();
         $admin = $this->user('admin');
@@ -328,9 +328,124 @@ class AmbassadorProfileTest extends TestCase
         $this->assertSame('former', $a->fresh()->ambassador_status);
         $this->assertSame(2, AuditLog::where('action', 'ambassador.status_changed')->count(), 'activation and retirement are both audited');
 
+        // approving again is a workflow step, not a reinstatement: that decision belongs to the permission
         $this->as($admin)->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
-        $this->assertSame('active', $a->fresh()->ambassador_status);
+        $this->assertSame('former', $a->fresh()->ambassador_status);
         $this->assertSame($number, $a->fresh()->ambassador_number);
+
+        $this->as($this->manager())->patchJson("/api/admin/ambassador-applications/{$a->id}/ambassador-status", ['ambassador_status' => 'active'])->assertOk();
+        $this->assertSame('active', $a->fresh()->ambassador_status);
+    }
+
+    public function test_the_application_workflow_cannot_lift_a_pause_without_the_permission(): void
+    {
+        $a = $this->ambassador($this->user(), ['ambassador_status' => 'paused']);
+        $noPermission = $this->user('hr_manager');
+
+        $this->as($noPermission)->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'rejected'])->assertOk();
+        $this->as($noPermission)->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
+
+        $this->assertNotSame('active', $a->fresh()->ambassador_status, 'two workflow requests must not reinstate a paused ambassador');
+    }
+
+    public function test_active_or_paused_is_refused_while_the_application_is_not_approved(): void
+    {
+        $a = $this->ambassador($this->user(), ['status' => 'cancelled', 'ambassador_status' => 'former']);
+        $m = $this->manager();
+
+        $this->as($m)->patchJson("/api/admin/ambassador-applications/{$a->id}/ambassador-status", ['ambassador_status' => 'active'])->assertStatus(422);
+        $this->as($m)->patchJson("/api/admin/ambassador-applications/{$a->id}/ambassador-status", ['ambassador_status' => 'paused'])->assertStatus(422);
+        $this->assertSame('former', $a->fresh()->ambassador_status);
+    }
+
+    public function test_the_status_endpoint_answers_with_the_status_only_never_the_applicants_data(): void
+    {
+        $a = $this->ambassador($this->user());
+        $holder = $this->user('student');
+        $this->assignPermission($holder, self::KEY, 'allow');
+
+        $this->as($holder->fresh())->getJson("/api/admin/ambassador-applications/{$a->id}")->assertForbidden();
+        $data = $this->as($holder->fresh())->patchJson("/api/admin/ambassador-applications/{$a->id}/ambassador-status", ['ambassador_status' => 'paused'])->assertOk()->json('data');
+
+        $this->assertSame(['id', 'ambassador_status', 'ambassador_status_label', 'ambassador_number'], array_keys($data));
+        $this->assertStringNotContainsString($a->email, json_encode($data));
+    }
+
+    // ═══ Linking: soft-deleted holders, a former ambassador applying again, and who may be linked without a person choosing ═══
+
+    public function test_approving_a_new_application_after_the_linked_record_was_deleted_still_works_and_links_the_account(): void
+    {
+        $user = $this->user('student');
+        $old = $this->ambassador($user, ['email' => $user->email]);
+        $this->as($this->user('super_admin'))->deleteJson("/api/admin/ambassador-applications/{$old->id}")->assertOk();
+        $this->assertNull(AmbassadorApplication::withTrashed()->find($old->id)->user_id, 'a deleted record releases its account');
+
+        $new = $this->application(['email' => $user->email]);
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$new->id}/status", ['status' => 'approved'])->assertOk();
+
+        $this->assertSame($user->id, $new->fresh()->user_id);
+    }
+
+    public function test_a_former_ambassador_who_applies_again_moves_their_account_to_the_new_record(): void
+    {
+        $user = $this->user('student');
+        $old = $this->ambassador($user, ['ambassador_status' => 'former']);
+        $new = $this->application(['email' => $user->email]);
+
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$new->id}/status", ['status' => 'approved'])->assertOk();
+
+        $this->assertSame($user->id, $new->fresh()->user_id);
+        $this->assertNull($old->fresh()->user_id);
+        $this->as($user)->getJson('/api/ambassador/profile')->assertOk()->assertJsonPath('data.ambassador_number', $new->fresh()->ambassador_number);
+    }
+
+    public function test_a_live_ambassadors_account_is_never_taken_by_another_record(): void
+    {
+        $user = $this->user('student');
+        $live = $this->ambassador($user, ['ambassador_status' => 'paused']);
+        $other = $this->application(['email' => $user->email]);
+
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$other->id}/status", ['status' => 'approved'])->assertOk();
+
+        $this->assertNull($other->fresh()->user_id);
+        $this->assertSame($user->id, $live->fresh()->user_id);
+    }
+
+    public function test_an_account_verified_after_the_application_is_not_linked_by_email_but_a_person_can_link_it(): void
+    {
+        $a = $this->application();
+        // somebody registers with the applicant's address and the mailbox owner verifies it LATER (the pre-hijack pattern)
+        $late = $this->user('student', ['email' => $a->email, 'email_verified_at' => now()->addMinutes(5)]);
+
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
+        $this->assertNull($a->fresh()->user_id);
+
+        $this->artisan('ambassadors:link-accounts --apply')->assertSuccessful();
+        $this->assertNull($a->fresh()->user_id, 'the bulk command applies the same rule');
+
+        $this->artisan("ambassadors:link-accounts --application={$a->id} --user={$late->id} --apply")->assertSuccessful();
+        $this->assertSame($late->id, $a->fresh()->user_id);
+    }
+
+    public function test_an_applicant_who_applied_while_signed_in_is_linked_to_that_account(): void
+    {
+        $user = $this->user('student', ['email_verified_at' => now()->addMinutes(5)]);
+        $a = $this->application(['email' => $user->email, 'created_by' => $user->id]);
+
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
+
+        $this->assertSame($user->id, $a->fresh()->user_id);
+    }
+
+    public function test_every_link_is_audited_with_how_it_was_made(): void
+    {
+        $user = $this->user('student');
+        $a = $this->application(['email' => $user->email]);
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
+
+        $log = AuditLog::where('action', 'ambassador.account_linked')->where('entity_id', $a->id)->firstOrFail();
+        $this->assertSame($user->id, $log->new_values['user_id']);
+        $this->assertStringContainsString('approval', json_encode($log->toArray()));
     }
 
     public function test_a_rejected_application_never_becomes_an_ambassador(): void

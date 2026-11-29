@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AmbassadorApplication;
 use App\Models\User;
 use App\Support\Permissions;
+use Illuminate\Database\UniqueConstraintViolationException;
 
 /**
  * The ambassador record behind «ملف السفير». There is NO second table: the ambassador is the approved ambassador application, which
@@ -13,6 +14,10 @@ use App\Support\Permissions;
  *
  * The three statuses in play are kept apart on purpose: the application's workflow `status`, the ambassador's `ambassador_status`,
  * and the account's `users.is_active`. Pausing an ambassador never touches the account, its roles or its sign-in.
+ *
+ * Who may change the ambassador's own status: only a holder of `ambassadors.change_status` (and root). The application workflow can
+ * make a person an ambassador (approval) and retire them (leaving «approved»), but it never lifts a pause or revives a former
+ * ambassador: that decision stays with the permission.
  */
 final class AmbassadorProfileService
 {
@@ -34,6 +39,14 @@ final class AmbassadorProfileService
             && ($user->isSuperAdmin() || $user->isTechAdmin() || $user->hasPermission(Permissions::AMBASSADORS_CHANGE_STATUS));
     }
 
+    /** A record that no longer needs its account: soft-deleted, never an ambassador, or «لم يعد سفيرًا». */
+    public static function isRetired(AmbassadorApplication $record): bool
+    {
+        return $record->trashed()
+            || $record->ambassador_status === null
+            || $record->ambassador_status === AmbassadorApplication::AMBASSADOR_FORMER;
+    }
+
     /** The ambassador record of an account, or null. Looked up ONLY through the account itself — never through a client-sent id. */
     public static function recordFor(User $user): ?AmbassadorApplication
     {
@@ -45,9 +58,10 @@ final class AmbassadorProfileService
 
     /**
      * Keeps the ambassador record in step with the APPLICATION's status. Call it inside the transaction that changed the status.
-     *   → approved                         : the person becomes an ambassador (number issued once, status active unless already
-     *                                        active / paused), and a verified account with the same email is linked;
-     *   approved → anything else           : an active or paused ambassador becomes «لم يعد سفيرًا» (former), recorded in the audit log.
+     *   → approved                : the person becomes an ambassador when they were not one (number issued once, status active), and
+     *                               an eligible account with the same email is linked. A paused or former ambassador is NOT touched:
+     *                               reinstating them is the permission's decision, not a side effect of the workflow;
+     *   approved → anything else  : an active or paused ambassador becomes «لم يعد سفيرًا» (former), recorded in the audit log.
      */
     public function syncWithApplicationStatus(AmbassadorApplication $application, string $from, string $to): void
     {
@@ -58,7 +72,7 @@ final class AmbassadorProfileService
             if (! $application->ambassador_number) {
                 $changes['ambassador_number'] = self::numberFor($application);
             }
-            if ($before === null || $before === AmbassadorApplication::AMBASSADOR_FORMER) {
+            if ($before === null) {
                 $changes['ambassador_status'] = AmbassadorApplication::AMBASSADOR_ACTIVE;
             }
             if ($changes !== []) {
@@ -82,10 +96,30 @@ final class AmbassadorProfileService
     }
 
     /**
-     * Links the record to the account that has the SAME email, when that is safe: the record is not linked yet, the account exists,
-     * is active, has a VERIFIED email, and is not already the ambassador of another record. Never changes the account's role.
+     * May the server link this record to this account WITHOUT a person choosing the account? Only when the match is not just an
+     * email somebody typed:
+     *   - the applicant applied while signed in to that very account (created_by), or
+     *   - the account's email was verified BEFORE the application was submitted (so an account registered or verified afterwards with
+     *     somebody else's address cannot claim the record).
+     * Anything else is linked by a person: `php artisan ambassadors:link-accounts --application= --user= --apply`.
      */
-    public function linkByEmail(AmbassadorApplication $application): ?User
+    public static function canAutoLink(User $user, AmbassadorApplication $application): bool
+    {
+        if ($application->created_by && (int) $application->created_by === (int) $user->id) {
+            return true;
+        }
+
+        return $user->email_verified_at !== null
+            && $application->created_at !== null
+            && $user->email_verified_at->lte($application->created_at);
+    }
+
+    /**
+     * Links the record to the account that has the SAME email, when that is safe: the record is not linked yet, the account exists,
+     * is active, has a VERIFIED email that qualifies (canAutoLink), and does not hold another LIVE ambassador record. Never changes
+     * the account's role. Returns the account, or null when nothing was linked.
+     */
+    public function linkByEmail(AmbassadorApplication $application, string $via = 'approval'): ?User
     {
         if ($application->user_id || ! $application->email) {
             return null;
@@ -97,17 +131,69 @@ final class AmbassadorProfileService
             ->whereNotNull('email_verified_at')
             ->first();
 
-        if (! $user || AmbassadorApplication::query()->where('user_id', $user->id)->exists()) {
+        if (! $user || ! self::canAutoLink($user, $application)) {
             return null;
         }
 
-        $application->update(['user_id' => $user->id]);
-
-        return $user;
+        return $this->linkAccount($application, $user, $via) ? $user : null;
     }
 
     /**
-     * Changes the ambassador's own status on behalf of $actor and writes who, when, and the old and new value to the audit log.
+     * Writes the link (and audits it with how it was made: «approval», «command» or «manual»). False when the account is taken by a
+     * live record. A former ambassador who applies again MOVES their account to the new record; trashed records count too, because
+     * they still occupy the unique slot.
+     */
+    public function linkAccount(AmbassadorApplication $application, User $user, string $via): bool
+    {
+        if (! $this->freeAccountOf($user, $application)) {
+            return false;
+        }
+
+        try {
+            $application->update(['user_id' => $user->id]);
+        } catch (UniqueConstraintViolationException) {
+            // Two approvals for the same email raced: the other one holds the account. The approval itself must not fail over a link.
+            $application->user_id = null;
+
+            return false;
+        }
+
+        AuditLogService::log(
+            'ambassador.account_linked',
+            'AmbassadorApplication',
+            $application->id,
+            $application->full_name,
+            ['user_id' => null],
+            ['user_id' => $user->id],
+            ['via' => $via, 'ambassador_number' => $application->ambassador_number],
+        );
+
+        return true;
+    }
+
+    /**
+     * Makes the account available for $for: true when it holds no other ambassador record, or only a RETIRED one (soft-deleted, never
+     * approved, «لم يعد سفيرًا»), whose link is released. An ACTIVE or PAUSED record keeps its account.
+     */
+    public function freeAccountOf(User $user, AmbassadorApplication $for): bool
+    {
+        $holder = AmbassadorApplication::withTrashed()->where('user_id', $user->id)->where('id', '!=', $for->id)->first();
+        if (! $holder) {
+            return true;
+        }
+
+        if (! self::isRetired($holder)) {
+            return false;
+        }
+
+        $holder->user_id = null;
+        $holder->saveQuietly();
+
+        return true;
+    }
+
+    /**
+     * Changes the ambassador's own status and writes who, when, and the old and new value to the audit log.
      * Authorization (the `ambassadors.change_status` permission) is the caller's job; the record must already be an ambassador.
      */
     public function changeStatus(AmbassadorApplication $application, string $to, ?string $reason = null): void

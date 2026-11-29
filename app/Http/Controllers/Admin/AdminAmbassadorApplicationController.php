@@ -178,7 +178,14 @@ class AdminAmbassadorApplicationController extends Controller
             return response()->json(['success' => true, 'message' => 'الحالة لم تتغير.', 'data' => new AmbassadorApplicationResource($ambassadorApplication)]);
         }
 
-        DB::transaction(function () use ($request, $ambassadorApplication, $validated, $oldStatus, $newStatus) {
+        DB::transaction(function () use ($request, $ambassadorApplication, $validated, &$oldStatus, $newStatus) {
+            // The status the row REALLY has now (a concurrent approve / reject may have moved it since this request loaded it): the
+            // ambassador record is kept in step from that, not from a stale copy.
+            $oldStatus = AmbassadorApplication::query()->lockForUpdate()->findOrFail($ambassadorApplication->id)->status;
+            if ($oldStatus === $newStatus) {
+                return;   // a concurrent request already made this very change
+            }
+
             $ambassadorApplication->update([
                 'status'                 => $newStatus,
                 'admin_notes'            => $validated['admin_notes'] ?? $ambassadorApplication->admin_notes,
@@ -273,17 +280,36 @@ class AdminAmbassadorApplicationController extends Controller
             ], 422);
         }
 
-        DB::transaction(function () use ($ambassadorApplication, $validated) {
+        $refusal = null;
+        DB::transaction(function () use ($ambassadorApplication, $validated, &$refusal) {
             $locked = AmbassadorApplication::query()->lockForUpdate()->findOrFail($ambassadorApplication->id);
+
+            // An ambassador is active or paused only while the application is approved; otherwise only «لم يعد سفيرًا» fits.
+            if ($validated['ambassador_status'] !== AmbassadorApplication::AMBASSADOR_FORMER && $locked->status !== 'approved') {
+                $refusal = 'لا يمكن جعل السفير نشطًا أو متوقفًا ما دام الطلب غير معتمد. اعتمد الطلب أولًا.';
+
+                return;
+            }
+
             app(AmbassadorProfileService::class)->changeStatus($locked, $validated['ambassador_status'], $validated['reason'] ?? null);
         });
+
+        if ($refusal !== null) {
+            return response()->json(['success' => false, 'message' => $refusal, 'errors' => ['ambassador_status' => [$refusal]]], 422);
+        }
+
+        // Deliberately NOT the whole application: holding this one permission does not open the applicant's data.
+        $fresh = $ambassadorApplication->fresh();
 
         return response()->json([
             'success' => true,
             'message' => 'تم تحديث حالة السفير.',
-            'data'    => new AmbassadorApplicationResource(
-                $ambassadorApplication->fresh()->load(['reviewer', 'statusUpdatedBy', 'user', 'notes.author', 'statusHistory.changedBy'])
-            ),
+            'data'    => [
+                'id'                      => $fresh->id,
+                'ambassador_status'       => $fresh->ambassador_status,
+                'ambassador_status_label' => $fresh->ambassadorStatusLabel(),
+                'ambassador_number'       => $fresh->ambassador_number,
+            ],
         ]);
     }
 
@@ -452,7 +478,8 @@ class AdminAmbassadorApplicationController extends Controller
             return response()->json(['success' => false, 'message' => 'غير مصرح.'], 403);
         }
 
-        $ambassadorApplication->update(['deleted_by' => $request->user()->id]);
+        // A deleted record must not keep holding its account's one-and-only ambassador slot.
+        $ambassadorApplication->update(['deleted_by' => $request->user()->id, 'user_id' => null]);
         $ambassadorApplication->delete();
 
         return response()->json(['success' => true, 'message' => 'تم حذف الطلب.']);
