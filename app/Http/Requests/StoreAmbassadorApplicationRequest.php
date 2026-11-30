@@ -18,6 +18,7 @@ class StoreAmbassadorApplicationRequest extends FormRequest
 
         return [
             // ── Step 1: Personal Information ─────────────────────────────────
+            'draft_token'      => ['nullable', 'string', 'max:80'],
             'full_name'        => ['required', 'string', 'min:2', 'max:100', 'regex:/^[\p{L}\s\-\.\']+$/u'],
             'email'            => ['required', 'email:rfc,dns', 'max:255'],
             'mobile_phone'     => ['required', 'string', 'regex:/^\+?[0-9]{7,15}$/'],

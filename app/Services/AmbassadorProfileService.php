@@ -21,6 +21,9 @@ use Illuminate\Database\UniqueConstraintViolationException;
  */
 final class AmbassadorProfileService
 {
+    /** `submitter_proof` value: `created_by` was written from a real first-party sign-in (see the migration that adds the column). */
+    public const PROOF_FIRST_PARTY = 'first_party_session';
+
     /**
      * The number an applicant already received on applying (AMB-YYYY-NNNNNN). Derived from the id, so it is unique and stable;
      * issued into `ambassador_number` once and never recomputed from then on.
@@ -47,7 +50,7 @@ final class AmbassadorProfileService
             || $record->ambassador_status === AmbassadorApplication::AMBASSADOR_FORMER;
     }
 
-    /** The ambassador record of an account, or null. Looked up ONLY through the account itself — never through a client-sent id. */
+    /** The ambassador record linked to an account, whatever its state, or null. Looked up ONLY through the account itself. */
     public static function recordFor(User $user): ?AmbassadorApplication
     {
         return AmbassadorApplication::query()
@@ -57,9 +60,21 @@ final class AmbassadorProfileService
     }
 
     /**
+     * The ambassador record an account may SEE and use («ملف السفير», the sidebar entry): linked to it AND either activated, or the
+     * server proved the account's owner submitted the application. A link that rests on a matching email alone (or on a `created_by` of
+     * unknown origin) opens nothing: it is not enough to show an applicant's data to whoever owns that address.
+     */
+    public static function visibleRecordFor(User $user): ?AmbassadorApplication
+    {
+        $record = self::recordFor($user);
+
+        return $record && ($record->account_activated_at !== null || self::ownershipProven($record, $user)) ? $record : null;
+    }
+
+    /**
      * Keeps the ambassador record in step with the APPLICATION's status. Call it inside the transaction that changed the status.
      *   → approved                : the person becomes an ambassador when they were not one (number issued once, status active), and
-     *                               an eligible account with the same email is linked. A paused or former ambassador is NOT touched:
+     *                               the account the applicant was signed in to (proven) is linked: never one that only shares an email. A paused or former ambassador is NOT touched:
      *                               reinstating them is the permission's decision, not a side effect of the workflow;
      *   approved → anything else  : an active or paused ambassador becomes «لم يعد سفيرًا» (former), recorded in the audit log.
      */
@@ -82,7 +97,7 @@ final class AmbassadorProfileService
                 $this->audit($application, $before, $changes['ambassador_status'], 'تفعيل تلقائي عند اعتماد الطلب');
             }
 
-            $this->linkByEmail($application);
+            $this->linkSubmitter($application);
 
             return;
         }
@@ -96,62 +111,41 @@ final class AmbassadorProfileService
     }
 
     /**
-     * May the server link this record to this account WITHOUT a person choosing the account? Only when the match is not just an
-     * email somebody typed:
-     *   - the applicant applied while signed in to that very account (created_by), or
-     *   - the account's email was verified BEFORE the application was submitted (so an account registered or verified afterwards with
-     *     somebody else's address cannot claim the record).
-     * Anything else is linked by a person: `php artisan ambassadors:link-accounts --application= --user= --apply`.
-     */
-    public static function canAutoLink(User $user, AmbassadorApplication $application): bool
-    {
-        if ($application->created_by && (int) $application->created_by === (int) $user->id) {
-            return true;
-        }
-
-        return $user->email_verified_at !== null
-            && $application->created_at !== null
-            && $user->email_verified_at->lte($application->created_at);
-    }
-
-    /**
      * Has the SERVER proven that whoever submitted this application is the owner of this account? Only when the application was
-     * submitted while signed in to that very account (`created_by`, written from the authenticated request, never from the form).
-     * An email that matches (even a verified one) proves only that somebody typed that address, so it never changes a role by itself.
+     * submitted while signed in to that very account AND `created_by` was written from a real first-party sign-in (`submitter_proof`).
+     * An email that matches (even a verified one) proves only that somebody typed that address; a `created_by` recorded before the
+     * marker existed (or from impersonation) cannot be trusted. None of those links an account or changes a role by itself.
      */
     public static function ownershipProven(AmbassadorApplication $application, User $user): bool
     {
-        return $application->created_by !== null && (int) $application->created_by === (int) $user->id;
+        return $application->created_by !== null
+            && (int) $application->created_by === (int) $user->id
+            && $application->submitter_proof === self::PROOF_FIRST_PARTY;
+    }
+
+    /** The CLI's rule for linking in bulk: the same proof, plus an account that can actually sign in. */
+    public static function canAutoLink(User $user, AmbassadorApplication $application): bool
+    {
+        return $user->is_active && $user->email_verified_at !== null && self::ownershipProven($application, $user);
     }
 
     /**
-     * Links the record to the account that has the SAME email, when that is safe: the record is not linked yet, the account exists,
-     * is active, has a VERIFIED email that qualifies (canAutoLink), and does not hold another LIVE ambassador record. Never changes
-     * the account's role. Returns the account, or null when nothing was linked.
+     * Links the record to the account its applicant was SIGNED IN to when submitting (proven by the server), and ONLY then. A matching
+     * email, even a verified one, links nothing: the record stays «بانتظار ربط الحساب» until an authorised admin verifies ownership and
+     * links it by hand (AmbassadorActivationService::link). Never changes the account's role. Returns the account, or null.
      */
-    public function linkByEmail(AmbassadorApplication $application, string $via = 'approval'): ?User
+    public function linkSubmitter(AmbassadorApplication $application, string $via = 'approval'): ?User
     {
-        if ($application->user_id || ! $application->email) {
+        if ($application->user_id || ! $application->created_by) {
             return null;
         }
 
-        // The account the applicant was SIGNED IN to when submitting comes first: the server saw that, whatever email they typed in the
-        // form. Only then the account that merely has the same email.
-        $user = $application->created_by
-            ? User::query()->whereKey($application->created_by)->where('is_active', true)->whereNotNull('email_verified_at')->first()
-            : null;
-
-        $user ??= User::query()
-            ->whereRaw('LOWER(email) = ?', [mb_strtolower(trim($application->email))])
-            ->where('is_active', true)
-            ->whereNotNull('email_verified_at')
-            ->first();
-
+        $user = User::query()->whereKey($application->created_by)->first();
         if (! $user || ! self::canAutoLink($user, $application)) {
             return null;
         }
 
-        return $this->linkAccount($application, $user, $via) ? $user : null;
+        return $this->linkAccount($application, $user, $via, ['ownership' => 'application_signed_in']) ? $user : null;
     }
 
     /**
@@ -159,14 +153,15 @@ final class AmbassadorProfileService
      * live record. A former ambassador who applies again MOVES their account to the new record; trashed records count too, because
      * they still occupy the unique slot.
      */
-    public function linkAccount(AmbassadorApplication $application, User $user, string $via): bool
+    public function linkAccount(AmbassadorApplication $application, User $user, string $via, array $meta = []): bool
     {
         if (! $this->freeAccountOf($user, $application)) {
             return false;
         }
 
         try {
-            $application->update(['user_id' => $user->id]);
+            // a new link starts un-activated: an activation recorded for a previous account must not carry over
+            $application->update(['user_id' => $user->id, 'account_activated_at' => null, 'account_activated_by' => null, 'activation_role_before' => null]);
         } catch (UniqueConstraintViolationException) {
             // Two approvals for the same email raced: the other one holds the account. The approval itself must not fail over a link.
             $application->user_id = null;
@@ -181,7 +176,7 @@ final class AmbassadorProfileService
             $application->full_name,
             ['user_id' => null],
             ['user_id' => $user->id],
-            ['via' => $via, 'ambassador_number' => $application->ambassador_number],
+            ['via' => $via, 'ambassador_number' => $application->ambassador_number] + $meta,
         );
 
         return true;
@@ -203,6 +198,10 @@ final class AmbassadorProfileService
         }
 
         $holder->user_id = null;
+        // the activation belonged to THAT account: it never travels with the record to whoever is linked next
+        $holder->account_activated_at = null;
+        $holder->account_activated_by = null;
+        $holder->activation_role_before = null;
         $holder->saveQuietly();
 
         return true;

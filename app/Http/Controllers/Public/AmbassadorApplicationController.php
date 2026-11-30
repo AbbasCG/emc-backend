@@ -10,6 +10,7 @@ use App\Jobs\ProcessAmbassadorFile;
 use App\Models\AmbassadorApplication;
 use App\Models\AmbassadorApplicationFile;
 use App\Models\AmbassadorApplicationStatusHistory;
+use App\Services\AmbassadorProfileService;
 use App\Services\EmailService;
 use App\Services\NotificationService;
 use App\Support\ApiCredential;
@@ -25,19 +26,31 @@ class AmbassadorApplicationController extends Controller
      * Submit a full application.
      *
      * Duplicate-detection strategy:
-     *  - Draft record:              reuse and finalize (never treat as duplicate)
-     *  - Partial failed submission: has is_draft=false but no status-history row → reuse and finalize
+     *  - Draft record:              finalized ONLY by whoever holds its draft token, or by the first-party sign-in that created it
+     *  - Partial failed submission: has is_draft=false but no status-history row → finalized only by the first-party sign-in that
+     *                               created it (it has no token); anybody else gets a NEW record and the old one is left alone
      *  - Valid submitted:           has is_draft=false AND at least one status-history row → 409
      *  - Cancelled / rejected:      always allow reapplication
+     * An email typed in the form is never a key to somebody else's record.
      */
     public function store(StoreAmbassadorApplicationRequest $request): JsonResponse
     {
         try {
-            $data = $request->validated();
+            // the draft token only decides WHO may finalize a draft (mayFinalize); it is never stored on the new record
+            $data = collect($request->validated())->except('draft_token')->all();
             $email = $request->email;
 
+            // A valid draft token names ITS draft: that draft is finalized even when somebody else already submitted a record with the
+            // same email (a stranger must not be able to block the owner of a draft by submitting first).
+            $tokenDraft = null;
+            $draftToken = (string) $request->input('draft_token', '');
+            if ($draftToken !== '') {
+                $candidate = AmbassadorApplication::where('draft_token', $draftToken)->where('is_draft', true)->where('email', $email)->first();
+                $tokenDraft = $candidate && hash_equals((string) $candidate->draft_token, $draftToken) ? $candidate : null;
+            }
+
             // Look for any non-cancelled record from the same email in the last 30 days
-            $existing = AmbassadorApplication::where('email', $email)
+            $existing = $tokenDraft ?? AmbassadorApplication::where('email', $email)
                 ->whereNotIn('status', ['cancelled', 'rejected'])
                 ->where('created_at', '>=', now()->subDays(30))
                 ->latest()
@@ -49,19 +62,24 @@ class AmbassadorApplicationController extends Controller
 
                 // True duplicate: was fully submitted (has history, not a draft)
                 if (! $isDraft && $hasHistory) {
+                    // The reference number goes only to the account that submitted it (proven sign-in); a stranger who typed the same
+                    // email learns that a record exists, nothing more (the owner already has the number in the confirmation email).
+                    $submitter = $this->signedInSubmitterId($request);
+                    $owns = $submitter !== null && $existing->created_by !== null && (int) $existing->created_by === $submitter
+                        && $existing->submitter_proof === AmbassadorProfileService::PROOF_FIRST_PARTY;
+
                     return response()->json([
                         'success' => false,
                         'code'    => 'APPLICATION_ALREADY_SUBMITTED',
                         'message' => 'لقد تم إرسال طلب سابق بهذا البريد الإلكتروني.',
-                        'data'    => [
-                            'reference_number' => $this->referenceNumber($existing),
-                        ],
+                        'data'    => $owns ? ['reference_number' => $this->referenceNumber($existing)] : (object) [],
                     ], 409);
                 }
 
-                // Recoverable: either a draft or a failed partial submission
-                // → update it and finalize in the same transaction below
-                $applicationToFinalize = $existing;
+                // Recoverable (a draft, or a failed partial submission): finalized only by its owner. The owner is whoever holds the
+                // draft token it was saved under, or the first-party sign-in that created it. Anyone else (a stranger who typed the same
+                // email) does not touch it: their submission becomes a record of its own.
+                $applicationToFinalize = $this->mayFinalize($request, $existing) ? $existing : null;
             } else {
                 $applicationToFinalize = null;
             }
@@ -90,10 +108,12 @@ class AmbassadorApplicationController extends Controller
                     // Who submitted is who is signed in NOW (not who saved the draft): it is the only server-side proof that the
                     // applicant owns the account the application will be linked to.
                     $fields['created_by'] = $this->signedInSubmitterId($request);
+                    $fields['submitter_proof'] = $fields['created_by'] ? AmbassadorProfileService::PROOF_FIRST_PARTY : null;
                     $applicationToFinalize->update($fields);
                     $app = $applicationToFinalize->fresh();
                 } else {
                     $fields['created_by'] = $this->signedInSubmitterId($request);
+                    $fields['submitter_proof'] = $fields['created_by'] ? AmbassadorProfileService::PROOF_FIRST_PARTY : null;
                     $app = AmbassadorApplication::create($fields);
                 }
 
@@ -172,6 +192,22 @@ class AmbassadorApplicationController extends Controller
         }
     }
 
+    /** May this request finalize this recoverable record? Its draft token, or the first-party sign-in that created it. */
+    private function mayFinalize(Request $request, AmbassadorApplication $existing): bool
+    {
+        $token = (string) $request->input('draft_token', '');
+        if ($existing->is_draft && $token !== '' && $existing->draft_token && hash_equals((string) $existing->draft_token, $token)) {
+            return true;
+        }
+
+        $submitter = $this->signedInSubmitterId($request);
+
+        return $submitter !== null
+            && $existing->created_by !== null
+            && (int) $existing->created_by === $submitter
+            && $existing->submitter_proof === AmbassadorProfileService::PROOF_FIRST_PARTY;
+    }
+
     /**
      * The id recorded as «who submitted»: the account the request is signed in as, but ONLY for a real first-party sign-in. A staff member
      * acting through impersonation (or any scoped / preview credential) must not manufacture the proof that the applicant owns the
@@ -212,6 +248,7 @@ class AmbassadorApplicationController extends Controller
                 'is_draft'    => true,
                 'draft_token' => $token,
                 'created_by'  => $this->signedInSubmitterId($request),
+                'submitter_proof' => $this->signedInSubmitterId($request) ? AmbassadorProfileService::PROOF_FIRST_PARTY : null,
             ]));
         }
 

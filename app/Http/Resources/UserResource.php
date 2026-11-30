@@ -86,7 +86,7 @@ class UserResource extends JsonResource
                 \App\Models\VolunteerPointRedemption::where('user_id', $this->id)->sum('points')
             )),
             // True when this account is linked to an ambassador record: the sidebar then offers «ملف السفير» whatever the account's role.
-            'is_ambassador'              => $this->when($isSelf, fn () => \App\Services\AmbassadorProfileService::recordFor($this->resource) !== null),
+            'is_ambassador'              => $this->when($isSelf, fn () => \App\Services\AmbassadorProfileService::visibleRecordFor($this->resource) !== null),
             'is_active'                  => $this->is_active ?? true,
             // True while the account still holds a temporary password: the SPA must send the user to the change-password screen.
             'must_change_password'       => $this->when($isSelf, fn () => (bool) $this->must_change_password),

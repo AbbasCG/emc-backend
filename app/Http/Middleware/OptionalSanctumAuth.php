@@ -22,6 +22,14 @@ class OptionalSanctumAuth
         }
 
         $accessToken = PersonalAccessToken::findToken($token);
+
+        // An expired token is no sign-in at all, exactly as Sanctum's own guard treats it on an `auth:sanctum` route (it answers 401
+        // there); on an optional route the caller simply carries on as a guest. Without this an expired or stolen-and-expired token
+        // kept acting as its user for ever on every optional-auth route (enrolling, submitting a form, an ambassador application).
+        if ($accessToken && $this->isExpired($accessToken)) {
+            $accessToken = null;
+        }
+
         $user = $accessToken?->tokenable;
 
         // EnsureUserIsActive ran BEFORE this middleware (it is appended to the whole api group), when no user was resolved yet, so a
@@ -44,5 +52,14 @@ class OptionalSanctumAuth
         }
 
         return $next($request);
+    }
+
+    /** The same two rules Sanctum's guard applies: the global `sanctum.expiration` (minutes since creation) and the token's own `expires_at`. */
+    private function isExpired(PersonalAccessToken $token): bool
+    {
+        $minutes = config('sanctum.expiration');
+
+        return ($minutes && (! $token->created_at || $token->created_at->lte(now()->subMinutes((int) $minutes))))
+            || ($token->expires_at && $token->expires_at->isPast());
     }
 }

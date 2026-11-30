@@ -2536,6 +2536,7 @@ Route::middleware(['auth:sanctum', 'permission:ambassadors.change_status'])->gro
 // «تفعيل حساب السفير» (the account's role becomes «سفير», the profile is switched on, one message is queued): its own permission.
 Route::middleware(['auth:sanctum', 'permission:ambassadors.activate_account'])->group(function () {
     Route::post('admin/ambassador-applications/{ambassadorApplication}/activate-account', [AdminAmbassadorApplicationController::class, 'activateAccount'])->middleware('throttle:30,1');
+    Route::post('admin/ambassador-applications/{ambassadorApplication}/link-account', [AdminAmbassadorApplicationController::class, 'linkAccount'])->middleware('throttle:30,1');
 });
 
 // ─── «مهامي»: the signed-in user's OWN assigned tasks, for any authenticated member ───────────────
