@@ -101,3 +101,23 @@ DDL في MySQL **ليس معاملاتيًا**: كل `CREATE TABLE` أو `ALTER 
 ## 4. سياسة Mass Assignment
 
 كل نماذج LifeOS تستخدم `$guarded = ['*']`. أي `fill()` أو `create([...])` أو `update([...])` يرمي `MassAssignmentException` بدل تجاهل الحقول بصمت. التعديل يجري فقط عبر طرق داخلية صريحة في E2 وما بعدها (§2). أما الاختبارات، فتستخدم Fixtures غير محمية (`Model::unguard`) داخل الاختبار فقط.
+
+### ما يبقى متاحًا للكود الداخلي في E2 (مُختبَر)
+
+اختبار `test_internal_write_paths_still_work_under_full_guard` يثبت أن الحماية الكاملة لا تعيق المسارات التي يحتاجها E2:
+
+- `insertOrIgnore` لإنشاء صف حالة التذكرة دون تكرار.
+- `UPDATE … WHERE version = :read` (تحديث شرطي ذرّي)، و`increment`.
+- `forceCreate` و`forceFill`، مباشرة أو عبر علاقة مثل `$connection->streams()->forceCreate([...])`.
+
+أما المساعدات التي تمر عبر `fill()`، مثل `create` و`firstOrCreate` و`updateOrCreate` و`update([...])`، فتُرفض عمدًا. يجب أن يستخدم E2 بدائلها الصريحة.
+
+### قواعد `forceFill` و`forceCreate`
+
+`forceFill` يتجاوز الحماية، لذلك:
+
+1. **لا يُمرَّر إليه أبدًا** `$request->all()` أو `$request->validated()` أو `$request->input(...)`، ولا أي مصفوفة قادمة من خارج النظام، ومنها ردود LifeOS.
+2. يُستدعى فقط داخل طرق داخلية في `App\Integrations\LifeOs`. هذه الطرق تأخذ **معاملات مُسمّاة ومُنمَّطة**، وتبني المصفوفة بنفسها بمفاتيح ثابتة في الكود، مثل `markConfirmed(OutboxEvent $e, int $appliedVersion)` لا `update(array $data)`.
+3. Controllers وForm Requests لا تكتب في نماذج LifeOS مباشرة، بل تستدعي تلك الطرق الداخلية.
+4. القيم القادمة من LifeOS (`applied_version`، أكواد الأخطاء، `owner_ref`) تُتحقَّق من صيغتها ونطاقها قبل تمريرها كمعاملات مُنمَّطة.
+5. مراجعة كود E2 تتحقق من هذه القواعد، ويضاف اختبار يمرّر حقولًا إضافية غير متوقعة في الطلب ويؤكد أنها لا تصل إلى قاعدة البيانات. الفحص النصي للكود وحده لا يكفي دليلًا.

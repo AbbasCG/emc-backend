@@ -205,6 +205,48 @@ class LifeOsFoundationTest extends TestCase
         $this->assertSame(1, $chain['event']->fresh()->attempts);
     }
 
+    /**
+     * Full guarding must not get in the way of the write paths E2 will use: explicit forceFill /
+     * forceCreate (also through relations), atomic conditional UPDATEs, increment and
+     * insertOrIgnore. Only array mass assignment from untrusted input is blocked.
+     */
+    public function test_internal_write_paths_still_work_under_full_guard(): void
+    {
+        $chain = $this->withUnguardedFixtures(fn () => $this->seedFullChain());
+        Model::reguard();
+
+        // insertOrIgnore: idempotent creation of the ticket-state row.
+        $ticket = $this->withUnguardedFixtures(fn () => $this->lifeosTicket());
+        $this->assertSame(1, TicketState::query()->insertOrIgnore(['ticket_id' => $ticket->id, 'version' => 0, 'last_cycle_number' => 0, 'sync_required' => false, 'created_at' => now(), 'updated_at' => now()]));
+        $this->assertSame(0, TicketState::query()->insertOrIgnore(['ticket_id' => $ticket->id, 'version' => 0, 'last_cycle_number' => 0, 'sync_required' => false, 'created_at' => now(), 'updated_at' => now()]));
+
+        // Atomic conditional version allocation: succeeds once for the version that was read.
+        $state = $chain['state'];
+        $allocate = fn (int $read) => TicketState::query()->whereKey($state->id)->where('version', $read)
+            ->update(['version' => DB::raw('version + 1')]);
+        $this->assertSame(1, $allocate(1));
+        $this->assertSame(0, $allocate(1), 'a stale read must not allocate again');
+        $this->assertSame(2, $state->fresh()->version);
+
+        // Conditional generation bump and increment.
+        $this->assertSame(1, Connection::query()->whereKey($chain['connection']->id)->where('generation', 1)
+            ->update(['generation' => DB::raw('generation + 1')]));
+        $chain['connection']->increment('consecutive_failures');
+        $this->assertSame(2, $chain['connection']->fresh()->generation);
+        $this->assertSame(1, $chain['connection']->fresh()->consecutive_failures);
+
+        // forceCreate (directly and through a relation) and forceFill.
+        $other = $this->withUnguardedFixtures(fn () => $this->lifeosTicket());
+        $stream = $chain['connection']->streams()->forceCreate(['ticket_id' => $other->id]);
+        $this->assertSame($chain['connection']->id, $stream->connection_id);
+        $stream->forceFill(['required_version' => 3, 'next_due_at' => now()])->save();
+        $this->assertSame(3, $stream->fresh()->required_version);
+
+        // Whereas the convenience helpers that mass-assign are refused under the guard.
+        $this->expectException(MassAssignmentException::class);
+        $chain['connection']->streams()->firstOrCreate(['ticket_id' => $ticket->id]);
+    }
+
     // ── connection identity ────────────────────────────────────────────────
 
     public function test_connection_stores_generation_owner_ref_and_defaults(): void
