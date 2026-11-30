@@ -85,6 +85,7 @@ class InstructorSubmissionController extends Controller
             })
             ->when($request->filled('status'), fn ($q) => $this->applyInstructorStatusFilter($q, (string) $request->query('status')))
             ->orderByDesc('submitted_at')
+            ->orderByDesc('id')   // a tiebreaker: equal timestamps must not move a row between pages
             ->paginate($perPage);
 
         $this->hydrateLearningPathMap($profile, $courseIds);

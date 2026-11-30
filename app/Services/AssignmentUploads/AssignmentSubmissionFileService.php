@@ -4,6 +4,7 @@ namespace App\Services\AssignmentUploads;
 
 use App\Models\AssignmentSubmission;
 use App\Models\AssignmentSubmissionFile;
+use App\Support\SubmissionFilePreview;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -183,27 +184,39 @@ class AssignmentSubmissionFileService
             $name = basename((string) $submission->file_path);
             $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
 
+            $mime = $this->policy->canonicalMime($ext);
+            $kind = SubmissionFilePreview::kindForMime($mime);
+            // The legacy single file is shown through the instructor file endpoint, which is inline for images and PDFs only.
+            $inline = in_array($kind, [SubmissionFilePreview::PDF, SubmissionFilePreview::IMAGE], true);
+
             return [[
                 'id'           => 'legacy',
                 'name'         => $name,
                 'size'         => null,
-                'mime'         => $this->policy->canonicalMime($ext),
+                'mime'         => $mime,
                 'download_url' => route('submissions.download', $submission->id),
+                'preview_kind' => $inline ? $kind : null,
+                'preview_url'  => $inline ? route('instructor.submissions.file', $submission->id) : null,
             ]];
         }
 
         return [];
     }
 
-    /** @return array{id:int,name:string,size:int,mime:string,download_url:string} */
+    /** @return array{id:int,name:string,size:int,mime:string,download_url:string,preview_kind:?string,preview_url:?string} */
     public function presentFile(AssignmentSubmission $submission, AssignmentSubmissionFile $file): array
     {
+        $kind = SubmissionFilePreview::kindForMime($file->mime);
+
         return [
             'id'           => $file->id,
             'name'         => $file->original_name,
             'size'         => (int) $file->size_bytes,
             'mime'         => $file->mime,
             'download_url' => route('submissions.files.download', ['submission' => $submission->id, 'file' => $file->id]),
+            // pdf | image | text, or null when the file can only be downloaded (Office documents, archives…).
+            'preview_kind' => $kind,
+            'preview_url'  => $kind !== null ? route('submissions.files.preview', ['submission' => $submission->id, 'file' => $file->id]) : null,
         ];
     }
 }
