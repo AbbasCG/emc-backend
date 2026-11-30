@@ -28,9 +28,9 @@ class EmailService
         string   $subject,
         array    $payload = [],
         array    $context = [],
-    ): void {
+    ): ?int {
         if (trim($toEmail) === '' || !filter_var($toEmail, FILTER_VALIDATE_EMAIL)) {
-            return;
+            return null;
         }
 
         // ONE decision for every email (App\Services\EmailDeliveryPolicy): eligible recipient, central pause, personal choice, central
@@ -40,8 +40,9 @@ class EmailService
         $decision = EmailDeliveryPolicy::decide($key, EmailDeliveryPolicy::resolveUser($userId, $toEmail), $ignorePersonalChoice);
 
         if (! $decision['send']) {
+            $skippedLogId = null;
             try {
-                NotificationLog::create([
+                $skippedLogId = NotificationLog::create([
                     'channel'              => 'email',
                     'type'                 => $key,
                     'recipient'            => $toEmail,
@@ -56,12 +57,12 @@ class EmailService
                     'related_session_id'   => $context['related_session_id'] ?? null,
                     'related_ticket_id'    => $context['related_ticket_id'] ?? null,
                     'related_assignment_id' => $context['related_assignment_id'] ?? null,
-                ]);
+                ])->id;
             } catch (\Throwable $e) {
                 Log::error('EmailService skipped logging failed', ['key' => $key, 'error' => $e->getMessage()]);
             }
 
-            return;
+            return $skippedLogId;
         }
 
         try {
@@ -86,6 +87,8 @@ class EmailService
 
             SendLoggedEmailJob::dispatch($mailable, $toEmail, $toName, $log->id)
                 ->onQueue('emails');
+
+            return (int) $log->id;
         } catch (\Throwable $e) {
             Log::error('EmailService dispatch failed', [
                 'key'   => $key,
@@ -93,5 +96,7 @@ class EmailService
                 'error' => $e->getMessage(),
             ]);
         }
+
+        return null;
     }
 }

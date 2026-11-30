@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources;
 
+use App\Services\AmbassadorActivationService;
 use App\Services\AmbassadorProfileService;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
@@ -23,10 +24,18 @@ class AmbassadorApplicationResource extends JsonResource
             // «ملف السفير»: the number is plain reference data; the ambassador's OWN status field (and the linked account) exist only
             // for a viewer who may change it, so the field's presence follows the permission.
             'ambassador_number'            => $this->ambassador_number,
+            // «بانتظار ربط الحساب» / «بانتظار تفعيل الحساب» / «مفعَّل»: no personal data, so every staff viewer sees it.
+            'ambassador_account_state'     => AmbassadorActivationService::stateOf($this->resource),
             'can_change_ambassador_status' => $canChangeAmbassador = AmbassadorProfileService::canChangeStatus($request->user()),
             $this->mergeWhen($canChangeAmbassador && $this->ambassador_status !== null, fn () => [
                 'ambassador_status'       => $this->ambassador_status,
                 'ambassador_status_label' => $this->ambassadorStatusLabel(),
+            ]),
+            // The activation panel (the linked account with its role and email verification, the message state): for someone who may change
+            // the status or activate the account.
+            // (only where the status history is loaded, i.e. the details view: the list does not pay for it row by row)
+            $this->mergeWhen($this->resource->relationLoaded('statusHistory') && ($canChangeAmbassador || AmbassadorActivationService::canActivate($request->user())) && $this->ambassador_status !== null, fn () => [
+                'activation' => app(AmbassadorActivationService::class)->describe($this->resource, $request->user()),
             ]),
             $this->mergeWhen($canChangeAmbassador, fn () => [
                 'linked_account' => $this->user_id

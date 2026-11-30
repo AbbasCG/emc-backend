@@ -122,6 +122,15 @@ final class Permissions
     const AMBASSADORS_CHANGE_STATUS = 'ambassadors.change_status';
 
     /**
+     * Activate an approved ambassador's ACCOUNT: POST /api/admin/ambassador-applications/{id}/activate-account switches the linked
+     * account's role to `ambassador` (with an explicit confirmation when it holds any other role: the system stores ONE role per
+     * account), turns the profile on and queues the activation message once. Replaces roles, so grant it deliberately. (Approving an
+     * application still activates a verified LEARNER account by itself: that is part of the approval, not of this permission.)
+     * Part of all(): super_admin / tech_admin hold it; nobody else by default (no role, no migration grant).
+     */
+    const AMBASSADORS_ACTIVATE_ACCOUNT = 'ambassadors.activate_account';
+
+    /**
      * Operational TASK writes on the global board (/dashboard/operations/board) and the task screens. Three independent keys:
      * holding one never implies another (create + assign does NOT allow editing an existing task, and editing does not allow
      * assigning). Reading the board stays with its own role list / page access; hr_tasks.view stays read-only.
@@ -303,7 +312,7 @@ final class Permissions
             self::VIEW_DEPARTMENTS, self::MANAGE_DEPARTMENTS, self::VIEW_TASKS, self::MANAGE_TASKS,
             self::VIEW_MEETINGS, self::MANAGE_MEETINGS, self::VIEW_FORMS, self::MANAGE_FORMS,
             // HR
-            self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW, self::AMBASSADORS_CHANGE_STATUS,
+            self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW, self::AMBASSADORS_CHANGE_STATUS, self::AMBASSADORS_ACTIVATE_ACCOUNT,
             // Task writes (the board): create / assign / update, independently grantable
             self::TASKS_CREATE, self::TASKS_ASSIGN, self::TASKS_UPDATE, self::TASKS_MANAGE_ALL_DEPARTMENTS,
             // Partnerships
@@ -578,7 +587,7 @@ final class Permissions
             'finance'      => [self::VIEW_PAYMENTS, self::MANAGE_PAYMENTS, self::VIEW_REVENUE, self::MANAGE_COUPONS, self::MANAGE_SCHOLARSHIPS, self::VIEW_FINANCIAL_REPORTS],
             'certificates' => [self::VIEW_CERTIFICATES, self::MANAGE_CERTIFICATES, self::ISSUE_CERTIFICATES, self::REVOKE_CERTIFICATES],
             'operations'   => [self::VIEW_DEPARTMENTS, self::MANAGE_DEPARTMENTS, self::VIEW_TASKS, self::MANAGE_TASKS, self::VIEW_MEETINGS, self::MANAGE_MEETINGS, self::VIEW_FORMS, self::MANAGE_FORMS],
-            'hr'           => [self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW, self::AMBASSADORS_CHANGE_STATUS],
+            'hr'           => [self::VIEW_VOLUNTEERS, self::MANAGE_VOLUNTEERS, self::VIEW_TEAM, self::MANAGE_TEAM, self::CONSULTANT_APPLICATIONS_VIEW, self::HR_TASKS_VIEW, self::AMBASSADORS_CHANGE_STATUS, self::AMBASSADORS_ACTIVATE_ACCOUNT],
             'tasks'        => [self::TASKS_CREATE, self::TASKS_ASSIGN, self::TASKS_UPDATE, self::TASKS_MANAGE_ALL_DEPARTMENTS],
             'partnerships' => [self::VIEW_PARTNERS, self::MANAGE_PARTNERS, self::VIEW_PARTNER_REPORTS],
             'marketing'    => [self::VIEW_MARKETING, self::MANAGE_MARKETING],

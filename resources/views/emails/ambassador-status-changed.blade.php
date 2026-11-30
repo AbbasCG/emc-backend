@@ -46,7 +46,32 @@
 
     <div class="status-badge {{ $badgeClass }}">{{ $statusLabel }}</div>
 
-    @if($newStatus === 'approved')
+    @if($newStatus === 'approved' && ($variant ?? null) === 'activated')
+      <p>تهانينا! <strong>تم تفعيل ملفك</strong> كسفير في برنامج سفراء التحول الرقمي، ويمكنك الآن الدخول إلى «ملف السفير» ومتابعة رقمك وحالتك وبياناتك.</p>
+      @if($ambassadorNumber)
+        <div class="interview-box"><p>رقم السفير: <strong dir="ltr">{{ $ambassadorNumber }}</strong></p></div>
+      @endif
+      @if($actionUrl)
+        <p><a href="{{ $actionUrl }}" style="display:inline-block;background:#0077B6;color:#fff;text-decoration:none;font-weight:900;padding:12px 26px;border-radius:12px;">افتح ملف السفير</a></p>
+      @endif
+    @elseif($newStatus === 'approved' && ($variant ?? null) === 'pending_link')
+      <p>تهانينا! تمت الموافقة على طلبك للانضمام إلى برنامج سفراء التحول الرقمي. لم نجد حتى الآن حسابًا على المنصة مرتبطًا ببريدك، ولن نكتب «تم تفعيل ملفك» قبل أن يُفعَّل فعلًا.</p>
+      <p>الخطوة المطلوبة: أنشئ حسابًا على منصة EMC <strong>بالبريد نفسه الذي قدّمت به الطلب</strong> ثم وثّق بريدك من رسالة التحقق. بعدها يربط فريق المركز بيانات سفيرك بحسابك ويفعّل ملفك، وتصلك رسالة تأكيد عند التفعيل.</p>
+      @if($ambassadorNumber)
+        <div class="interview-box"><p>رقم السفير: <strong dir="ltr">{{ $ambassadorNumber }}</strong></p></div>
+      @endif
+      @if($actionUrl)
+        <p><a href="{{ $actionUrl }}" style="display:inline-block;background:#0077B6;color:#fff;text-decoration:none;font-weight:900;padding:12px 26px;border-radius:12px;">إنشاء حساب أو تسجيل الدخول</a></p>
+      @endif
+    @elseif($newStatus === 'approved' && ($variant ?? null) === 'pending_activation')
+      <p>تهانينا! تمت الموافقة على طلبك للانضمام إلى برنامج سفراء التحول الرقمي، وقد رُبط حسابك ببيانات السفير. بقيت مراجعة الإدارة لتفعيل الملف، وسنرسل لك رسالة «تم تفعيل ملفك» عند اكتمالها.</p>
+      @if($ambassadorNumber)
+        <div class="interview-box"><p>رقم السفير: <strong dir="ltr">{{ $ambassadorNumber }}</strong></p></div>
+      @endif
+      @if($actionUrl)
+        <p><a href="{{ $actionUrl }}" style="display:inline-block;background:#0077B6;color:#fff;text-decoration:none;font-weight:900;padding:12px 26px;border-radius:12px;">تسجيل الدخول</a></p>
+      @endif
+    @elseif($newStatus === 'approved')
       <p>تهانينا! تمت الموافقة على طلبك للانضمام إلى برنامج سفراء التحول الرقمي. سيتواصل معك أحد أعضاء الفريق لإخبارك بالخطوات التالية.</p>
     @elseif($newStatus === 'rejected')
       <p>نشكرك على اهتمامك. للأسف، لا يتوافق طلبك مع متطلباتنا الحالية للبرنامج. نشجعك على إعادة التقديم في المستقبل.</p>

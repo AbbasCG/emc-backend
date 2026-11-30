@@ -30,6 +30,7 @@ class AmbassadorApplication extends Model
     protected $fillable = [
         'uuid', 'status', 'is_draft', 'draft_token',
         'user_id', 'ambassador_number', 'ambassador_status',
+        'account_activated_at', 'account_activated_by', 'activation_role_before', 'acceptance_email_kind', 'acceptance_email_log_id',
         'full_name', 'email', 'mobile_phone', 'nationality', 'gender', 'date_of_birth', 'country', 'city',
         'university_name', 'university_type', 'faculty', 'major', 'study_year', 'student_number',
         'student_status', 'expected_graduation_date',
@@ -72,6 +73,7 @@ class AmbassadorApplication extends Model
         'can_attend_weekly_meetings'          => 'boolean',
         'is_draft'                            => 'boolean',
         'reviewed_at'                         => 'datetime',
+        'account_activated_at'                => 'datetime',
         'status_updated_at'                   => 'datetime',
         'interview_scheduled_at'              => 'datetime',
     ];
