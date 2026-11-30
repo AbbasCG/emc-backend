@@ -16,12 +16,11 @@ class DeliveryStream extends Model
     protected $table = 'lifeos_delivery_streams';
 
     /**
-     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
-     * explicit integration code (forceFill / atomic updates), never from request input.
+     * Least privilege: NOTHING is mass-assignable. Identity, counters, tokens, state and
+     * bookkeeping change only through explicit internal methods (added from E2) that use
+     * forceFill / atomic conditional UPDATEs inside a transaction — never from request input.
      */
-    protected $fillable = [
-        'sync_required', 'sync_reason', 'sync_required_at', 'last_sync_at', 'last_auto_sync_at', 'last_snapshot_sha256', 'next_due_at',
-    ];
+    protected $guarded = ['*'];
 
     protected $hidden = ['lease_token'];
 

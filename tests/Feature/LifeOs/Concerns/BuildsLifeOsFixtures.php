@@ -28,6 +28,12 @@ trait BuildsLifeOsFixtures
         Model::reguard();
     }
 
+    /** Runs fixture code unguarded, then restores the previous guard state. */
+    protected function withUnguardedFixtures(callable $callback): mixed
+    {
+        return Model::unguarded($callback);
+    }
+
     protected function lifeosTicket(array $over = []): Ticket
     {
         $creator = User::factory()->create();
