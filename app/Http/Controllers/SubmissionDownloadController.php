@@ -5,7 +5,10 @@ namespace App\Http\Controllers;
 use App\Models\AssignmentSubmission;
 use App\Models\AssignmentSubmissionFile;
 use App\Services\AssignmentUploads\AssignmentUploadPolicy;
+use App\Services\SubmissionPreviews\DocumentPreviewService;
+use App\Support\DocumentPreviewResponse;
 use App\Support\SubmissionAccess;
+use App\Support\SubmissionFilePreview;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -79,6 +82,25 @@ class SubmissionDownloadController extends Controller
         }
 
         [$name, $mime] = $this->describe($submission, $path);
+
+        // A Word document shown as a PDF made on this server (same answers as the multi-file preview endpoint). Access was
+        // decided above; the PDF is found by the file's content.
+        if ($request->boolean('preview') && SubmissionFilePreview::kindForMime($mime) === SubmissionFilePreview::DOCUMENT) {
+            $service = app(DocumentPreviewService::class);
+            $print = $service->fingerprint($disk, $path);
+            if ($print === null) {
+                return $this->json(['message' => 'الملف غير موجود.'], 404);
+            }
+
+            return DocumentPreviewResponse::make(
+                $service,
+                $service->request($disk, $path, $print[0], $print[1], DocumentPreviewService::mayStartFor($user, $submission)),
+                route('submissions.download', $submission->id),
+                $name,
+                self::SAFE_HEADERS,
+            );
+        }
+
         $safeMime = $this->safeMime($mime);
         $headers  = ['Content-Type' => $safeMime] + self::SAFE_HEADERS;
 

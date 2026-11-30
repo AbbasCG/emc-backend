@@ -10,14 +10,21 @@ namespace App\Support;
  *  - image : jpeg / png / webp (never SVG: it can hold script) -> <img>
  *  - text  : text/plain, text/csv                              -> served as inert text/plain, capped at TEXT_LIMIT bytes
  *
- * Everything else (Office documents, archives such as .zip / .rar / .7z, anything unknown) has NO preview: the instructor
- * downloads it. There is deliberately no conversion service and no third-party viewer: a student's work never leaves EMC.
+ *  - document: .docx only -> converted to a PDF on EMC's own server (LibreOffice headless, background job, private disk)
+ *
+ * Everything else (Excel, PowerPoint, legacy .doc, archives such as .zip / .rar / .7z, anything unknown) has NO preview: the
+ * instructor downloads it. There is deliberately no third-party viewer: a student's work never leaves EMC.
  */
 final class SubmissionFilePreview
 {
     public const PDF = 'pdf';
     public const IMAGE = 'image';
     public const TEXT = 'text';
+
+    /** A Word (.docx) document: shown as a PDF that EMC's own server converts in the background (DocumentPreviewService). */
+    public const DOCUMENT = 'document';
+
+    public const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
     /** At most this many bytes of a text file are sent to the preview (the rest is a download). */
     public const TEXT_LIMIT = 262144;
@@ -51,13 +58,14 @@ final class SubmissionFilePreview
         return $converted !== false ? $converted : mb_convert_encoding($raw, 'UTF-8', 'ISO-8859-1');
     }
 
-    /** @return 'pdf'|'image'|'text'|null */
+    /** @return 'pdf'|'image'|'text'|'document'|null */
     public static function kindForMime(?string $mime): ?string
     {
         $mime = strtolower(trim((string) $mime));
 
         return match (true) {
             $mime === 'application/pdf' => self::PDF,
+            $mime === self::DOCX_MIME => self::DOCUMENT,
             in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true) => self::IMAGE,
             in_array($mime, ['text/plain', 'text/csv'], true) => self::TEXT,
             default => null,

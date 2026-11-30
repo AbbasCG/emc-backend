@@ -26,7 +26,8 @@ return [
 
     'allowed_headers' => ['*'],
 
-    'exposed_headers' => ['Content-Disposition', 'X-Preview-Truncated'],
+    // X-Preview-Truncated: a long text file was cut. Retry-After: how long to wait before asking again while a Word preview is prepared.
+    'exposed_headers' => ['Content-Disposition', 'X-Preview-Truncated', 'Retry-After'],
 
     // Preflight cache in seconds (24 h in production, 0 in dev)
     'max_age' => (int) env('CORS_MAX_AGE', 600),

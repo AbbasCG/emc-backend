@@ -68,6 +68,9 @@ class AppServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
+        // Word attachment preview: LibreOffice headless is the only engine today; tests bind a fake in its place.
+        $this->app->singleton(\App\Services\SubmissionPreviews\OfficeToPdfConverter::class, \App\Services\SubmissionPreviews\LibreOfficePdfConverter::class);
+
         // Bind AiManager as a singleton so the same provider instance is reused
         $this->app->singleton(\App\AI\AiManager::class);
 
@@ -332,6 +335,11 @@ class AppServiceProvider extends ServiceProvider
         // Streaming a stored submission file.
         RateLimiter::for('submission_download', function (Request $request) {
             return Limit::perMinute(60)->by('submission-download:'.(($request->user('sanctum') ?? $request->user())?->id ?: $request->ip()));
+        });
+
+        // Showing a file in the review window (a Word preview is polled every 2-5 s while the server prepares it): per user.
+        RateLimiter::for('submission_preview', function (Request $request) {
+            return Limit::perMinute(240)->by('submission-preview:'.(($request->user('sanctum') ?? $request->user())?->id ?: $request->ip()));
         });
 
         // Payment write actions — 10 req/min per user

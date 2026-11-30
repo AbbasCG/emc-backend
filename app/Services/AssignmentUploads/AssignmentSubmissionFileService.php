@@ -4,6 +4,7 @@ namespace App\Services\AssignmentUploads;
 
 use App\Models\AssignmentSubmission;
 use App\Models\AssignmentSubmissionFile;
+use App\Services\SubmissionPreviews\DocumentPreviewService;
 use App\Support\SubmissionFilePreview;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
@@ -185,9 +186,11 @@ class AssignmentSubmissionFileService
             $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
 
             $mime = $this->policy->canonicalMime($ext);
-            $kind = SubmissionFilePreview::kindForMime($mime);
-            // The legacy single file is shown through the instructor file endpoint, which is inline for images and PDFs only.
+            $kind = $this->availableKind($mime);
+            // The legacy single file is shown through the instructor file endpoint: inline for images and PDFs, and a Word
+            // document as a converted PDF (`?preview=1`, the same answers as the multi-file preview).
             $inline = in_array($kind, [SubmissionFilePreview::PDF, SubmissionFilePreview::IMAGE], true);
+            $document = $kind === SubmissionFilePreview::DOCUMENT;
 
             return [[
                 'id'           => 'legacy',
@@ -195,8 +198,9 @@ class AssignmentSubmissionFileService
                 'size'         => null,
                 'mime'         => $mime,
                 'download_url' => route('submissions.download', $submission->id),
-                'preview_kind' => $inline ? $kind : null,
-                'preview_url'  => $inline ? route('instructor.submissions.file', $submission->id) : null,
+                'preview_kind' => ($inline || $document) ? $kind : null,
+                'preview_url'  => $inline ? route('instructor.submissions.file', $submission->id)
+                    : ($document ? route('instructor.submissions.file', ['submission' => $submission->id, 'preview' => 1]) : null),
             ]];
         }
 
@@ -206,7 +210,7 @@ class AssignmentSubmissionFileService
     /** @return array{id:int,name:string,size:int,mime:string,download_url:string,preview_kind:?string,preview_url:?string} */
     public function presentFile(AssignmentSubmission $submission, AssignmentSubmissionFile $file): array
     {
-        $kind = SubmissionFilePreview::kindForMime($file->mime);
+        $kind = $this->availableKind($file->mime);
 
         return [
             'id'           => $file->id,
@@ -214,9 +218,25 @@ class AssignmentSubmissionFileService
             'size'         => (int) $file->size_bytes,
             'mime'         => $file->mime,
             'download_url' => route('submissions.files.download', ['submission' => $submission->id, 'file' => $file->id]),
-            // pdf | image | text, or null when the file can only be downloaded (Office documents, archives…).
+            // pdf | image | text | document (Word, shown as a PDF made on this server), or null when the file can only be
+            // downloaded (Excel, PowerPoint, legacy .doc, archives…).
             'preview_kind' => $kind,
             'preview_url'  => $kind !== null ? route('submissions.files.preview', ['submission' => $submission->id, 'file' => $file->id]) : null,
         ];
+    }
+
+    /**
+     * The preview kind for a mime, as THIS server can honour it: a Word document is only offered as previewable when a
+     * converter is installed here, so a server without one keeps saying «download only» instead of promising a preview.
+     */
+    private function availableKind(?string $mime): ?string
+    {
+        $kind = SubmissionFilePreview::kindForMime($mime);
+
+        if ($kind === SubmissionFilePreview::DOCUMENT && ! app(DocumentPreviewService::class)->isAvailable()) {
+            return null;
+        }
+
+        return $kind;
     }
 }

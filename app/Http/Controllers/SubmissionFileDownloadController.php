@@ -5,6 +5,8 @@ namespace App\Http\Controllers;
 use App\Models\AssignmentSubmission;
 use App\Models\AssignmentSubmissionFile;
 use App\Services\AssignmentUploads\AssignmentSubmissionFileService;
+use App\Services\SubmissionPreviews\DocumentPreviewService;
+use App\Support\DocumentPreviewResponse;
 use App\Support\SubmissionAccess;
 use App\Support\SubmissionFilePreview;
 use Illuminate\Http\JsonResponse;
@@ -62,9 +64,10 @@ class SubmissionFileDownloadController extends Controller
      *
      * The same access rule and the same file lookup as the download above (authorization first, the file must belong to THIS
      * submission), but for showing a file INSIDE the page: inline, only for the types in App\Support\SubmissionFilePreview
-     * (PDF, jpeg / png / webp, plain text / csv up to TEXT_LIMIT bytes). Any other type is a 415 with an Arabic message and a
-     * pointer to the download; nothing is converted and nothing is sent to an outside service. Every response is `nosniff`,
-     * private and uncached; images and text also carry a locked-down CSP.
+     * (PDF, jpeg / png / webp, plain text / csv up to TEXT_LIMIT bytes, and Word .docx as a PDF converted on this server in a
+     * background job: 202 while it is prepared). Any other type is a 415 with an Arabic message and a pointer to the
+     * download; nothing is sent to an outside service. Every response is `nosniff`, private and uncached; images and text
+     * also carry a locked-down CSP.
      */
     public function preview(Request $request, AssignmentSubmission $submission, string $file): StreamedResponse|Response|JsonResponse
     {
@@ -91,6 +94,10 @@ class SubmissionFileDownloadController extends Controller
                 'message'      => 'المعاينة غير متاحة لهذا النوع من الملفات. يمكنك تنزيله.',
                 'download_url' => route('submissions.files.download', ['submission' => $submission->id, 'file' => $row->id]),
             ], 415, self::SAFE_HEADERS);
+        }
+
+        if ($kind === SubmissionFilePreview::DOCUMENT) {
+            return $this->documentPreview($request, $submission, $row, $disk);
         }
 
         $headers = self::SAFE_HEADERS;
@@ -123,5 +130,24 @@ class SubmissionFileDownloadController extends Controller
         }
 
         return Storage::disk($disk)->response($row->stored_path, $row->original_name, $headers, 'inline');
+    }
+
+    /**
+     * A Word attachment, shown as a PDF made by EMC's own server (see DocumentPreviewResponse for the answers). Access was
+     * already decided above, by the SAME rule as the download; the PDF is looked up by the attachment's CONTENT, so a
+     * replaced attachment can never be given the old one.
+     */
+    private function documentPreview(Request $request, AssignmentSubmission $submission, AssignmentSubmissionFile $row, string $sourceDisk): StreamedResponse|JsonResponse
+    {
+        $service = app(DocumentPreviewService::class);
+        $result = $service->request($sourceDisk, $row->stored_path, (string) $row->sha256, (int) $row->size_bytes, DocumentPreviewService::mayStartFor($request->user(), $submission));
+
+        return DocumentPreviewResponse::make(
+            $service,
+            $result,
+            route('submissions.files.download', ['submission' => $submission->id, 'file' => $row->id]),
+            $row->original_name,
+            self::SAFE_HEADERS,
+        );
     }
 }

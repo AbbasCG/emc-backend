@@ -338,8 +338,9 @@ Route::middleware(['auth:sanctum', 'throttle:submission_download'])->get(
     [\App\Http\Controllers\SubmissionFileDownloadController::class, 'download']
 )->whereNumber('submission')->whereNumber('file')->name('submissions.files.download');
 
-// The same file, INLINE and only for the types that can be shown safely (PDF, images, plain text): same access rule, no conversion.
-Route::middleware(['auth:sanctum', 'throttle:submission_download'])->get(
+// The same file, INLINE and only for the types that can be shown safely (PDF, images, plain text, and Word as a PDF converted on
+// this server): same access rule. Its own, higher limit: a Word preview is POLLED every couple of seconds while it is prepared.
+Route::middleware(['auth:sanctum', 'throttle:submission_preview'])->get(
     '/submissions/{submission}/files/{file}/preview',
     [\App\Http\Controllers\SubmissionFileDownloadController::class, 'preview']
 )->whereNumber('submission')->whereNumber('file')->name('submissions.files.preview');
