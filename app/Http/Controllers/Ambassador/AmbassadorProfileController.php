@@ -63,6 +63,14 @@ class AmbassadorProfileController extends Controller
         ]);
     }
 
+    /** When the application was approved: the latest history entry that moved it to «approved», else the last status update. */
+    private function approvedAt(AmbassadorApplication $record): ?\Carbon\CarbonInterface
+    {
+        $entry = $record->statusHistory()->where('to_status', 'approved')->reorder('changed_at', 'desc')->first();
+
+        return $entry?->changed_at ?? ($record->status === 'approved' ? $record->status_updated_at : null);
+    }
+
     /** @return array<string, mixed> */
     private function shape(Request $request, AmbassadorApplication $record): array
     {
@@ -79,6 +87,14 @@ class AmbassadorProfileController extends Controller
             'university'              => $record->university_name,
             'faculty'                 => $record->faculty,
             'major'                   => $record->major,
+            // «بيانات العضوية» and the rest of the academic card: only what is really stored (the screen hides an empty optional field).
+            'approved_at'             => $this->approvedAt($record)?->toIso8601String(),
+            'study_year'              => $record->study_year,
+            'country'                 => $record->country,
+            'city'                    => $record->city,
+            // The signed-in account's own email, shown to its owner only (this response is the caller's own profile).
+            'account_email'           => $user->email,
+            'account_activated'       => $record->account_activated_at !== null,
         ];
     }
 }

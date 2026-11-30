@@ -8,6 +8,8 @@ use App\Mail\AmbassadorStatusChangedMail;
 use App\Models\AmbassadorApplication;
 use App\Models\AmbassadorApplicationNote;
 use App\Models\AmbassadorApplicationStatusHistory;
+use App\Exceptions\AmbassadorActivationException;
+use App\Services\AmbassadorActivationService;
 use App\Services\AmbassadorProfileService;
 use App\Services\AuditLogService;
 use App\Services\EmailService;
@@ -178,7 +180,8 @@ class AdminAmbassadorApplicationController extends Controller
             return response()->json(['success' => true, 'message' => 'الحالة لم تتغير.', 'data' => new AmbassadorApplicationResource($ambassadorApplication)]);
         }
 
-        DB::transaction(function () use ($request, $ambassadorApplication, $validated, &$oldStatus, $newStatus) {
+        $acceptanceQueued = false;
+        DB::transaction(function () use ($request, $ambassadorApplication, $validated, &$oldStatus, $newStatus, &$acceptanceQueued) {
             // The status the row REALLY has now (a concurrent approve / reject may have moved it since this request loaded it): the
             // ambassador record is kept in step from that, not from a stale copy.
             $oldStatus = AmbassadorApplication::query()->lockForUpdate()->findOrFail($ambassadorApplication->id)->status;
@@ -211,6 +214,12 @@ class AdminAmbassadorApplicationController extends Controller
             // Approving makes the person an ambassador (number issued once, account linked by verified email); leaving «approved»
             // retires an active / paused ambassador. The ambassador's own status stays separate from the application's.
             app(AmbassadorProfileService::class)->syncWithApplicationStatus($ambassadorApplication, $oldStatus, $newStatus);
+
+            // An approval also activates the linked account when that is safe (link, role and profile in this same transaction), and queues
+            // the ONE acceptance message after the commit; otherwise it stands as «pending link» / «pending activation».
+            if ($newStatus === 'approved') {
+                $acceptanceQueued = app(AmbassadorActivationService::class)->atApproval($ambassadorApplication, $request->user()) !== null;
+            }
         });
 
         // Notify the applicant
@@ -221,20 +230,23 @@ class AdminAmbassadorApplicationController extends Controller
             $newStatus,
         );
 
-        // Send status change email
-        EmailService::dispatch(
-            'ambassador_status_changed',
-            $ambassadorApplication->email,
-            $ambassadorApplication->full_name,
-            null,
-            new AmbassadorStatusChangedMail(
+        // Send status change email. An APPROVAL is not sent from here: AmbassadorActivationService queued its single message (pending
+        // link / pending activation / activated) inside the transaction, so the applicant never gets two messages for one event.
+        if (! $acceptanceQueued) {
+            EmailService::dispatch(
+                'ambassador_status_changed',
+                $ambassadorApplication->email,
                 $ambassadorApplication->full_name,
-                $newStatus,
-                $validated['reason'] ?? null,
-                $ambassadorApplication->interview_scheduled_at,
-            ),
-            'تحديث حالة طلبك — منصة EMC',
-        );
+                null,
+                new AmbassadorStatusChangedMail(
+                    $ambassadorApplication->full_name,
+                    $newStatus,
+                    $validated['reason'] ?? null,
+                    $ambassadorApplication->interview_scheduled_at,
+                ),
+                'تحديث حالة طلبك — منصة EMC',
+            );
+        }
 
         AuditLogService::log(
             'ambassador_application.status_changed',
@@ -250,6 +262,48 @@ class AdminAmbassadorApplicationController extends Controller
             'message' => 'تم تحديث الحالة بنجاح.',
             'data'    => new AmbassadorApplicationResource(
                 $ambassadorApplication->fresh()->load(['reviewer', 'statusUpdatedBy', 'notes.author', 'statusHistory.changedBy'])
+            ),
+        ]);
+    }
+
+    /**
+     * POST /api/admin/ambassador-applications/{id}/activate-account — «تفعيل حساب السفير».
+     *
+     * Switches the linked account's role to `ambassador`, turns the profile on and queues the activation message once (all in one
+     * transaction). Gated by `ambassadors.activate_account` in the route AND re-checked here. An account that holds another role is
+     * replaced only with `confirm_role_replace: true`. Calling it again changes nothing and sends nothing more.
+     * The answer is the activation state only, never the applicant's data.
+     */
+    public function activateAccount(Request $request, AmbassadorApplication $ambassadorApplication): JsonResponse
+    {
+        if (! AmbassadorActivationService::canActivate($request->user())) {
+            return response()->json(['success' => false, 'message' => 'ليست لديك صلاحية تفعيل حساب السفير.'], 403);
+        }
+
+        $request->validate(['confirm_role_replace' => ['sometimes', 'boolean'], 'expected_role' => ['sometimes', 'nullable', 'string', 'max:64']]);
+
+        $service = app(AmbassadorActivationService::class);
+
+        try {
+            $result = $service->activate($ambassadorApplication, $request->user(), $request->boolean('confirm_role_replace'), $request->input('expected_role'));
+        } catch (AmbassadorActivationException $e) {
+            return response()->json([
+                'success' => false,
+                'reason'  => $e->reason,
+                'message' => $e->getMessage(),
+                'errors'  => ['activation' => [$e->getMessage()]],
+            ], $e->httpStatus);
+        }
+
+        $fresh = $ambassadorApplication->fresh();
+
+        return response()->json([
+            'success' => true,
+            'message' => $result['already'] ? 'الحساب مفعَّل من قبل؛ لم يتغير شيء.' : 'تم تفعيل حساب السفير.',
+            // the state only: the linked account's data belongs to the details view, behind its own read rules
+            'data'    => ['id' => $fresh->id, 'already' => $result['already']] + array_intersect_key(
+                $service->describe($fresh, $request->user()),
+                array_flip(['state', 'activated_at', 'activated_by', 'role_before']),
             ),
         ]);
     }

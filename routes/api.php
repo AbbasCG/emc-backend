@@ -2379,7 +2379,8 @@ Route::middleware(['auth:sanctum', 'role:super_admin,executive_admin'])->prefix(
 Route::prefix('institute')->group(function () {
 
     // Student Routes
-    Route::middleware(['auth:sanctum', 'role:student'])->prefix('student')->group(function () {
+    // The module stays student-only (a test pins that); an account whose role became «سفير» keeps its own placement tests and checkout.
+    Route::middleware(['auth:sanctum', 'role:student,ambassador'])->prefix('student')->group(function () {
         Route::post('preferences', [\App\Http\Controllers\Institute\InstituteStudentController::class, 'savePreferences']);
         
         // Placement Test
@@ -2530,6 +2531,11 @@ Route::middleware('auth:sanctum')->prefix('ambassador')->group(function () {
 // workflow routes above. The controller re-checks it.
 Route::middleware(['auth:sanctum', 'permission:ambassadors.change_status'])->group(function () {
     Route::patch('admin/ambassador-applications/{ambassadorApplication}/ambassador-status', [AdminAmbassadorApplicationController::class, 'updateAmbassadorStatus']);
+});
+
+// «تفعيل حساب السفير» (the account's role becomes «سفير», the profile is switched on, one message is queued): its own permission.
+Route::middleware(['auth:sanctum', 'permission:ambassadors.activate_account'])->group(function () {
+    Route::post('admin/ambassador-applications/{ambassadorApplication}/activate-account', [AdminAmbassadorApplicationController::class, 'activateAccount'])->middleware('throttle:30,1');
 });
 
 // ─── «مهامي»: the signed-in user's OWN assigned tasks, for any authenticated member ───────────────

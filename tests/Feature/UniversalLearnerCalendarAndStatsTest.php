@@ -218,8 +218,8 @@ class UniversalLearnerCalendarAndStatsTest extends TestCase
 
         $status = $this->actingAs($user, 'sanctum')->getJson('/api/institute/student/dashboard')->status();
 
-        // super_admin and tech_admin pass every role check platform-wide; the student passes; nobody else does.
-        $this->assertSame(in_array($role, ['student', 'super_admin', 'tech_admin'], true) ? 200 : 403, $status, "[{$role}] institute/student/dashboard");
+        // super_admin and tech_admin pass every role check platform-wide; the student and the ambassador (a student whose role became «سفير») pass; nobody else does.
+        $this->assertSame(in_array($role, ['student', 'ambassador', 'super_admin', 'tech_admin'], true) ? 200 : 403, $status, "[{$role}] institute/student/dashboard");
     }
 
     public function test_the_institute_checkout_still_refuses_enrolling_in_what_the_user_teaches(): void
