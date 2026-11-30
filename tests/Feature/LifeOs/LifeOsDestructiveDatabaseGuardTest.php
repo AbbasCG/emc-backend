@@ -25,7 +25,7 @@ class LifeOsDestructiveDatabaseGuardTest extends TestCase
     public function test_a_dedicated_local_mysql_test_database_is_accepted(): void
     {
         $this->assertSame('emc_lifeos_test', self::checkDestructiveDatabaseConfig('testing', true, self::SAFE, 'emc_db'));
-        $this->assertSame('emc_test_ci', self::checkDestructiveDatabaseConfig('testing', true, ['host' => 'localhost', 'database' => 'emc_test_ci'] + self::SAFE, null));
+        $this->assertSame('emc_test_ci', self::checkDestructiveDatabaseConfig('testing', true, ['host' => '::1', 'database' => 'emc_test_ci'] + self::SAFE, null));
 
         // The URL is what Laravel actually connects to, so it is what gets vetted.
         $viaUrl = ['driver' => 'mysql', 'host' => 'db.example.com', 'database' => 'emc_db',
@@ -46,6 +46,8 @@ class LifeOsDestructiveDatabaseGuardTest extends TestCase
             'pgsql driver' => ['testing', true, ['driver' => 'pgsql'] + $safe, null],
             'remote host' => ['testing', true, ['host' => 'db.internal.example.com'] + $safe, null],
             'private ip host' => ['testing', true, ['host' => '10.0.0.5'] + $safe, null],
+            'localhost (pdo uses the unix socket)' => ['testing', true, ['host' => 'localhost'] + $safe, null],
+            'localhost via url' => ['testing', true, $safe + ['url' => 'mysql://u:p@localhost:3307/emc_lifeos_test'], null],
             'empty host' => ['testing', true, ['host' => ''] + $safe, null],
             'unix socket' => ['testing', true, ['unix_socket' => '/var/run/mysqld/mysqld.sock'] + $safe, null],
             'dev database' => ['testing', true, ['database' => 'emc_db'] + $safe, null],
@@ -67,6 +69,30 @@ class LifeOsDestructiveDatabaseGuardTest extends TestCase
         $this->expectException(UnsafeTestDatabaseException::class);
 
         self::checkDestructiveDatabaseConfig($env, $unit, $config, $projectDb);
+    }
+
+    public function test_the_live_session_must_match_the_vetted_database_port_and_tcp(): void
+    {
+        self::checkLiveConnection(['db' => 'emc_lifeos_test', 'port' => '3307', 'client' => 'localhost:33824'], 'emc_lifeos_test', 3307);
+        self::checkLiveConnection(['db' => 'emc_lifeos_test', 'port' => 3307, 'client' => '127.0.0.1:51000'], 'emc_lifeos_test', 3307);
+        $this->addToAssertionCount(2);
+
+        $unsafe = [
+            'other database (stale connection)' => ['db' => 'emc_db', 'port' => 3307, 'client' => 'localhost:1'],
+            'no database selected' => ['db' => null, 'port' => 3307, 'client' => 'localhost:1'],
+            'different server port' => ['db' => 'emc_lifeos_test', 'port' => 3306, 'client' => 'localhost:1'],
+            'unix socket session' => ['db' => 'emc_lifeos_test', 'port' => 3307, 'client' => 'localhost'],
+            'unknown client' => ['db' => 'emc_lifeos_test', 'port' => 3307],
+            'empty row' => [],
+        ];
+        foreach ($unsafe as $case => $live) {
+            try {
+                self::checkLiveConnection($live, 'emc_lifeos_test', 3307);
+                $this->fail("accepted: {$case}");
+            } catch (UnsafeTestDatabaseException) {
+                $this->addToAssertionCount(1);
+            }
+        }
     }
 
     /**
