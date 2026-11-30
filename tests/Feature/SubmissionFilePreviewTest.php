@@ -169,7 +169,8 @@ class SubmissionFilePreviewTest extends TestCase
     public function test_office_documents_and_archives_have_no_preview_but_a_pointer_to_the_download(): void
     {
         $cases = [
-            ['report.docx', $this->ooxmlBytes('word')],
+            // Word (.docx) is NOT here any more: it is previewed as a converted PDF (SubmissionDocxPreviewTest). Excel stays download-only.
+            ['sheet.xlsx', $this->ooxmlBytes('xl')],
             ['archive.rar', $this->rarBytes()],
             ['bundle.zip', $this->zipBytes()],
             ['seven.7z', $this->sevenZipBytes()],

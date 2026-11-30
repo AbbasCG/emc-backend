@@ -41,6 +41,12 @@ Schedule::command('queue:prune-failed --hours=168')
     ->withoutOverlapping()
     ->appendOutputTo(storage_path('logs/scheduler.log'));
 
+// Word-attachment previews nobody opened for 30 days (they are rebuilt on demand) + leftover conversion folders — daily at 03:40
+Schedule::command('submissions:prune-previews')
+    ->dailyAt('03:40')
+    ->withoutOverlapping()
+    ->appendOutputTo(storage_path('logs/scheduler.log'));
+
 // Prune expired Sanctum tokens — daily at 03:30
 Schedule::command('sanctum:prune-expired --hours=24')
     ->dailyAt('03:30')
