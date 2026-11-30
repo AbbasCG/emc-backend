@@ -23,7 +23,8 @@ use Illuminate\Support\Facades\Log;
  *
  * Two entry points, one rule set:
  *   - atApproval(): called inside the transaction that approves the application; activates by itself only when that is safe (a linked,
- *     active, verified-email learner account); otherwise the approval stands and the state is «pending link» / «pending activation».
+ *     active, verified-email learner account AND the server saw the applicant submit while signed in to it); otherwise the approval
+ *     stands and the state is «pending link» / «pending activation», for the manual action (which asks an admin to confirm ownership).
  *   - activate(): the manual action «تفعيل حساب السفير» for ambassadors approved earlier (or whose first attempt was held back).
  * Both are idempotent: activating twice changes nothing and sends nothing more, so a double click or a replay is harmless.
  */
@@ -79,6 +80,8 @@ final class AmbassadorActivationService
 
         $needsConfirmation = $user !== null && ! in_array($user->role, self::SAFE_ROLES, true);
 
+        $proven = $user !== null && AmbassadorProfileService::ownershipProven($a, $user);
+
         return [
             'state' => self::stateOf($a),
             'account' => $user ? [
@@ -87,6 +90,9 @@ final class AmbassadorActivationService
             ] : null,
             'blockers' => $blockers,
             'requires_role_confirmation' => $needsConfirmation,
+            // did the applicant submit while signed in to this account (proven by the server), or must an admin confirm ownership?
+            'ownership' => $user === null ? null : ($proven ? 'proven' : 'unproven'),
+            'requires_ownership_confirmation' => $user !== null && ! $proven && $a->account_activated_at === null,
             'activated_at' => $a->account_activated_at?->toIso8601String(),
             'activated_by' => $a->account_activated_by ? User::query()->whereKey($a->account_activated_by)->value('name') : null,
             'role_before' => $a->activation_role_before,
@@ -137,10 +143,12 @@ final class AmbassadorActivationService
         }
 
         $user = $a->user_id ? User::query()->lockForUpdate()->find($a->user_id) : null;
-        if ($user && $user->is_active && $user->email_verified_at !== null && in_array($user->role, self::SAFE_ROLES, true) && $user->id !== $actor->id) {
-            // approving is the authority to turn a verified LEARNER account (student / ambassador) into an ambassador; replacing any other
-            // role is never done here: it needs the manual action, its explicit confirmation and `ambassadors.activate_account`
-            $this->switchOn($a, $user, $actor, 'approval');
+        if ($user && $user->is_active && $user->email_verified_at !== null && in_array($user->role, self::SAFE_ROLES, true) && $user->id !== $actor->id
+            && AmbassadorProfileService::ownershipProven($a, $user)) {
+            // The role changes by itself ONLY when the server proved the applicant submitted while signed in to this very account (a
+            // matching email, even a verified one, proves nothing about who typed it), and the account is a plain learner. Everything
+            // else stands as «بانتظار التفعيل» for the manual action, which asks an admin to confirm ownership (and the role, if any).
+            $this->switchOn($a, $user, $actor, 'approval', 'application_signed_in');
             $this->queueAcceptanceEmail($a, AmbassadorStatusChangedMail::VARIANT_ACTIVATED);
 
             return self::STATE_ACTIVATED;
@@ -159,9 +167,9 @@ final class AmbassadorActivationService
      *
      * @return array{state: string, role_before: ?string, already: bool}
      */
-    public function activate(AmbassadorApplication $a, User $actor, bool $confirmRoleReplace, ?string $expectedRole = null): array
+    public function activate(AmbassadorApplication $a, User $actor, bool $confirmRoleReplace, ?string $expectedRole = null, bool $confirmOwnership = false): array
     {
-        return DB::transaction(function () use ($a, $actor, $confirmRoleReplace, $expectedRole) {
+        return DB::transaction(function () use ($a, $actor, $confirmRoleReplace, $expectedRole, $confirmOwnership) {
             $locked = AmbassadorApplication::query()->lockForUpdate()->findOrFail($a->id);
 
             if ($locked->account_activated_at !== null) {
@@ -185,6 +193,21 @@ final class AmbassadorActivationService
                 throw new AmbassadorActivationException('self_activation', 'لا يمكنك تفعيل حسابك أنت بنفسك.', 403);
             }
 
+            // Ownership: proven by the server when the application was submitted while signed in to this account; otherwise an admin must
+            // confirm they verified that the applicant owns it (the email on the form is only text somebody typed).
+            $proven = AmbassadorProfileService::ownershipProven($locked, $user);
+            if (! $proven && $locked->created_by !== null && (int) $locked->created_by === (int) $actor->id) {
+                // the person who submitted this application cannot also be the one who vouches that it belongs to that account
+                throw new AmbassadorActivationException('submitter_cannot_confirm', 'لا يمكنك تأكيد ملكية حساب لطلب قدّمتَه أنت بنفسك. يؤكدها مشرف آخر.', 403);
+            }
+            if (! $proven && ! $confirmOwnership) {
+                throw new AmbassadorActivationException(
+                    'needs_ownership_confirmation',
+                    'لم يثبت أن مقدّم الطلب يملك هذا الحساب (لم يُقدَّم الطلب من داخله). تحقّق من الملكية ثم أكّدها صراحةً للمتابعة.',
+                    409,
+                );
+            }
+
             if (! in_array($user->role, self::SAFE_ROLES, true)) {
                 if (in_array($user->role, self::SUPER_ADMIN_ONLY_TARGETS, true) && ! $actor->isSuperAdmin()) {
                     throw new AmbassadorActivationException('forbidden_role', 'لا يستبدل دورًا بهذا المستوى إلا المشرف الأعلى.', 403);
@@ -200,7 +223,7 @@ final class AmbassadorActivationService
             }
 
             $before = $user->role;
-            $this->switchOn($locked, $user, $actor, 'manual');
+            $this->switchOn($locked, $user, $actor, 'manual', $proven ? 'application_signed_in' : 'admin_confirmed');
             $this->queueAcceptanceEmail($locked, AmbassadorStatusChangedMail::VARIANT_ACTIVATED);
 
             return ['state' => self::STATE_ACTIVATED, 'role_before' => $before, 'already' => false];
@@ -210,7 +233,7 @@ final class AmbassadorActivationService
     // ── Internals ────────────────────────────────────────────────────────────
 
     /** The role change, the activation columns and the audit trail: all inside the caller's transaction. */
-    private function switchOn(AmbassadorApplication $a, User $user, User $actor, string $via): void
+    private function switchOn(AmbassadorApplication $a, User $user, User $actor, string $via, string $ownership): void
     {
         $before = $user->role;
         if ($before !== 'ambassador') {
@@ -232,7 +255,7 @@ final class AmbassadorActivationService
             $a->full_name,
             ['role' => $before, 'account_activated' => false],
             ['role' => 'ambassador', 'account_activated' => true, 'user_id' => $user->id],
-            ['via' => $via, 'ambassador_number' => $a->ambassador_number],
+            ['via' => $via, 'ownership' => $ownership, 'submitted_by' => $a->created_by, 'account_id' => $user->id, 'ambassador_number' => $a->ambassador_number],
         );
     }
 

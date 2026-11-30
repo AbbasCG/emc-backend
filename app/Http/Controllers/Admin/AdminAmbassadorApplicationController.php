@@ -211,7 +211,7 @@ class AdminAmbassadorApplicationController extends Controller
                 'changed_at'                => now(),
             ]);
 
-            // Approving makes the person an ambassador (number issued once, account linked by verified email); leaving «approved»
+            // Approving makes the person an ambassador (number issued once, account linked by the signed-in submitter or verified email); leaving «approved»
             // retires an active / paused ambassador. The ambassador's own status stays separate from the application's.
             app(AmbassadorProfileService::class)->syncWithApplicationStatus($ambassadorApplication, $oldStatus, $newStatus);
 
@@ -271,7 +271,8 @@ class AdminAmbassadorApplicationController extends Controller
      *
      * Switches the linked account's role to `ambassador`, turns the profile on and queues the activation message once (all in one
      * transaction). Gated by `ambassadors.activate_account` in the route AND re-checked here. An account that holds another role is
-     * replaced only with `confirm_role_replace: true`. Calling it again changes nothing and sends nothing more.
+     * replaced only with `confirm_role_replace: true` (bound to `expected_role`), and an account whose ownership the server could not prove
+     * (the application was not submitted from inside it) only with `confirm_ownership: true` from someone other than the submitter. Calling it again changes nothing and sends nothing more.
      * The answer is the activation state only, never the applicant's data.
      */
     public function activateAccount(Request $request, AmbassadorApplication $ambassadorApplication): JsonResponse
@@ -280,12 +281,12 @@ class AdminAmbassadorApplicationController extends Controller
             return response()->json(['success' => false, 'message' => 'ليست لديك صلاحية تفعيل حساب السفير.'], 403);
         }
 
-        $request->validate(['confirm_role_replace' => ['sometimes', 'boolean'], 'expected_role' => ['sometimes', 'nullable', 'string', 'max:64']]);
+        $request->validate(['confirm_role_replace' => ['sometimes', 'boolean'], 'expected_role' => ['sometimes', 'nullable', 'string', 'max:64'], 'confirm_ownership' => ['sometimes', 'boolean']]);
 
         $service = app(AmbassadorActivationService::class);
 
         try {
-            $result = $service->activate($ambassadorApplication, $request->user(), $request->boolean('confirm_role_replace'), $request->input('expected_role'));
+            $result = $service->activate($ambassadorApplication, $request->user(), $request->boolean('confirm_role_replace'), $request->input('expected_role'), $request->boolean('confirm_ownership'));
         } catch (AmbassadorActivationException $e) {
             return response()->json([
                 'success' => false,
