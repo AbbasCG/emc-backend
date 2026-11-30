@@ -26,7 +26,7 @@ return [
 
     'allowed_headers' => ['*'],
 
-    'exposed_headers' => ['Content-Disposition'],
+    'exposed_headers' => ['Content-Disposition', 'X-Preview-Truncated'],
 
     // Preflight cache in seconds (24 h in production, 0 in dev)
     'max_age' => (int) env('CORS_MAX_AGE', 600),

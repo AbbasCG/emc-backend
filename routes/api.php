@@ -338,6 +338,12 @@ Route::middleware(['auth:sanctum', 'throttle:submission_download'])->get(
     [\App\Http\Controllers\SubmissionFileDownloadController::class, 'download']
 )->whereNumber('submission')->whereNumber('file')->name('submissions.files.download');
 
+// The same file, INLINE and only for the types that can be shown safely (PDF, images, plain text): same access rule, no conversion.
+Route::middleware(['auth:sanctum', 'throttle:submission_download'])->get(
+    '/submissions/{submission}/files/{file}/preview',
+    [\App\Http\Controllers\SubmissionFileDownloadController::class, 'preview']
+)->whereNumber('submission')->whereNumber('file')->name('submissions.files.preview');
+
 // ─── HR Staffing Requests (طلبات الاحتياج الوظيفي بين الإدارات و HR والإدارة العليا) ────────
 Route::middleware('auth:sanctum')->prefix('admin')->group(function () {
     Route::post('/hr-requests',                        [\App\Http\Controllers\Hr\HrRequestController::class, 'store']);

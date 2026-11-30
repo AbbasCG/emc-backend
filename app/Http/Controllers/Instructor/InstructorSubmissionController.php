@@ -85,6 +85,7 @@ class InstructorSubmissionController extends Controller
             })
             ->when($request->filled('status'), fn ($q) => $this->applyInstructorStatusFilter($q, (string) $request->query('status')))
             ->orderByDesc('submitted_at')
+            ->orderByDesc('id')   // a tiebreaker: equal timestamps must not move a row between pages
             ->paginate($perPage);
 
         $this->hydrateLearningPathMap($profile, $courseIds);
@@ -369,6 +370,10 @@ class InstructorSubmissionController extends Controller
 
         $storedStatus = $validated['status'] === 'needs_revision' ? 'needs_revision' : 'graded';
         $requestingResubmission = $storedStatus === 'needs_revision';
+        // `score` and `feedback` are optional: the page's bulk actions send neither. A missing key
+        // keeps each submission's own value (never a fake 0), exactly like the single review.
+        $bulkScore = $validated['score'] ?? null;
+        $bulkFeedback = $validated['feedback'] ?? null;
 
         $updated = [];
         $skipped = [];
@@ -381,7 +386,7 @@ class InstructorSubmissionController extends Controller
             }
 
             $maxScore = $submission->assignment?->max_score;
-            if ($validated['score'] !== null && $maxScore !== null && $validated['score'] > $maxScore) {
+            if ($bulkScore !== null && $maxScore !== null && $bulkScore > $maxScore) {
                 $skipped[] = ['id' => $id, 'reason' => 'score_exceeds_max'];
                 continue;
             }
@@ -396,8 +401,8 @@ class InstructorSubmissionController extends Controller
             }
 
             $submission->update([
-                'score'       => $validated['score'] ?? $submission->score,
-                'feedback'    => $validated['feedback'] ?? $submission->feedback,
+                'score'       => $bulkScore ?? $submission->score,
+                'feedback'    => $bulkFeedback ?? $submission->feedback,
                 'status'      => $storedStatus,
                 'reviewed_at' => now(),
             ]);
