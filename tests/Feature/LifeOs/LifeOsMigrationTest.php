@@ -4,6 +4,7 @@ namespace Tests\Feature\LifeOs;
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Tests\Feature\LifeOs\Concerns\GuardsDestructiveDatabase;
 use Tests\TestCase;
 
 /**
@@ -12,6 +13,8 @@ use Tests\TestCase;
  */
 class LifeOsMigrationTest extends TestCase
 {
+    use GuardsDestructiveDatabase;
+
     private const TABLES = [
         'lifeos_connections', 'lifeos_ticket_states', 'lifeos_assignment_cycles',
         'lifeos_delivery_streams', 'lifeos_outbox',
@@ -19,6 +22,9 @@ class LifeOsMigrationTest extends TestCase
 
     public function test_migration_runs_up_down_up_without_touching_other_tables(): void
     {
+        // Fail-closed gate before migrate/down on anything but in-memory SQLite.
+        $this->guardIfDestructiveMysql();
+
         $this->artisan('migrate', ['--force' => true])->assertSuccessful();
         $migration = require database_path('migrations/2026_12_04_000001_create_lifeos_integration_tables.php');
         $ticketColumns = Schema::getColumnListing('tickets');

@@ -11,6 +11,7 @@ use App\Integrations\LifeOs\Models\DeliveryStream;
 use App\Integrations\LifeOs\Models\OutboxEvent;
 use App\Integrations\LifeOs\Models\TicketState;
 use App\Models\User;
+use Illuminate\Database\Eloquent\MassAssignmentException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -20,6 +21,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Tests\Feature\LifeOs\Concerns\BuildsLifeOsFixtures;
+use Tests\Feature\LifeOs\Concerns\GuardsDestructiveDatabase;
 use Tests\TestCase;
 
 /**
@@ -29,7 +31,14 @@ use Tests\TestCase;
 class LifeOsFoundationTest extends TestCase
 {
     use BuildsLifeOsFixtures;
+    use GuardsDestructiveDatabase;
     use RefreshDatabase;
+
+    /** Fail-closed: migrate:fresh is destructive on MySQL, so vet the connection before it runs. */
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->guardIfDestructiveMysql();
+    }
 
     private const TABLES = [
         'lifeos_connections', 'lifeos_ticket_states', 'lifeos_assignment_cycles',
@@ -141,27 +150,109 @@ class LifeOsFoundationTest extends TestCase
         $this->assertArrayNotHasKey('lease_token', $chain['stream']->fresh()->toArray());
     }
 
-    public function test_control_fields_are_not_mass_assignable(): void
+    /**
+     * Least privilege: every LifeOS model is totally guarded, so any mass assignment (fill,
+     * create, update with an array) is refused outright instead of being silently filtered.
+     */
+    public function test_no_lifeos_model_accepts_mass_assignment(): void
     {
         Model::reguard();
-        $connection = new Connection;
-        $connection->fill([
-            'user_id' => 5, 'generation' => 9, 'secret_encrypted' => 'x', 'status' => 'active',
-            'owner_ref' => self::OWNER_REF, 'title_mode' => 'generic',
-        ]);
 
-        $this->assertNull($connection->getAttributes()['user_id'] ?? null);
-        $this->assertSame(1, $connection->generation);
-        $this->assertNull($connection->getAttributes()['secret_encrypted'] ?? null);
-        $this->assertSame(ConnectionStatus::Pending, $connection->status);
-        $this->assertSame('generic', $connection->title_mode->value);
+        $samples = [
+            Connection::class => [
+                'user_id' => 5, 'public_id' => 'x', 'secret_encrypted' => 'x', 'owner_ref' => self::OWNER_REF,
+                'status' => 'active', 'generation' => 9, 'circuit_state' => 'open', 'consecutive_failures' => 3,
+                'title_mode' => 'generic', 'verified_at' => now(),
+            ],
+            TicketState::class => ['ticket_id' => 1, 'version' => 9, 'closed_status' => 'resolved', 'sync_required' => true],
+            AssignmentCycle::class => ['assignment_id' => 'a', 'assignee_user_id' => 1, 'started_version' => 1, 'ended_at' => now()],
+            DeliveryStream::class => [
+                'required_version' => 9, 'confirmed_version' => 9, 'lease_token' => 'x', 'blocked_at' => now(),
+                'sync_required' => true, 'next_due_at' => now(),
+            ],
+            OutboxEvent::class => [
+                'event_id' => 'e', 'version' => 7, 'connection_generation' => 3, 'body_encrypted' => 'b',
+                'status' => 'confirmed', 'attempts' => 4, 'claim_token' => 't', 'next_attempt_at' => now(),
+                'error_code' => 'x', 'origin' => 'live',
+            ],
+        ];
 
-        $event = (new OutboxEvent)->fill(['version' => 7, 'event_id' => 'e', 'claim_token' => 't', 'connection_generation' => 3, 'body_encrypted' => 'b']);
-        $this->assertSame([], array_intersect(array_keys($event->getAttributes()), ['version', 'event_id', 'claim_token', 'connection_generation', 'body_encrypted']));
+        foreach ($samples as $class => $attributes) {
+            $model = new $class;
+            $this->assertSame([], $model->getFillable(), $class);
+            $this->assertSame(['*'], $model->getGuarded(), $class);
+            $this->assertTrue($model->totallyGuarded(), $class);
 
-        $stream = (new DeliveryStream)->fill(['required_version' => 9, 'confirmed_version' => 9, 'lease_token' => 'x', 'connection_id' => 1]);
-        $this->assertSame(0, $stream->required_version);
-        $this->assertNull($stream->getAttributes()['lease_token'] ?? null);
+            foreach ($attributes as $key => $value) {
+                try {
+                    (new $class)->fill([$key => $value]);
+                    $this->fail("{$class}::{$key} was mass-assignable");
+                } catch (MassAssignmentException) {
+                    $this->addToAssertionCount(1);
+                }
+            }
+        }
+
+        // Nothing reached the database through create()/update() either.
+        $chain = $this->withUnguardedFixtures(fn () => $this->seedFullChain());
+        try {
+            $chain['event']->update(['status' => 'confirmed']);
+            $this->fail('update() with an array was accepted');
+        } catch (MassAssignmentException) {
+            $this->assertSame(OutboxStatus::Pending, $chain['event']->fresh()->status);
+        }
+        try {
+            $chain['connection']->update(['generation' => 99]);
+            $this->fail('update() with an array was accepted');
+        } catch (MassAssignmentException) {
+            $this->assertSame(1, $chain['connection']->fresh()->generation);
+        }
+
+        // The explicit internal path (forceFill) still works for integration code.
+        $chain['event']->forceFill(['attempts' => 1])->save();
+        $this->assertSame(1, $chain['event']->fresh()->attempts);
+    }
+
+    /**
+     * Full guarding must not get in the way of the write paths E2 will use: explicit forceFill /
+     * forceCreate (also through relations), atomic conditional UPDATEs, increment and
+     * insertOrIgnore. Only array mass assignment from untrusted input is blocked.
+     */
+    public function test_internal_write_paths_still_work_under_full_guard(): void
+    {
+        $chain = $this->withUnguardedFixtures(fn () => $this->seedFullChain());
+        Model::reguard();
+
+        // insertOrIgnore: idempotent creation of the ticket-state row.
+        $ticket = $this->withUnguardedFixtures(fn () => $this->lifeosTicket());
+        $this->assertSame(1, TicketState::query()->insertOrIgnore(['ticket_id' => $ticket->id, 'version' => 0, 'last_cycle_number' => 0, 'sync_required' => false, 'created_at' => now(), 'updated_at' => now()]));
+        $this->assertSame(0, TicketState::query()->insertOrIgnore(['ticket_id' => $ticket->id, 'version' => 0, 'last_cycle_number' => 0, 'sync_required' => false, 'created_at' => now(), 'updated_at' => now()]));
+
+        // Atomic conditional version allocation: succeeds once for the version that was read.
+        $state = $chain['state'];
+        $allocate = fn (int $read) => TicketState::query()->whereKey($state->id)->where('version', $read)
+            ->update(['version' => DB::raw('version + 1')]);
+        $this->assertSame(1, $allocate(1));
+        $this->assertSame(0, $allocate(1), 'a stale read must not allocate again');
+        $this->assertSame(2, $state->fresh()->version);
+
+        // Conditional generation bump and increment.
+        $this->assertSame(1, Connection::query()->whereKey($chain['connection']->id)->where('generation', 1)
+            ->update(['generation' => DB::raw('generation + 1')]));
+        $chain['connection']->increment('consecutive_failures');
+        $this->assertSame(2, $chain['connection']->fresh()->generation);
+        $this->assertSame(1, $chain['connection']->fresh()->consecutive_failures);
+
+        // forceCreate (directly and through a relation) and forceFill.
+        $other = $this->withUnguardedFixtures(fn () => $this->lifeosTicket());
+        $stream = $chain['connection']->streams()->forceCreate(['ticket_id' => $other->id]);
+        $this->assertSame($chain['connection']->id, $stream->connection_id);
+        $stream->forceFill(['required_version' => 3, 'next_due_at' => now()])->save();
+        $this->assertSame(3, $stream->fresh()->required_version);
+
+        // Whereas the convenience helpers that mass-assign are refused under the guard.
+        $this->expectException(MassAssignmentException::class);
+        $chain['connection']->streams()->firstOrCreate(['ticket_id' => $ticket->id]);
     }
 
     // ── connection identity ────────────────────────────────────────────────

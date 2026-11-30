@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\Group;
 use Tests\Feature\LifeOs\Concerns\BuildsLifeOsFixtures;
+use Tests\Feature\LifeOs\Concerns\GuardsDestructiveDatabase;
 use Tests\TestCase;
 
 /**
@@ -21,7 +22,14 @@ use Tests\TestCase;
 class LifeOsMysqlSchemaTest extends TestCase
 {
     use BuildsLifeOsFixtures;
+    use GuardsDestructiveDatabase;
     use RefreshDatabase;
+
+    /** Fail-closed: migrate:fresh is destructive on MySQL, so vet the connection before it runs. */
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->guardIfDestructiveMysql();
+    }
 
     protected function setUp(): void
     {

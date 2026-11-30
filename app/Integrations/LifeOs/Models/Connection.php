@@ -20,12 +20,11 @@ class Connection extends Model
     protected $table = 'lifeos_connections';
 
     /**
-     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
-     * explicit integration code (forceFill / atomic updates), never from request input.
+     * Least privilege: NOTHING is mass-assignable. Identity, counters, tokens, state and
+     * bookkeeping change only through explicit internal methods (added from E2) that use
+     * forceFill / atomic conditional UPDATEs inside a transaction — never from request input.
      */
-    protected $fillable = [
-        'account_key', 'lifeos_host', 'public_id', 'title_mode', 'schema_version', 'circuit_state', 'consecutive_failures', 'circuit_opened_at', 'circuit_retry_at', 'last_failure_at', 'last_error_code', 'last_ping_at', 'initial_sync_completed_at', 'disconnect_reason',
-    ];
+    protected $guarded = ['*'];
 
     protected $hidden = ['secret_encrypted'];
 
