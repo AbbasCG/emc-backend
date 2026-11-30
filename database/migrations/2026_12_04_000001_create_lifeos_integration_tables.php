@@ -39,6 +39,11 @@ use Illuminate\Support\Facades\Schema;
  * in production and in the SQLite test suite. CHECK constraints are added on MySQL only
  * (enforced from 8.0.16; production runs 8.0.46).
  *
+ * CHECKs only bound single-row values: they cannot stop a version/generation from going DOWN or
+ * two concurrent writers from allocating the same version. Monotonicity is guaranteed from E2 by
+ * atomic conditional UPDATEs inside transactions (row lock on lifeos_ticket_states) and proven by
+ * concurrency tests on real MySQL — see docs/architecture/lifeos-e1-database-foundation.md.
+ *
  * Identifiers compared byte-for-byte by the contract (event_id, assignment_id, owner_ref,
  * public_id, tokens, hashes) are ascii_bin so that a case-insensitive collation can never make
  * two distinct ids collide or match.
@@ -48,9 +53,63 @@ return new class extends Migration
     /** 2^53 − 1: the largest version the contract allows (JSON-safe integer). */
     private const MAX_VERSION = '9007199254740991';
 
+    /** Tables created by THIS run of up(), in creation order (see cleanUpFailedUp). */
+    private array $created = [];
+
     public function up(): void
     {
-        Schema::create('lifeos_connections', function (Blueprint $table) {
+        $this->created = [];
+
+        try {
+            $this->createTables();
+
+            if (DB::getDriverName() === 'mysql') {
+                $this->addMysqlChecks();
+            }
+        } catch (Throwable $e) {
+            $this->cleanUpFailedUp();
+
+            throw $e;
+        }
+    }
+
+    /**
+     * MySQL DDL is NOT transactional: every CREATE TABLE / ALTER TABLE commits on its own, so a
+     * failure half-way cannot be rolled back atomically. Instead this is a compensating cleanup:
+     * it drops, in reverse order, exactly the tables this run created (never a pre-existing table
+     * that merely has the same name), which also removes their indexes, foreign keys and CHECKs.
+     * The migration is then not recorded, and a re-run starts from a clean slate.
+     */
+    private function cleanUpFailedUp(): void
+    {
+        Schema::disableForeignKeyConstraints();
+        try {
+            foreach (array_reverse($this->created) as $table) {
+                Schema::dropIfExists($table);
+            }
+        } finally {
+            Schema::enableForeignKeyConstraints();
+            $this->created = [];
+        }
+    }
+
+    /**
+     * Registers the table BEFORE creating it: on MySQL Schema::create() runs CREATE TABLE and then
+     * separate ALTER statements (indexes, foreign keys), so a failure can leave the table behind.
+     * A table that already existed is never registered, so cleanup can never drop it.
+     */
+    private function create(string $table, Closure $definition): void
+    {
+        if (! Schema::hasTable($table)) {
+            $this->created[] = $table;
+        }
+
+        Schema::create($table, $definition);
+    }
+
+    private function createTables(): void
+    {
+        $this->create('lifeos_connections', function (Blueprint $table) {
             $table->engine = 'InnoDB';
             $table->id();
             $table->foreignId('user_id')->constrained('users')->cascadeOnDelete();
@@ -91,7 +150,7 @@ return new class extends Migration
             $table->unique(['public_id', 'live_marker'], 'lifeos_conn_one_live_public_id');
         });
 
-        Schema::create('lifeos_ticket_states', function (Blueprint $table) {
+        $this->create('lifeos_ticket_states', function (Blueprint $table) {
             $table->engine = 'InnoDB';
             $table->id();
             $table->foreignId('ticket_id')->unique('lifeos_ts_ticket_unique')->constrained('tickets')->cascadeOnDelete();
@@ -111,7 +170,7 @@ return new class extends Migration
             $table->index(['sync_required', 'sync_required_at'], 'lifeos_ts_sync_idx');
         });
 
-        Schema::create('lifeos_assignment_cycles', function (Blueprint $table) {
+        $this->create('lifeos_assignment_cycles', function (Blueprint $table) {
             $table->engine = 'InnoDB';
             $table->id();
             $table->foreignId('ticket_id')->constrained('tickets')->cascadeOnDelete();
@@ -137,7 +196,7 @@ return new class extends Migration
             $table->index(['assignee_user_id', 'ended_at'], 'lifeos_cycle_assignee_idx');
         });
 
-        Schema::create('lifeos_delivery_streams', function (Blueprint $table) {
+        $this->create('lifeos_delivery_streams', function (Blueprint $table) {
             $table->engine = 'InnoDB';
             $table->id();
             $table->foreignId('connection_id')->constrained('lifeos_connections')->cascadeOnDelete();
@@ -181,7 +240,7 @@ return new class extends Migration
             $table->index(['sync_required', 'sync_required_at'], 'lifeos_stream_sync_idx');
         });
 
-        Schema::create('lifeos_outbox', function (Blueprint $table) {
+        $this->create('lifeos_outbox', function (Blueprint $table) {
             $table->engine = 'InnoDB';
             $table->id();
             $table->unsignedBigInteger('stream_id');
@@ -243,16 +302,6 @@ return new class extends Migration
             $table->index('created_at', 'lifeos_outbox_retention_idx');
         });
 
-        if (DB::getDriverName() === 'mysql') {
-            try {
-                $this->addMysqlChecks();
-            } catch (Throwable $e) {
-                // MySQL DDL is not transactional: undo the tables so a re-run starts clean.
-                $this->down();
-
-                throw $e;
-            }
-        }
     }
 
     public function down(): void

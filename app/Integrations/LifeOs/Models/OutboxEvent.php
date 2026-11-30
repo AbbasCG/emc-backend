@@ -19,12 +19,11 @@ class OutboxEvent extends Model
     protected $table = 'lifeos_outbox';
 
     /**
-     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
-     * explicit integration code (forceFill / atomic updates), never from request input.
+     * Least privilege: NOTHING is mass-assignable. Identity, counters, tokens, state and
+     * bookkeeping change only through explicit internal methods (added from E2) that use
+     * forceFill / atomic conditional UPDATEs inside a transaction — never from request input.
      */
-    protected $fillable = [
-        'event_type', 'assignment_status', 'reason', 'origin', 'attempts', 'next_attempt_at', 'first_attempt_at', 'last_attempt_at', 'last_http_status', 'error_code', 'accepted_at', 'confirmed_at', 'next_status_check_at', 'dead_at', 'superseded_at', 'abandoned_at', 'body_purged_at',
-    ];
+    protected $guarded = ['*'];
 
     protected $hidden = ['body_encrypted', 'claim_token'];
 

@@ -17,12 +17,11 @@ class AssignmentCycle extends Model
     protected $table = 'lifeos_assignment_cycles';
 
     /**
-     * Identity, counters, tokens and state are NOT mass-assignable: they change only through
-     * explicit integration code (forceFill / atomic updates), never from request input.
+     * Least privilege: NOTHING is mass-assignable. Identity, counters, tokens, state and
+     * bookkeeping change only through explicit internal methods (added from E2) that use
+     * forceFill / atomic conditional UPDATEs inside a transaction — never from request input.
      */
-    protected $fillable = [
-        'started_at', 'ended_at', 'end_reason',
-    ];
+    protected $guarded = ['*'];
 
     protected function casts(): array
     {
