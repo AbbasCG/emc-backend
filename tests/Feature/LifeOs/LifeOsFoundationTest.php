@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Tests\Feature\LifeOs\Concerns\BuildsLifeOsFixtures;
+use Tests\Feature\LifeOs\Concerns\GuardsDestructiveDatabase;
 use Tests\TestCase;
 
 /**
@@ -30,7 +31,14 @@ use Tests\TestCase;
 class LifeOsFoundationTest extends TestCase
 {
     use BuildsLifeOsFixtures;
+    use GuardsDestructiveDatabase;
     use RefreshDatabase;
+
+    /** Fail-closed: migrate:fresh is destructive on MySQL, so vet the connection before it runs. */
+    protected function beforeRefreshingDatabase(): void
+    {
+        $this->guardIfDestructiveMysql();
+    }
 
     private const TABLES = [
         'lifeos_connections', 'lifeos_ticket_states', 'lifeos_assignment_cycles',

@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use PHPUnit\Framework\Attributes\Group;
+use Tests\Feature\LifeOs\Concerns\GuardsDestructiveDatabase;
 use Tests\TestCase;
 
 /**
@@ -24,6 +25,8 @@ use Tests\TestCase;
 #[Group('lifeos-mysql')]
 class LifeOsMigrationFailureTest extends TestCase
 {
+    use GuardsDestructiveDatabase;
+
     private const MIGRATION = '2026_12_04_000001_create_lifeos_integration_tables';
 
     private const PATH = 'database/migrations/'.self::MIGRATION.'.php';
@@ -33,23 +36,27 @@ class LifeOsMigrationFailureTest extends TestCase
         'lifeos_delivery_streams', 'lifeos_outbox',
     ];
 
+    /** Set only after the fail-closed gate passed; tearDown does nothing destructive otherwise. */
+    private bool $databaseVetted = false;
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        if (DB::getDriverName() !== 'mysql') {
+        // Fail-closed gate BEFORE any migrate/down/DROP. A non-MySQL default (the in-memory
+        // SQLite suite) is skipped; any MySQL that is not a dedicated local *_test DB throws.
+        if (! $this->guardIfDestructiveMysql()) {
             $this->markTestSkipped('MySQL-only: DDL failure behaviour.');
         }
 
-        Artisan::call('migrate', ['--force' => true]);
-        // Start each case without the E1 tables and without its migrations row.
-        (require database_path('migrations/'.self::MIGRATION.'.php'))->down();
-        DB::table('migrations')->where('migration', self::MIGRATION)->delete();
+        // Start each case without the E1 tables and without its migrations row (gate runs again).
+        $this->resetLifeOsSchemaForFailureTests(self::MIGRATION);
+        $this->databaseVetted = true;
     }
 
     protected function tearDown(): void
     {
-        if (DB::getDriverName() === 'mysql') {
+        if ($this->databaseVetted) {
             DB::statement('DROP TABLE IF EXISTS `zz_lifeos_fk_blocker`');
             DB::statement('DROP TABLE IF EXISTS `zz_lifeos_check_blocker`');
             // Leave the schema migrated for the other test classes.
