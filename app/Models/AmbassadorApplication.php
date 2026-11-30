@@ -47,7 +47,7 @@ class AmbassadorApplication extends Model
         'cv_path', 'student_id_path', 'photo_path', 'certificate_paths',
         'admin_notes', 'interview_scheduled_at',
         'reviewed_by', 'reviewed_at', 'status_updated_by', 'status_updated_at',
-        'created_by', 'updated_by', 'deleted_by',
+        'created_by', 'submitter_proof', 'updated_by', 'deleted_by',
     ];
 
     protected $casts = [

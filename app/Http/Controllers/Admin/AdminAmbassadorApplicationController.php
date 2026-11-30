@@ -310,6 +310,45 @@ class AdminAmbassadorApplicationController extends Controller
     }
 
     /**
+     * POST /api/admin/ambassador-applications/{id}/link-account
+     *
+     * «ربط الحساب»: links an approved ambassador to the account an authorised admin VERIFIED belongs to the applicant (`email` of the
+     * account, or `user_id`), with an explicit `confirm_ownership`. Behind `ambassadors.activate_account` in the route AND re-checked
+     * here. The link and who confirmed it go to the audit log; no role changes and no message is sent (activation does that).
+     */
+    public function linkAccount(Request $request, AmbassadorApplication $ambassadorApplication): JsonResponse
+    {
+        if (! AmbassadorActivationService::canActivate($request->user())) {
+            return response()->json(['success' => false, 'message' => 'ليست لديك صلاحية ربط حساب السفير.'], 403);
+        }
+
+        $data = $request->validate([
+            'email'             => ['sometimes', 'nullable', 'string', 'max:255'],
+            'user_id'           => ['sometimes', 'nullable', 'integer', 'min:1'],
+            'confirm_ownership' => ['sometimes', 'boolean'],
+        ]);
+
+        try {
+            $result = app(AmbassadorActivationService::class)->link(
+                $ambassadorApplication, $request->user(), isset($data['user_id']) ? (int) $data['user_id'] : null, $data['email'] ?? null, $request->boolean('confirm_ownership'),
+            );
+        } catch (AmbassadorActivationException $e) {
+            return response()->json([
+                'success' => false,
+                'reason'  => $e->reason,
+                'message' => $e->getMessage(),
+                'errors'  => ['link' => [$e->getMessage()]],
+            ], $e->httpStatus);
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => $result['already'] ? 'الحساب مرتبط من قبل؛ لم يتغير شيء.' : 'تم ربط الحساب. فعّله بعد التحقق من ملكيته.',
+            'data'    => ['id' => $ambassadorApplication->id, 'already' => $result['already'], 'state' => $result['state']],
+        ]);
+    }
+
+    /**
      * PATCH /api/admin/ambassador-applications/{id}/ambassador-status
      *
      * The ambassador's OWN status (active / paused / former), separate from the application's status and from the account's
@@ -534,7 +573,7 @@ class AdminAmbassadorApplicationController extends Controller
         }
 
         // A deleted record must not keep holding its account's one-and-only ambassador slot.
-        $ambassadorApplication->update(['deleted_by' => $request->user()->id, 'user_id' => null]);
+        $ambassadorApplication->update(['deleted_by' => $request->user()->id, 'user_id' => null, 'account_activated_at' => null, 'account_activated_by' => null, 'activation_role_before' => null]);
         $ambassadorApplication->delete();
 
         return response()->json(['success' => true, 'message' => 'تم حذف الطلب.']);

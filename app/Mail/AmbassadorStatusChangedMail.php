@@ -11,7 +11,7 @@ use Illuminate\Queue\SerializesModels;
  * The ONE message an applicant gets when their ambassador application changes status. For an APPROVAL it comes in three variants,
  * so the approval never produces a second, different message:
  *
- *   pending_link        accepted, and no account of theirs could be linked yet: register / verify the email they applied with
+ *   pending_link        accepted, and no account of theirs could be linked yet: the team verifies their account and links it
  *   pending_activation  accepted, an account is linked, and a person still has to confirm the activation
  *   activated           the profile is on: «تم تفعيل ملفك» (said ONLY after the account was really activated)
  *

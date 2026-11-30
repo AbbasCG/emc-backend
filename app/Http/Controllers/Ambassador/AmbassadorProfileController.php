@@ -13,7 +13,7 @@ use Illuminate\Http\Request;
  * «ملف السفير»: the signed-in account's OWN ambassador profile, and nothing else.
  *
  * Scoping is structural, not a check that could be forgotten: the record is found ONLY through `user_id = the authenticated user`
- * (AmbassadorProfileService::recordFor). These endpoints take no account / ambassador id from the client (a `user_id` or `id` in the
+ * (AmbassadorProfileService::visibleRecordFor). These endpoints take no account / ambassador id from the client (a `user_id` or `id` in the
  * query or body is ignored), so there is no parameter to tamper with and no way to read or change another ambassador's profile.
  *
  * The profile stays readable whatever the ambassador's status: a paused ambassador (or one who is no longer an ambassador) still
@@ -24,7 +24,16 @@ class AmbassadorProfileController extends Controller
     /** GET /api/ambassador/profile */
     public function show(Request $request): JsonResponse
     {
-        $record = AmbassadorProfileService::recordFor($request->user());
+        $record = AmbassadorProfileService::visibleRecordFor($request->user());
+
+        if (! $record && AmbassadorProfileService::recordFor($request->user()) !== null) {
+            // linked, but neither activated nor proven: the profile opens once an authorised admin activates the account
+            return response()->json([
+                'success' => false,
+                'code'    => 'ACTIVATION_PENDING',
+                'message' => 'ملف السفير الخاص بك بانتظار تفعيل الحساب من إدارة السفراء. سيصلك بريد عند اكتمال التفعيل.',
+            ], 404);
+        }
 
         if (! $record) {
             return response()->json([
@@ -39,7 +48,7 @@ class AmbassadorProfileController extends Controller
     /** POST /api/ambassador/profile/photo — the ambassador replaces their own photo (the same account photo the profile page uses). */
     public function updatePhoto(Request $request): JsonResponse
     {
-        $record = AmbassadorProfileService::recordFor($request->user());
+        $record = AmbassadorProfileService::visibleRecordFor($request->user());
 
         if (! $record) {
             return response()->json(['success' => false, 'message' => 'حسابك غير مرتبط بسجل سفير.'], 404);

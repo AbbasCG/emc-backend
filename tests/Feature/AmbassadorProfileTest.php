@@ -59,10 +59,16 @@ class AmbassadorProfileTest extends TestCase
         ], $over));
     }
 
-    /** An approved, active ambassador linked to $user. */
+    /** A pending application submitted while SIGNED IN to $user's account: created_by from a first-party session (the server's proof). */
+    private function signedInApplication(User $user, array $over = []): AmbassadorApplication
+    {
+        return $this->application(array_merge(['email' => $user->email, 'created_by' => $user->id, 'submitter_proof' => 'first_party_session'], $over));
+    }
+
+    /** An approved, active, ACTIVATED ambassador linked to $user (the profile opens for it). */
     private function ambassador(User $user, array $over = []): AmbassadorApplication
     {
-        $a = $this->application(array_merge(['status' => 'approved', 'email' => $user->email, 'user_id' => $user->id, 'ambassador_status' => 'active'], $over));
+        $a = $this->application(array_merge(['status' => 'approved', 'email' => $user->email, 'user_id' => $user->id, 'ambassador_status' => 'active', 'account_activated_at' => now()], $over));
         $a->update(['ambassador_number' => AmbassadorProfileService::numberFor($a)]);
 
         return $a->fresh();
@@ -291,10 +297,10 @@ class AmbassadorProfileTest extends TestCase
 
     // ═══ Approval: status, number and the account link ═══════════════════════
 
-    public function test_approving_links_the_verified_account_with_the_same_email_and_keeps_its_role(): void
+    public function test_approving_links_the_account_the_applicant_was_signed_in_to_and_keeps_its_role(): void
     {
         $user = $this->user('instructor');
-        $a = $this->application(['email' => strtoupper($user->email)]);
+        $a = $this->signedInApplication($user, ['email' => strtoupper($user->email)]);
 
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
 
@@ -302,7 +308,7 @@ class AmbassadorProfileTest extends TestCase
         $this->assertSame('instructor', $user->fresh()->role, 'linking never changes a role');
     }
 
-    public function test_an_unverified_inactive_or_already_linked_account_is_not_linked_by_email(): void
+    public function test_an_unverified_inactive_or_already_linked_account_is_not_linked_even_when_proven(): void
     {
         $unverified = $this->user('student', ['email_verified_at' => null]);
         $inactive = $this->user('student', ['is_active' => false]);
@@ -310,7 +316,7 @@ class AmbassadorProfileTest extends TestCase
         $this->ambassador($taken);
 
         foreach ([$unverified, $inactive, $taken] as $u) {
-            $a = $this->application(['email' => $u->email]);
+            $a = $this->signedInApplication($u);
             $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
             $this->assertNull($a->fresh()->user_id, "{$u->email} must not be linked");
             $this->assertNotNull($a->fresh()->ambassador_number, 'the person is still an ambassador');
@@ -380,7 +386,7 @@ class AmbassadorProfileTest extends TestCase
         $this->as($this->user('super_admin'))->deleteJson("/api/admin/ambassador-applications/{$old->id}")->assertOk();
         $this->assertNull(AmbassadorApplication::withTrashed()->find($old->id)->user_id, 'a deleted record releases its account');
 
-        $new = $this->application(['email' => $user->email]);
+        $new = $this->signedInApplication($user);
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$new->id}/status", ['status' => 'approved'])->assertOk();
 
         $this->assertSame($user->id, $new->fresh()->user_id);
@@ -390,7 +396,7 @@ class AmbassadorProfileTest extends TestCase
     {
         $user = $this->user('student');
         $old = $this->ambassador($user, ['ambassador_status' => 'former']);
-        $new = $this->application(['email' => $user->email]);
+        $new = $this->signedInApplication($user);
 
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$new->id}/status", ['status' => 'approved'])->assertOk();
 
@@ -403,7 +409,7 @@ class AmbassadorProfileTest extends TestCase
     {
         $user = $this->user('student');
         $live = $this->ambassador($user, ['ambassador_status' => 'paused']);
-        $other = $this->application(['email' => $user->email]);
+        $other = $this->signedInApplication($user);
 
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$other->id}/status", ['status' => 'approved'])->assertOk();
 
@@ -411,41 +417,60 @@ class AmbassadorProfileTest extends TestCase
         $this->assertSame($user->id, $live->fresh()->user_id);
     }
 
-    public function test_an_account_verified_after_the_application_is_not_linked_by_email_but_a_person_can_link_it(): void
+    public function test_a_matching_email_links_nothing_and_opens_no_profile_but_a_person_can_link_after_verifying_ownership(): void
     {
-        $a = $this->application();
-        // somebody registers with the applicant's address and the mailbox owner verifies it LATER (the pre-hijack pattern)
-        $late = $this->user('student', ['email' => $a->email, 'email_verified_at' => now()->addMinutes(5)]);
+        $other = $this->user('student', ['email_verified_at' => now()->subYear()]);   // verified long before the application, same address
+        $a = $this->application(['email' => $other->email]);   // submitted anonymously: the address is only text somebody typed
 
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
-        $this->assertNull($a->fresh()->user_id);
+        $this->assertNull($a->fresh()->user_id, 'no link from an email match');
+        $this->assertSame('student', $other->fresh()->role);
+        $this->as($other)->getJson('/api/ambassador/profile')->assertNotFound();
+        $this->as($other)->getJson('/api/me')->assertOk()->assertJsonPath('data.user.is_ambassador', false);
 
         $this->artisan('ambassadors:link-accounts --apply')->assertSuccessful();
         $this->assertNull($a->fresh()->user_id, 'the bulk command applies the same rule');
 
-        $this->artisan("ambassadors:link-accounts --application={$a->id} --user={$late->id} --apply")->assertSuccessful();
-        $this->assertSame($late->id, $a->fresh()->user_id);
+        $this->artisan("ambassadors:link-accounts --application={$a->id} --user={$other->id} --apply")->assertFailed();   // no attestation
+        $this->assertNull($a->fresh()->user_id);
+
+        $this->artisan("ambassadors:link-accounts --application={$a->id} --user={$other->id} --confirm-ownership --apply")->assertSuccessful();
+        $this->assertSame($other->id, $a->fresh()->user_id);
+        $this->as($other)->getJson('/api/ambassador/profile')->assertNotFound();   // linked by hand but not activated and not proven: still nothing to see
     }
 
     public function test_an_applicant_who_applied_while_signed_in_is_linked_to_that_account(): void
     {
         $user = $this->user('student', ['email_verified_at' => now()->addMinutes(5)]);
-        $a = $this->application(['email' => $user->email, 'created_by' => $user->id]);
+        $a = $this->signedInApplication($user);
 
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
 
         $this->assertSame($user->id, $a->fresh()->user_id);
+        $this->as($user)->getJson('/api/ambassador/profile')->assertOk();   // proven: the profile opens (pending activation)
+    }
+
+    public function test_a_created_by_without_the_first_party_marker_proves_nothing(): void
+    {
+        $user = $this->user('student');
+        $a = $this->application(['email' => $user->email, 'created_by' => $user->id]);   // how every row written before the marker looks
+
+        $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
+
+        $this->assertNull($a->fresh()->user_id);
+        $this->assertSame('student', $user->fresh()->role);
     }
 
     public function test_every_link_is_audited_with_how_it_was_made(): void
     {
         $user = $this->user('student');
-        $a = $this->application(['email' => $user->email]);
+        $a = $this->signedInApplication($user);
         $this->as($this->user('admin'))->patchJson("/api/admin/ambassador-applications/{$a->id}/status", ['status' => 'approved'])->assertOk();
 
         $log = AuditLog::where('action', 'ambassador.account_linked')->where('entity_id', $a->id)->firstOrFail();
         $this->assertSame($user->id, $log->new_values['user_id']);
         $this->assertStringContainsString('approval', json_encode($log->toArray()));
+        $this->assertStringContainsString('application_signed_in', json_encode($log->toArray()));
     }
 
     public function test_a_rejected_application_never_becomes_an_ambassador(): void
@@ -621,27 +646,28 @@ class AmbassadorProfileTest extends TestCase
         $this->assertSame('paused', $approved->fresh()->ambassador_status);
     }
 
-    public function test_the_link_command_is_a_dry_run_unless_applied_and_links_only_verified_matches(): void
+    public function test_the_link_command_is_a_dry_run_unless_applied_and_bulk_links_only_proven_submitters(): void
     {
-        $match = $this->user('student');
+        $proven = $this->user('student');
         $unverified = $this->user('student', ['email_verified_at' => null]);
-        $a = $this->ambassador($this->user(), ['user_id' => null, 'email' => $match->email]);
-        $b = $this->ambassador($this->user(), ['user_id' => null, 'email' => $unverified->email]);
-        $c = $this->ambassador($this->user(), ['user_id' => null, 'email' => 'nobody@example.test']);
+        $a = $this->ambassador($this->user(), ['user_id' => null, 'email' => $proven->email, 'created_by' => $proven->id, 'submitter_proof' => 'first_party_session', 'account_activated_at' => null]);
+        $b = $this->ambassador($this->user(), ['user_id' => null, 'email' => $unverified->email, 'created_by' => $unverified->id, 'submitter_proof' => 'first_party_session', 'account_activated_at' => null]);
+        $c = $this->ambassador($this->user(), ['user_id' => null, 'email' => $proven->email, 'account_activated_at' => null]);   // a matching email only
 
         $this->artisan('ambassadors:link-accounts')->assertSuccessful();
         $this->assertNull($a->fresh()->user_id, 'dry run writes nothing');
 
         $this->artisan('ambassadors:link-accounts --apply')->assertSuccessful();
-        $this->assertSame($match->id, $a->fresh()->user_id);
-        $this->assertNull($b->fresh()->user_id);
-        $this->assertNull($c->fresh()->user_id);
+        $this->assertSame($proven->id, $a->fresh()->user_id);
+        $this->assertNull($b->fresh()->user_id, 'an unverified account is not linked, proven or not');
+        $this->assertNull($c->fresh()->user_id, 'an email match alone links nothing');
 
-        // the explicit form links a chosen account, refusing one that is already an ambassador
+        // the explicit form needs the operator's attestation and refuses an account that is a live ambassador already
         $chosen = $this->user('student');
-        $this->artisan("ambassadors:link-accounts --application={$b->id} --user={$chosen->id} --apply")->assertSuccessful();
+        $this->artisan("ambassadors:link-accounts --application={$b->id} --user={$chosen->id} --apply")->assertFailed();
+        $this->artisan("ambassadors:link-accounts --application={$b->id} --user={$chosen->id} --confirm-ownership --apply")->assertSuccessful();
         $this->assertSame($chosen->id, $b->fresh()->user_id);
-        $this->artisan("ambassadors:link-accounts --application={$c->id} --user={$chosen->id} --apply")->assertFailed();
+        $this->artisan("ambassadors:link-accounts --application={$c->id} --user={$chosen->id} --confirm-ownership --apply")->assertFailed();
         $this->assertNull($c->fresh()->user_id);
     }
 
