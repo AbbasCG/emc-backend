@@ -13,6 +13,7 @@ use App\Models\Order;
 use App\Models\Permission;
 use App\Models\Registration;
 use App\Models\User;
+use App\Services\AmbassadorActivationService;
 use App\Services\AmbassadorProfileService;
 use Database\Seeders\ImpersonatePermissionSeeder;
 use Database\Seeders\PermissionSeeder;
@@ -21,9 +22,11 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Middleware\ThrottleRequests;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\Concerns\GrantsTicketReviewPermissions;
+use Tests\Concerns\MakesCvFiles;
 use Tests\TestCase;
 
 /**
@@ -35,6 +38,7 @@ use Tests\TestCase;
 class AmbassadorActivationTest extends TestCase
 {
     use GrantsTicketReviewPermissions;
+    use MakesCvFiles;
     use RefreshDatabase;
 
     private const ACTIVATE = 'ambassadors.activate_account';
@@ -64,16 +68,22 @@ class AmbassadorActivationTest extends TestCase
         ], $over));
     }
 
-    /** A pending application whose email matches a VERIFIED account (the account existed before the application). */
+    /** A pending application submitted while SIGNED IN to $user's account (created_by is written from the authenticated request). */
     private function applicationFor(User $user, array $over = []): AmbassadorApplication
     {
-        return $this->application(array_merge(['email' => $user->email], $over));
+        return $this->application(array_merge(['email' => $user->email, 'created_by' => $user->id], $over));
     }
 
-    /** An application approved earlier, active, linked to $user, not activated (how the existing ambassadors look). */
-    private function earlierApproved(User $user): AmbassadorApplication
+    /** A pending application whose email merely MATCHES a verified account (submitted anonymously, or by somebody else). */
+    private function anonymousApplicationFor(User $user, array $over = []): AmbassadorApplication
     {
-        $a = $this->application(['status' => 'approved', 'email' => $user->email, 'user_id' => $user->id, 'ambassador_status' => 'active']);
+        return $this->application(array_merge(['email' => $user->email, 'created_by' => null], $over));
+    }
+
+    /** An application approved earlier, active, linked to $user, not activated (how the existing ambassadors look). Proven by default. */
+    private function earlierApproved(User $user, bool $proven = true): AmbassadorApplication
+    {
+        $a = $this->application(['status' => 'approved', 'email' => $user->email, 'user_id' => $user->id, 'ambassador_status' => 'active', 'created_by' => $proven ? $user->id : null]);
         $a->update(['ambassador_number' => AmbassadorProfileService::numberFor($a)]);
 
         return $a->fresh();
@@ -176,6 +186,187 @@ class AmbassadorActivationTest extends TestCase
         $this->assertSame('student', $student->fresh()->role);
         $this->assertSame(1, $this->emails(), 'the applicant still hears about the decision, once');
         $this->assertNull(NotificationLog::where('type', 'ambassador_status_changed')->sole()->payload['kind'] ?? null, 'the ordinary status message, not an activation one');
+    }
+
+    // ═══ Ownership: the role changes by itself only when the server saw the applicant signed in as that account ═══
+
+    public function test_an_application_that_only_carries_a_students_email_never_changes_that_students_role_nor_sends_them_the_activated_message(): void
+    {
+        $victim = $this->user('student', ['email_verified_at' => now()->subYear()]);   // verified long before the application
+        $a = $this->anonymousApplicationFor($victim);
+
+        $this->approve($a)->assertOk();
+
+        $a = $a->fresh();
+        $this->assertSame('student', $victim->fresh()->role, 'the other student keeps their role');
+        $this->assertNull($a->account_activated_at, 'nothing is switched on');
+        $this->assertSame('pending_activation', AmbassadorActivationService::stateOf($a), '«بانتظار التفعيل»');
+        $this->assertSame('approved', $a->status, 'the acceptance decision is kept');
+        $this->assertSame(0, AuditLog::where('action', 'ambassador.account_activated')->count());
+
+        $kinds = NotificationLog::where('type', 'ambassador_status_changed')->get()->map(fn ($l) => $l->payload['kind'] ?? null)->all();
+        $this->assertNotContains('activated', $kinds, 'no «تم تفعيل ملفك» for an account nobody proved they own');
+        $this->assertSame(['pending_activation'], $kinds, 'only the «accepted, awaiting activation» notice');
+    }
+
+    public function test_an_application_submitted_while_signed_in_as_somebody_else_does_not_activate_the_matching_account_either(): void
+    {
+        $victim = $this->user('student', ['email_verified_at' => now()->subYear()]);
+        $attacker = $this->user('student');
+        $a = $this->anonymousApplicationFor($victim, ['created_by' => $attacker->id]);
+
+        $this->approve($a)->assertOk();
+
+        $this->assertSame('student', $victim->fresh()->role, 'the address on the form does not touch the other account');
+        $this->assertNotSame($victim->id, $a->fresh()->user_id, 'and does not link it');
+        // the application belongs to the account it was submitted from: that one (and only that one) is activated
+        $this->assertSame($attacker->id, $a->fresh()->user_id);
+        $this->assertSame($attacker->email, NotificationLog::where('type', 'ambassador_status_changed')->sole()->recipient);
+    }
+
+    public function test_the_manual_action_asks_an_admin_to_confirm_ownership_when_the_server_could_not_prove_it_and_records_the_confirmation(): void
+    {
+        $student = $this->user('student');
+        $a = $this->earlierApproved($student, proven: false);
+        $by = $this->activator();
+        $url = "/api/admin/ambassador-applications/{$a->id}/activate-account";
+
+        $panel = $this->as($by)->getJson("/api/admin/ambassador-applications/{$a->id}")->assertOk();
+        $this->assertSame('unproven', $panel->json('data.activation.ownership'));
+        $this->assertTrue($panel->json('data.activation.requires_ownership_confirmation'));
+
+        $refused = $this->as($by)->postJson($url)->assertStatus(409);
+        $this->assertSame('needs_ownership_confirmation', $refused->json('reason'));
+        $this->assertSame('student', $student->fresh()->role);
+        $this->assertSame(0, $this->emails());
+
+        $this->as($by)->postJson($url, ['confirm_ownership' => true])->assertOk()->assertJsonPath('data.already', false);
+        $this->assertSame('ambassador', $student->fresh()->role);
+        $this->assertSame(1, $this->emails());
+        $audit = AuditLog::where('action', 'ambassador.account_activated')->sole();
+        $this->assertStringContainsString('admin_confirmed', json_encode($audit->toArray()));
+    }
+
+    public function test_an_applicant_proven_to_own_the_account_needs_no_ownership_confirmation(): void
+    {
+        $student = $this->user('student');
+        $a = $this->earlierApproved($student);   // proven: submitted while signed in as that account
+        $by = $this->activator();
+
+        $panel = $this->as($by)->getJson("/api/admin/ambassador-applications/{$a->id}")->assertOk();
+        $this->assertSame('proven', $panel->json('data.activation.ownership'));
+        $this->assertFalse($panel->json('data.activation.requires_ownership_confirmation'));
+
+        $this->as($by)->postJson("/api/admin/ambassador-applications/{$a->id}/activate-account")->assertOk();
+        $this->assertSame('ambassador', $student->fresh()->role);
+    }
+
+    public function test_the_public_form_records_who_submitted_only_from_the_signed_in_request(): void
+    {
+        if (! checkdnsrr('gmail.com', 'MX')) {
+            $this->markTestSkipped('The form validates the email domain with a DNS lookup; no network here.');
+        }
+
+        $payload = fn (string $email) => [
+            'full_name' => 'Noura Test', 'email' => $email, 'mobile_phone' => '+31612345678', 'nationality' => 'Yemeni', 'gender' => 'female',
+            'country' => 'Yemen', 'city' => 'Sanaa', 'university_name' => 'Sanaa University', 'faculty' => 'Computing', 'major' => 'CS',
+            'study_year' => '3', 'motivation_why' => str_repeat('motivation ', 8), 'contribution_what' => str_repeat('contribution ', 6),
+            'expected_gain' => str_repeat('skills ', 6), 'agree_terms' => '1', 'cv_file' => $this->pdfCv(),
+        ];
+        Storage::fake();
+
+        $student = $this->user('student');
+        $this->as($student)->post('/api/ambassador-applications', $payload('signed.in.test@gmail.com'), ['Accept' => 'application/json'])->assertStatus(201);
+        $this->assertSame($student->id, AmbassadorApplication::where('email', 'signed.in.test@gmail.com')->value('created_by'));
+
+        $this->app['auth']->forgetGuards();
+        $this->post('/api/ambassador-applications', $payload('anonymous.test@gmail.com'), ['Accept' => 'application/json'])->assertStatus(201);
+        $this->assertNull(AmbassadorApplication::where('email', 'anonymous.test@gmail.com')->value('created_by'), 'an email typed in the form proves nothing');
+    }
+
+    public function test_a_submission_made_while_impersonating_an_account_does_not_count_as_proof_of_ownership(): void
+    {
+        if (! checkdnsrr('gmail.com', 'MX')) {
+            $this->markTestSkipped('The form validates the email domain with a DNS lookup; no network here.');
+        }
+        Storage::fake();
+        $student = $this->user('student');
+        $payload = [
+            'full_name' => 'Noura Test', 'email' => 'impersonated.test@gmail.com', 'mobile_phone' => '+31612345678', 'nationality' => 'Yemeni', 'gender' => 'female',
+            'country' => 'Yemen', 'city' => 'Sanaa', 'university_name' => 'Sanaa University', 'study_year' => '3',
+            'motivation_why' => str_repeat('motivation ', 8), 'contribution_what' => str_repeat('contribution ', 6), 'expected_gain' => str_repeat('skills ', 6),
+            'agree_terms' => '1', 'cv_file' => $this->pdfCv(),
+        ];
+
+        $this->app['auth']->forgetGuards();
+        $token = $student->createToken('impersonation', [\App\Support\ApiCredential::IMPERSONATION_ABILITY])->plainTextToken;
+        $this->withToken($token)->post('/api/ambassador-applications', $payload, ['Accept' => 'application/json'])->assertStatus(201);
+
+        $this->assertNull(AmbassadorApplication::where('email', 'impersonated.test@gmail.com')->value('created_by'), 'impersonation proves nothing about the account owner');
+    }
+
+    public function test_a_signed_in_applicant_is_linked_to_their_own_account_even_when_they_typed_another_email(): void
+    {
+        $mine = $this->user('student');
+        $other = $this->user('student', ['email_verified_at' => now()->subYear()]);   // the typed address belongs to somebody else
+        $a = $this->application(['email' => $other->email, 'created_by' => $mine->id]);
+
+        $this->approve($a)->assertOk();
+
+        $a = $a->fresh();
+        $this->assertSame($mine->id, $a->user_id, 'linked to the account the applicant was signed in to');
+        $this->assertSame('ambassador', $mine->fresh()->role);
+        $this->assertSame('student', $other->fresh()->role, 'the typed address does not drag another account in');
+    }
+
+    public function test_a_draft_saved_signed_in_but_submitted_anonymously_carries_no_proof(): void
+    {
+        if (! checkdnsrr('gmail.com', 'MX')) {
+            $this->markTestSkipped('The form validates the email domain with a DNS lookup; no network here.');
+        }
+        Storage::fake();
+        $student = $this->user('student');
+        $email = 'draft.owner.test@gmail.com';
+
+        $this->as($student)->postJson('/api/ambassador-applications/draft', ['draft_token' => 'tok-'.Str::random(20), 'full_name' => 'Noura Test', 'email' => $email, 'mobile_phone' => '+31612345678', 'nationality' => 'Yemeni', 'gender' => 'female', 'country' => 'Yemen', 'city' => 'Sanaa', 'university_name' => 'Sanaa University', 'motivation_why' => 'draft', 'contribution_what' => 'draft', 'expected_gain' => 'draft'])->assertOk();
+        $this->assertSame($student->id, AmbassadorApplication::where('email', $email)->value('created_by'), 'the draft was saved signed in');
+
+        $this->app['auth']->forgetGuards();
+        $this->post('/api/ambassador-applications', [
+            'full_name' => 'Noura Test', 'email' => $email, 'mobile_phone' => '+31612345678', 'nationality' => 'Yemeni', 'gender' => 'female',
+            'country' => 'Yemen', 'city' => 'Sanaa', 'university_name' => 'Sanaa University', 'study_year' => '3',
+            'motivation_why' => str_repeat('motivation ', 8), 'contribution_what' => str_repeat('contribution ', 6), 'expected_gain' => str_repeat('skills ', 6),
+            'agree_terms' => '1', 'cv_file' => $this->pdfCv(),
+        ], ['Accept' => 'application/json'])->assertStatus(201);
+
+        $this->assertNull(AmbassadorApplication::where('email', $email)->value('created_by'), 'the submission itself was anonymous: no proof');
+        $this->assertSame(1, AmbassadorApplication::where('email', $email)->count(), 'the draft was finalized, not duplicated');
+    }
+
+    public function test_the_person_who_submitted_an_application_cannot_confirm_its_ownership_themselves(): void
+    {
+        $student = $this->user('student');
+        $by = $this->activator();
+        $a = $this->earlierApproved($student, proven: false);
+        $a->update(['created_by' => $by->id]);   // the admin typed this application in for that student
+
+        $this->as($by)->postJson("/api/admin/ambassador-applications/{$a->id}/activate-account", ['confirm_ownership' => true])
+            ->assertForbidden()->assertJsonPath('reason', 'submitter_cannot_confirm');
+        $this->assertSame('student', $student->fresh()->role);
+
+        $this->as($this->activator())->postJson("/api/admin/ambassador-applications/{$a->id}/activate-account", ['confirm_ownership' => true])->assertOk();
+        $this->assertSame('ambassador', $student->fresh()->role);
+    }
+
+    public function test_someone_who_may_only_change_the_ambassador_status_cannot_reach_the_activation_or_its_ownership_confirmation(): void
+    {
+        $student = $this->user('student');
+        $a = $this->earlierApproved($student, proven: false);
+        $statusOnly = $this->user('hr_manager');
+        $this->assignPermission($statusOnly, 'ambassadors.change_status', 'allow');
+
+        $this->as($statusOnly->fresh())->postJson("/api/admin/ambassador-applications/{$a->id}/activate-account", ['confirm_ownership' => true])->assertForbidden();
+        $this->assertSame('student', $student->fresh()->role);
     }
 
     public function test_an_application_with_no_matching_account_stands_as_pending_link_and_says_the_next_step_not_that_the_profile_is_on(): void
@@ -394,8 +585,10 @@ class AmbassadorActivationTest extends TestCase
         $by = $this->activator();
         $this->artisan("ambassadors:link-accounts --application={$a->id} --user={$student->id} --apply")->assertSuccessful();
 
-        $this->as($by)->postJson("/api/admin/ambassador-applications/{$a->id}/activate-account")->assertOk();
-        $this->as($by)->postJson("/api/admin/ambassador-applications/{$a->id}/activate-account")->assertOk();
+        $url = "/api/admin/ambassador-applications/{$a->id}/activate-account";
+        $this->as($by)->postJson($url)->assertStatus(409)->assertJsonPath('reason', 'needs_ownership_confirmation');
+        $this->as($by)->postJson($url, ['confirm_ownership' => true])->assertOk();
+        $this->as($by)->postJson($url, ['confirm_ownership' => true])->assertOk();
 
         $this->assertSame(2, $this->emails(), 'the notice, then the activation: one each');
         $this->assertSame('activated', $a->fresh()->acceptance_email_kind);

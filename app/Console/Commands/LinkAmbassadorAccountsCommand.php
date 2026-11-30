@@ -67,6 +67,7 @@ class LinkAmbassadorAccountsCommand extends Command
         });
 
         $this->info(($apply ? 'Linked: ' : 'Would link: ').$linked);
+        $this->line('Linking never changes a role: activating each ambassador (role + profile) is the admin action «تفعيل حساب السفير», which asks for an ownership confirmation when the application was not submitted from inside the account.');
         if ($missing !== []) {
             $this->warn('Not linked automatically ('.count($missing).'): no single verified, active account with the same email that was verified before the application, or the account is already a live ambassador. Link these by hand with --application= --user=');
             $this->table(['record id', 'number', 'email'], $missing);

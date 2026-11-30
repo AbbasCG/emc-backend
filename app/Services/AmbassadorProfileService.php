@@ -115,6 +115,16 @@ final class AmbassadorProfileService
     }
 
     /**
+     * Has the SERVER proven that whoever submitted this application is the owner of this account? Only when the application was
+     * submitted while signed in to that very account (`created_by`, written from the authenticated request, never from the form).
+     * An email that matches (even a verified one) proves only that somebody typed that address, so it never changes a role by itself.
+     */
+    public static function ownershipProven(AmbassadorApplication $application, User $user): bool
+    {
+        return $application->created_by !== null && (int) $application->created_by === (int) $user->id;
+    }
+
+    /**
      * Links the record to the account that has the SAME email, when that is safe: the record is not linked yet, the account exists,
      * is active, has a VERIFIED email that qualifies (canAutoLink), and does not hold another LIVE ambassador record. Never changes
      * the account's role. Returns the account, or null when nothing was linked.
@@ -125,7 +135,13 @@ final class AmbassadorProfileService
             return null;
         }
 
-        $user = User::query()
+        // The account the applicant was SIGNED IN to when submitting comes first: the server saw that, whatever email they typed in the
+        // form. Only then the account that merely has the same email.
+        $user = $application->created_by
+            ? User::query()->whereKey($application->created_by)->where('is_active', true)->whereNotNull('email_verified_at')->first()
+            : null;
+
+        $user ??= User::query()
             ->whereRaw('LOWER(email) = ?', [mb_strtolower(trim($application->email))])
             ->where('is_active', true)
             ->whereNotNull('email_verified_at')

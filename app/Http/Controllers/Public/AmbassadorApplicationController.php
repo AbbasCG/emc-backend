@@ -12,6 +12,7 @@ use App\Models\AmbassadorApplicationFile;
 use App\Models\AmbassadorApplicationStatusHistory;
 use App\Services\EmailService;
 use App\Services\NotificationService;
+use App\Support\ApiCredential;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -86,10 +87,13 @@ class AmbassadorApplicationController extends Controller
                 if ($applicationToFinalize) {
                     // Finalize the existing draft / partial record
                     $fields['draft_token'] = null;
+                    // Who submitted is who is signed in NOW (not who saved the draft): it is the only server-side proof that the
+                    // applicant owns the account the application will be linked to.
+                    $fields['created_by'] = $this->signedInSubmitterId($request);
                     $applicationToFinalize->update($fields);
                     $app = $applicationToFinalize->fresh();
                 } else {
-                    $fields['created_by'] = $request->user()?->id;
+                    $fields['created_by'] = $this->signedInSubmitterId($request);
                     $app = AmbassadorApplication::create($fields);
                 }
 
@@ -169,6 +173,21 @@ class AmbassadorApplicationController extends Controller
     }
 
     /**
+     * The id recorded as «who submitted»: the account the request is signed in as, but ONLY for a real first-party sign-in. A staff member
+     * acting through impersonation (or any scoped / preview credential) must not manufacture the proof that the applicant owns the
+     * account, because that proof is what lets an approval change a role by itself (see AmbassadorProfileService::ownershipProven).
+     */
+    private function signedInSubmitterId(Request $request): ?int
+    {
+        $user = $request->user();
+        if (! $user || ApiCredential::isImpersonating($request)) {
+            return null;
+        }
+
+        return in_array(ApiCredential::kind($request), [ApiCredential::SESSION, ApiCredential::FIRST_PARTY], true) ? $user->id : null;
+    }
+
+    /**
      * Save draft (returns draft_token for later resumption).
      */
     public function saveDraft(Request $request): JsonResponse
@@ -192,7 +211,7 @@ class AmbassadorApplicationController extends Controller
                 'status'      => 'new',
                 'is_draft'    => true,
                 'draft_token' => $token,
-                'created_by'  => $request->user()?->id,
+                'created_by'  => $this->signedInSubmitterId($request),
             ]));
         }
 
