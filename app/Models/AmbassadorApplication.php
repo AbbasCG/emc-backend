@@ -95,6 +95,12 @@ class AmbassadorApplication extends Model
         return $this->belongsTo(User::class, 'user_id');
     }
 
+    /** Invitation links sent for the account the platform created for this ambassador. */
+    public function invitations(): HasMany
+    {
+        return $this->hasMany(AmbassadorAccountInvitation::class, 'ambassador_application_id');
+    }
+
     public function reviewer(): BelongsTo
     {
         return $this->belongsTo(User::class, 'reviewed_by');
