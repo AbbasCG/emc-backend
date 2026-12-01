@@ -74,6 +74,8 @@ class AdminAmbassadorApplicationController extends Controller
         $perPage = min(max((int) $request->query('per_page', 20), 1), 100);
         $paginated = $this->filteredQuery($request, includeStatus: true)
             ->with(['reviewer', 'statusUpdatedBy', 'user'])
+            // one subquery for the whole page: «بانتظار إكمال الدعوة» in the state column without a query per row
+            ->withExists(['invitations as has_pending_invitation' => fn ($q) => $q->whereNull('used_at')->whereNull('revoked_at')])
             ->latest()
             ->paginate($perPage)
             ->withQueryString();
@@ -88,6 +90,8 @@ class AdminAmbassadorApplicationController extends Controller
             'statistics'    => $statistics,
             'by_country'    => $byCountry,
             'monthly_trend' => $monthlyTrend,
+            // what THIS viewer may do with ambassadors' accounts (the bulk «إرسال التوثيق للمحدّدين» is offered only when true)
+            'capabilities'  => ['manage_accounts' => AmbassadorActivationService::canActivate($request->user())],
         ]);
     }
 
@@ -573,6 +577,10 @@ class AdminAmbassadorApplicationController extends Controller
         }
 
         // A deleted record must not keep holding its account's one-and-only ambassador slot.
+        // an invitation link for a deleted record must stop working at once
+        // (and an account that was created by the invitation and never used is not left holding the applicant's email)
+        app(\App\Services\AmbassadorInvitationService::class)->abandon($ambassadorApplication);
+        $ambassadorApplication->refresh();
         $ambassadorApplication->update(['deleted_by' => $request->user()->id, 'user_id' => null, 'account_activated_at' => null, 'account_activated_by' => null, 'activation_role_before' => null]);
         $ambassadorApplication->delete();
 

@@ -39,10 +39,12 @@ final class AmbassadorActivationService
     public const STATE_ACTIVATED = 'activated';
     public const STATE_PENDING_LINK = 'pending_link';
     public const STATE_PENDING_ACTIVATION = 'pending_activation';
+    /** The platform created the account and sent an invitation that has not been completed yet (the list loads `has_pending_invitation`). */
+    public const STATE_PENDING_INVITATION = 'pending_invitation';
 
     // ── What the screen shows ────────────────────────────────────────────────
 
-    /** pending_link | pending_activation | activated, or null for a record that is not an ambassador. */
+    /** pending_link | pending_invitation | pending_activation | activated, or null for a record that is not an ambassador. */
     public static function stateOf(AmbassadorApplication $a): ?string
     {
         if ($a->ambassador_status === null) {
@@ -51,8 +53,17 @@ final class AmbassadorActivationService
         if ($a->account_activated_at !== null) {
             return self::STATE_ACTIVATED;
         }
+        if (! $a->user_id) {
+            return self::STATE_PENDING_LINK;
+        }
 
-        return $a->user_id ? self::STATE_PENDING_ACTIVATION : self::STATE_PENDING_LINK;
+        // `has_pending_invitation` is loaded by the list (one subquery); a record read on its own asks the table
+        $pending = $a->getAttribute('has_pending_invitation');
+        if ($pending === null) {
+            $pending = AmbassadorInvitationService::hasOpenInvitation($a);
+        }
+
+        return $pending ? self::STATE_PENDING_INVITATION : self::STATE_PENDING_ACTIVATION;
     }
 
     /**
@@ -63,9 +74,15 @@ final class AmbassadorActivationService
     public function describe(AmbassadorApplication $a, ?User $viewer): array
     {
         $user = $a->user_id ? User::withTrashed()->find($a->user_id) : null;
+        $invitations = app(AmbassadorInvitationService::class);
+        $inviteOpen = $user !== null && $a->account_activated_at === null && AmbassadorInvitationService::hasOpenInvitation($a);
         $blockers = [];
         if ($a->ambassador_status !== AmbassadorApplication::AMBASSADOR_ACTIVE) {
             $blockers[] = 'status_not_active';
+        }
+        if ($inviteOpen) {
+            // the account is waiting for its owner to complete the invitation: nobody activates it by hand in the meantime
+            $blockers[] = 'invitation_pending';
         }
         if (! $user) {
             $blockers[] = 'no_account';
@@ -82,8 +99,19 @@ final class AmbassadorActivationService
 
         $proven = $user !== null && AmbassadorProfileService::ownershipProven($a, $user);
 
+        // an approved, active ambassador nobody is linked to: may the platform create the account? Or does an account already use the email?
+        $unlinkedActive = ! $a->user_id && $a->ambassador_status === AmbassadorApplication::AMBASSADOR_ACTIVE;
+        $matches = $unlinkedActive ? $invitations->accountsMatching($a) : [];
+        $canManage = $viewer !== null && self::canActivate($viewer);
+
         return [
             'state' => self::stateOf($a),
+            // «إنشاء حساب سفير وإرسال دعوة»: only when no account has the email; otherwise the case is shown for review
+            'can_invite' => $canManage && $unlinkedActive && $matches === [] && filter_var(trim((string) $a->email), FILTER_VALIDATE_EMAIL) !== false,
+            'email_matches' => $canManage ? $matches : [],
+            'invitation' => $invitations->panel($a, $viewer),
+            // for the linked account, or for the ONE account that already uses the email of a record nobody is linked to
+            'verification' => $canManage ? app(AmbassadorVerificationService::class)->panel($a, $viewer) : null,
             'account' => $user ? [
                 'id' => $user->id, 'name' => $user->name, 'email' => $user->email, 'role' => $user->role,
                 'email_verified' => $user->email_verified_at !== null, 'is_active' => (bool) $user->is_active && ! $user->trashed(),
@@ -104,6 +132,7 @@ final class AmbassadorActivationService
             // an approved record nobody is linked to yet (or whose account was deleted / deactivated): an authorised admin links the
             // account after verifying ownership
             'can_link' => $viewer !== null && self::canActivate($viewer) && ($user === null || $user->trashed() || ! $user->is_active)
+                && ! $inviteOpen
                 && $a->account_activated_at === null && $a->ambassador_status === AmbassadorApplication::AMBASSADOR_ACTIVE,
         ];
     }
@@ -199,6 +228,10 @@ final class AmbassadorActivationService
             if ((int) $locked->user_id === (int) $target->id) {
                 return ['state' => self::stateOf($locked), 'already' => true, 'user_id' => $target->id];
             }
+            if ($locked->user_id && $locked->account_activated_at === null && AmbassadorInvitationService::hasOpenInvitation($locked)) {
+                // the platform created this account and its owner has not completed the invitation: the record is not free to move
+                throw new AmbassadorActivationException('invitation_pending', 'أُنشئ لهذا السفير حساب بدعوة لم تكتمل بعد، فلا يُربط بحساب آخر. أرسل رابطًا جديدًا إن انتهت صلاحية الدعوة.', 409);
+            }
             if ($locked->user_id) {
                 // a link to an account that no longer exists or can no longer sign in does not hold the record
                 $current = User::withTrashed()->find($locked->user_id);
@@ -265,6 +298,10 @@ final class AmbassadorActivationService
             }
             if (! $locked->user_id) {
                 throw new AmbassadorActivationException('no_account', 'لا يوجد حساب مرتبط بهذا السفير بعد («بانتظار ربط الحساب»).');
+            }
+
+            if (AmbassadorInvitationService::hasOpenInvitation($locked)) {
+                throw new AmbassadorActivationException('invitation_pending', 'أُنشئ هذا الحساب بدعوة لم تكتمل بعد؛ يُفعَّل ملف السفير عندما يكمل صاحبه الدعوة بتعيين كلمة المرور.', 409);
             }
 
             $user = User::query()->lockForUpdate()->find($locked->user_id);

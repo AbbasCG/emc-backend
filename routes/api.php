@@ -165,6 +165,10 @@ Route::get('/email/verify/{id}/{hash}', [\App\Http\Controllers\Auth\EmailVerific
     ->middleware('throttle:30,1')
     ->name('email.verify');
 
+// ─── Ambassador invitation (public page behind the link in the message): only a valid, unexpired, unused token does anything ───
+Route::post('/ambassador-invitations/inspect', [\App\Http\Controllers\Public\AmbassadorInvitationController::class, 'inspect'])->middleware('throttle:20,1');
+Route::post('/ambassador-invitations/accept', [\App\Http\Controllers\Public\AmbassadorInvitationController::class, 'accept'])->middleware('throttle:10,1');
+
 // ─── Auth (throttle:auth — 5 req/min per IP, see AppServiceProvider::boot) ───
 Route::prefix('auth')->middleware('throttle:auth')->group(function () {
     Route::post('/register',       [AuthController::class, 'register']);
@@ -2544,6 +2548,13 @@ Route::middleware(['auth:sanctum', 'permission:ambassadors.change_status'])->gro
 Route::middleware(['auth:sanctum', 'permission:ambassadors.activate_account'])->group(function () {
     Route::post('admin/ambassador-applications/{ambassadorApplication}/activate-account', [AdminAmbassadorApplicationController::class, 'activateAccount'])->middleware('throttle:30,1');
     Route::post('admin/ambassador-applications/{ambassadorApplication}/link-account', [AdminAmbassadorApplicationController::class, 'linkAccount'])->middleware('throttle:30,1');
+
+    // «إنشاء حساب سفير وإرسال دعوة» + «إرسال رسالة توثيق البريد» (single and for a selection): the same permission, re-checked in the controller.
+    Route::post('admin/ambassador-applications/verification-batch', [\App\Http\Controllers\Admin\AdminAmbassadorAccountController::class, 'verificationBatch'])->middleware('throttle:20,1');
+    Route::post('admin/ambassador-applications/{ambassadorApplication}/invite-account', [\App\Http\Controllers\Admin\AdminAmbassadorAccountController::class, 'invite'])->whereNumber('ambassadorApplication')->middleware('throttle:30,1');
+    Route::post('admin/ambassador-applications/{ambassadorApplication}/resend-invitation', [\App\Http\Controllers\Admin\AdminAmbassadorAccountController::class, 'resendInvitation'])->whereNumber('ambassadorApplication')->middleware('throttle:30,1');
+    Route::post('admin/ambassador-applications/{ambassadorApplication}/cancel-invitation', [\App\Http\Controllers\Admin\AdminAmbassadorAccountController::class, 'cancelInvitation'])->whereNumber('ambassadorApplication')->middleware('throttle:30,1');
+    Route::post('admin/ambassador-applications/{ambassadorApplication}/send-email-verification', [\App\Http\Controllers\Admin\AdminAmbassadorAccountController::class, 'sendVerification'])->whereNumber('ambassadorApplication')->middleware('throttle:30,1');
 });
 
 // ─── «مهامي»: the signed-in user's OWN assigned tasks, for any authenticated member ───────────────

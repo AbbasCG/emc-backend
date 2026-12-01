@@ -24,5 +24,7 @@ final class PublicIntakePaths
         'api/expert-applications',
         'api/trainer-applications',
         'api/forms/*/submit',
+        'api/ambassador-invitations/inspect',   // the person opening an emailed link has no session; the one-time token is the credential
+        'api/ambassador-invitations/accept',
     ];
 }
