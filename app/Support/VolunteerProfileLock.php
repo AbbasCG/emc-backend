@@ -12,9 +12,11 @@ use Illuminate\Http\Request;
  * every endpoint that writes those columns (PUT/PATCH /profile and PUT /mobile/profile), otherwise one request from the browser
  * console or the mobile app changes the data anyway.
  *
- * The profile picture is deliberately NOT locked (POST /profile/avatar and DELETE /profile/avatar do not call this).
- * Changing the data is done for the volunteer by HR (volunteer HR profile / team profile), so a request that does not touch the
+ * The profile picture is deliberately NOT locked (POST /profile/avatar does not call this). A request that does not touch the
  * locked fields is unaffected.
+ *
+ * Scope: accounts whose users.role is exactly 'volunteer'. A volunteer converted to a department member (VolunteerConversionService)
+ * has another role and edits their profile like any member; widening the lock to them is a product decision, not made here.
  */
 final class VolunteerProfileLock
 {
@@ -39,8 +41,8 @@ final class VolunteerProfileLock
         return response()->json([
             'success' => false,
             'code' => 'volunteer_profile_locked',
-            'message' => 'بيانات الملف الشخصي مقفلة لحساب المتطوع. لتعديلها تواصل مع الموارد البشرية؛ ويمكنك تحديث صورتك الشخصية.',
-            'message_en' => 'A volunteer profile is locked. Contact HR to change it; you can still update your profile picture.',
+            'message' => 'بيانات الملف الشخصي مقفلة لحساب المتطوع. لتصحيحها تواصل مع الإدارة؛ ويمكنك تحديث صورتك الشخصية.',
+            'message_en' => 'A volunteer profile is locked. Contact the administration to correct it; you can still update your profile picture.',
             'fields' => $touched,
         ], 403);
     }

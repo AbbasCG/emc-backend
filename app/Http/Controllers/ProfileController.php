@@ -40,7 +40,7 @@ class ProfileController extends Controller
     {
         $user = $request->user();
 
-        // EMC-TCK-2026-081: a volunteer's profile data is not self-service (the avatar endpoints are not affected)
+        // EMC-TCK-2026-081: a volunteer's profile data is not self-service (the avatar upload is not affected)
         if ($locked = VolunteerProfileLock::refusal($request, $user)) {
             return $locked;
         }

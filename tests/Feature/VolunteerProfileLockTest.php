@@ -56,6 +56,20 @@ class VolunteerProfileLockTest extends TestCase
         $this->unchanged($user);
     }
 
+    public function test_a_key_that_is_present_counts_whatever_its_value(): void
+    {
+        $user = $this->volunteer();
+
+        foreach ([['name' => null], ['phone' => ''], ['city' => []], ['country' => 0]] as $payload) {
+            $this->actingAs($user, 'sanctum')
+                ->patchJson('/api/profile', $payload)
+                ->assertForbidden()
+                ->assertJson(['code' => 'volunteer_profile_locked']);
+        }
+
+        $this->unchanged($user);
+    }
+
     public function test_a_volunteer_is_refused_on_put_with_a_full_payload_too(): void
     {
         $user = $this->volunteer();
