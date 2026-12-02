@@ -278,6 +278,18 @@ class AppServiceProvider extends ServiceProvider
                 ->response(\App\Support\ThrottleResponse::forLimit());
         });
 
+        // Exporting one's own data: 3 per hour per user. A named limiter, so it does not share a counter with the other routes.
+        RateLimiter::for('data_export', function (Request $request) {
+            return Limit::perHour(3)->by('data-export:' . ($request->user()?->id ?: $request->ip()))
+                ->response(\App\Support\ThrottleResponse::forLimit());
+        });
+
+        // Erasing one's own account: 5 attempts per 15 minutes per user (guessing the current password is the abuse case).
+        RateLimiter::for('account_erase', function (Request $request) {
+            return Limit::perMinutes(15, 5)->by('account-erase:' . ($request->user()?->id ?: $request->ip()))
+                ->response(\App\Support\ThrottleResponse::forLimit());
+        });
+
         // General API — 60 req/min per authenticated user or IP
         RateLimiter::for('api', function (Request $request) {
             return Limit::perMinute(60)

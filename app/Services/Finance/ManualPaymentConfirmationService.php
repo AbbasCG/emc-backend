@@ -40,7 +40,7 @@ class ManualPaymentConfirmationService
                 throw new \RuntimeException("ManualPayment #{$mp->id} is not pending_review (current: {$mp->status})");
             }
 
-            $student     = User::findOrFail($mp->student_id);
+            $student     = User::withTrashed()->findOrFail($mp->student_id);
             $purchasable = $mp->purchasable()->first();
 
             if (! $purchasable) {

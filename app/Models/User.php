@@ -41,6 +41,12 @@ class User extends Authenticatable implements MustVerifyEmail
 
     protected $hidden = ['password', 'remember_token'];
 
+    protected static function booted(): void
+    {
+        // defence in depth: an erased (anonymized) account is never brought back, whatever path tries it
+        static::restoring(fn (User $user) => $user->anonymized_at === null);
+    }
+
     /** Full public URL for the avatar, or null if not set. */
     public function getAvatarUrlAttribute(): ?string
     {

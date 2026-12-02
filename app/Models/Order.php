@@ -30,10 +30,12 @@ class Order extends Model
         'provider_payment_intent_id',
         'paid_at',
         'metadata',
+        'buyer_snapshot',
     ];
 
     protected $casts = [
         'metadata' => 'array',
+        'buyer_snapshot' => 'array',
         'paid_at'  => 'datetime',
         'subtotal' => 'decimal:2',
         'discount_amount' => 'decimal:2',
@@ -42,9 +44,21 @@ class Order extends Model
         'total'    => 'decimal:2',
     ];
 
+    /** withTrashed: an erased (anonymized) buyer must still resolve, so finance screens keep the user id and the «حساب محذوف» label. */
     public function user(): BelongsTo
     {
-        return $this->belongsTo(User::class);
+        return $this->belongsTo(User::class)->withTrashed();
+    }
+
+    /** @return array{name: ?string, email: ?string} the buyer as the retained record says (the snapshot taken at erasure wins over the live account) */
+    public function buyerIdentity(): array
+    {
+        $snapshot = is_array($this->buyer_snapshot) ? $this->buyer_snapshot : [];
+
+        return [
+            'name'  => $snapshot['name'] ?? $this->user?->name,
+            'email' => $snapshot['email'] ?? $this->user?->email,
+        ];
     }
 
     public function course(): BelongsTo

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\AuditLog;
+use App\Models\Certificate;
 use App\Models\Registration;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -94,7 +95,7 @@ class PrivacyRightsTest extends TestCase
         $this->money($me);
         [, $otherInvoice] = $this->money($other);
 
-        $res = $this->actingAs($me, 'sanctum')->getJson('/api/profile/export')->assertOk();
+        $res = $this->actingAs($me, 'sanctum')->postJson('/api/profile/export', ['password' => 'Secret-Pass-1'])->assertOk();
 
         $this->assertStringContainsString('attachment', (string) $res->headers->get('Content-Disposition'));
         $data = $res->json();
@@ -113,9 +114,19 @@ class PrivacyRightsTest extends TestCase
         $this->assertTrue(AuditLog::query()->where('action', 'account.data_exported')->exists());
     }
 
-    public function test_the_export_needs_a_signed_in_person_and_is_refused_to_an_impersonator(): void
+    public function test_the_export_needs_a_signed_in_person_and_the_current_password(): void
     {
-        $this->getJson('/api/profile/export')->assertUnauthorized();
+        $this->postJson('/api/profile/export', ['password' => 'Secret-Pass-1'])->assertUnauthorized();
+
+        $me = $this->student();
+        $this->actingAs($me, 'sanctum')->postJson('/api/profile/export')->assertStatus(422);
+        $this->actingAs($me, 'sanctum')->postJson('/api/profile/export', ['password' => 'wrong'])->assertStatus(422);
+        $this->actingAs($me, 'sanctum')->postJson('/api/profile/export', ['password' => str_repeat('a', 200)])->assertStatus(422);
+        // never a GET: the password must not travel in a query string
+        $this->actingAs($me, 'sanctum')->getJson('/api/profile/export?password=Secret-Pass-1')->assertStatus(405);
+
+        $this->assertSame(0, AuditLog::query()->where('action', 'account.data_exported')->count());
+        $this->assertSame(3, AuditLog::query()->where('action', 'ACCOUNT_EXPORT_FAILED')->count(), 'every wrong attempt is audited');
     }
 
     // ── «حذف حسابي» ──────────────────────────────────────────────────────────
@@ -205,13 +216,199 @@ class PrivacyRightsTest extends TestCase
         $this->assertNotNull(User::withTrashed()->find($me->id)->deleted_at);
     }
 
-    public function test_the_last_super_admin_cannot_erase_themselves(): void
+    public function test_only_a_plain_student_can_erase_themselves_everyone_else_asks_the_administration(): void
     {
-        $only = User::factory()->create(['role' => 'super_admin', 'is_active' => true, 'password' => Hash::make('Secret-Pass-1')]);
+        foreach (['super_admin', 'tech_admin', 'admin', 'teacher', 'hr_manager', 'partner', 'volunteer', 'ambassador'] as $role) {
+            $user = $this->student(['role' => $role]);
 
-        $this->actingAs($only, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertStatus(422);
+            $this->actingAs($user, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])
+                ->assertStatus(422)->assertJsonPath('reason', 'role_not_self_service');
 
-        $this->assertNull(User::withTrashed()->find($only->id)->anonymized_at);
+            $row = User::withTrashed()->find($user->id);
+            $this->assertNull($row->anonymized_at, $role);
+            $this->assertNull($row->deleted_at, $role);
+        }
+    }
+
+    public function test_an_open_financial_position_blocks_the_erasure_until_it_is_settled(): void
+    {
+        $manual = $this->student();
+        $account = \App\Models\FinanceAccount::create(['name' => 'Bank', 'type' => 'bank', 'currency' => 'EUR']);
+        DB::table('manual_payments')->insert(['finance_account_id' => $account->id, 'student_id' => $manual->id, 'purchasable_type' => 'course', 'purchasable_id' => 1, 'expected_amount' => 50, 'paid_amount' => 50, 'difference_amount' => 0, 'payment_date' => now()->toDateString(), 'currency' => 'EUR', 'payment_method' => 'bank_transfer', 'status' => 'pending_review', 'created_at' => now(), 'updated_at' => now()]);
+        $this->actingAs($manual, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertStatus(422)->assertJsonPath('reason', 'pending_payment');
+
+        $pendingOrder = $this->student();
+        DB::table('orders')->insert(['user_id' => $pendingOrder->id, 'order_number' => 'ORD-P-1', 'type' => 'course', 'subtotal' => 10, 'tax_amount' => 0, 'total' => 10, 'currency' => 'EUR', 'status' => 'pending', 'payment_provider' => 'stripe', 'created_at' => now(), 'updated_at' => now()]);
+        $this->actingAs($pendingOrder, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertStatus(422)->assertJsonPath('reason', 'pending_order');
+
+        $recon = $this->student();
+        $paymentId = DB::table('payments')->insertGetId(['amount' => 10, 'provider' => 'stripe', 'status' => 'paid', 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('payment_reconciliations')->insert(['payment_id' => $paymentId, 'user_id' => $recon->id, 'reason' => 'instructor_conflict', 'status' => 'open', 'created_at' => now(), 'updated_at' => now()]);
+        $this->actingAs($recon, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertStatus(422)->assertJsonPath('reason', 'open_reconciliation');
+
+        foreach ([$manual, $pendingOrder, $recon] as $blocked) {
+            $this->assertNull(User::withTrashed()->find($blocked->id)->anonymized_at);
+        }
+
+        // once settled, the same account can erase itself
+        DB::table('manual_payments')->where('student_id', $manual->id)->update(['status' => 'confirmed']);
+        $this->actingAs($manual, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+    }
+
+    public function test_an_invoice_still_says_who_the_buyer_was_after_the_account_is_erased(): void
+    {
+        $me = $this->student(['name' => 'Buyer Person', 'email' => 'buyer@example.test']);
+        [, $invoiceId] = $this->money($me);
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+
+        $invoice = \App\Models\Invoice::query()->with(['order', 'user'])->findOrFail($invoiceId);
+        $this->assertSame(['name' => 'Buyer Person', 'email' => 'buyer@example.test'], $invoice->buyerIdentity(), 'the legal record keeps the customer');
+        $this->assertSame('حساب محذوف', $invoice->user->name, 'the account itself is anonymous');
+        $this->assertSame($me->id, $invoice->user->id, 'finance screens still resolve the user (withTrashed)');
+        $this->assertNotNull($invoice->order->buyer_snapshot['captured_at'] ?? null);
+    }
+
+    public function test_a_live_buyers_invoice_is_unchanged_and_shows_the_live_account(): void
+    {
+        $me = $this->student(['name' => 'Live Buyer', 'email' => 'live@example.test']);
+        [, $invoiceId] = $this->money($me);
+
+        $invoice = \App\Models\Invoice::query()->with(['order', 'user'])->findOrFail($invoiceId);
+
+        $this->assertNull($invoice->order->buyer_snapshot);
+        $this->assertSame(['name' => 'Live Buyer', 'email' => 'live@example.test'], $invoice->buyerIdentity());
+    }
+
+    public function test_a_registration_that_has_a_payment_keeps_its_contact_copy_the_others_are_scrubbed(): void
+    {
+        $me = $this->student();
+        $paid = Registration::factory()->create(['user_id' => $me->id, 'full_name' => 'Paid Reg', 'email' => 'paidreg@example.test', 'phone' => '+31611111111']);
+        $free = Registration::factory()->create(['user_id' => $me->id, 'full_name' => 'Free Reg', 'email' => 'freereg@example.test', 'phone' => '+31622222222']);
+        DB::table('payments')->insert(['registration_id' => $paid->id, 'amount' => 80, 'provider' => 'mollie', 'status' => 'paid', 'created_at' => now(), 'updated_at' => now()]);
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+
+        $this->assertDatabaseHas('registrations', ['id' => $paid->id, 'full_name' => 'Paid Reg', 'email' => 'paidreg@example.test']);
+        $this->assertDatabaseHas('registrations', ['id' => $free->id, 'full_name' => 'حساب محذوف', 'phone' => null]);
+    }
+
+    public function test_no_mail_is_ever_sent_to_an_erased_address_and_an_erased_account_cannot_be_restored(): void
+    {
+        $queued = \App\Services\EmailService::dispatch('account_created', 'deleted-9-abc@deleted.invalid', 'x', null, new \Illuminate\Mail\Mailable(), 'subject');
+        $this->assertNull($queued);
+
+        $me = $this->student();
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+        $erased = User::withTrashed()->findOrFail($me->id);
+
+        $this->assertFalse($erased->restore(), 'the model itself refuses');
+        $this->assertNotNull(User::withTrashed()->find($me->id)->deleted_at);
+    }
+
+    public function test_the_trails_of_other_kinds_are_scrubbed_too(): void
+    {
+        $me = $this->student(['name' => 'Trail Person', 'email' => 'trail@example.test']);
+        DB::table('notification_logs')->insert(['user_id' => $me->id, 'channel' => 'email', 'type' => 'x', 'recipient' => 'trail@example.test', 'recipient_name' => 'Trail Person', 'status' => 'sent', 'subject' => 'Hi Trail Person', 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('security_logs')->insert(['actor_id' => $me->id, 'event' => 'login', 'metadata' => json_encode(['name' => 'Trail Person']), 'ip_address' => '203.0.113.9', 'user_agent' => 'UA', 'created_at' => now(), 'updated_at' => now()]);
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+
+        $this->assertDatabaseMissing('notification_logs', ['recipient' => 'trail@example.test']);
+        $this->assertDatabaseMissing('notification_logs', ['recipient_name' => 'Trail Person']);
+        $this->assertDatabaseHas('security_logs', ['actor_id' => $me->id, 'event' => 'login', 'ip_address' => null]);
+    }
+
+    public function test_a_wrong_password_on_erasure_is_audited_and_the_session_is_not_ended(): void
+    {
+        $me = $this->student();
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'nope'])->assertStatus(422);
+
+        $this->assertSame(1, AuditLog::query()->where('action', 'ACCOUNT_ERASURE_FAILED')->where('entity_id', $me->id)->count());
+        $this->assertNull(User::withTrashed()->find($me->id)->anonymized_at);
+    }
+
+    public function test_the_public_certificate_page_never_shows_the_holders_email_and_erasure_removes_it_from_the_certificate(): void
+    {
+        $me = $this->student(['name' => 'Cert Person', 'email' => 'cert@example.test']);
+        $cert = Certificate::factory()->create(['user_id' => $me->id, 'recipient_name' => 'Cert Person', 'recipient_email' => 'cert@example.test', 'verification_code' => 'EMC-TEST-0001']);
+
+        $before = $this->getJson('/api/certificates/verify/EMC-TEST-0001')->assertOk()->json('data');
+        $this->assertArrayNotHasKey('recipient_email', $before);
+        $this->assertSame('Cert Person', $before['recipient_name']);
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+        $this->app['auth']->forgetGuards();
+
+        $this->assertNull(DB::table('certificates')->where('id', $cert->id)->value('recipient_email'));
+        $this->getJson('/api/certificates/verify/EMC-TEST-0001')->assertOk()->assertJsonPath('data.recipient_name', 'Cert Person');
+    }
+
+    public function test_someone_elses_ip_on_an_action_taken_on_the_erased_account_stays_as_evidence(): void
+    {
+        $me = $this->student(['name' => 'Target Person', 'email' => 'target@example.test']);
+        $admin = User::factory()->create(['role' => 'super_admin']);
+        $adminRow = DB::table('audit_logs')->insertGetId([
+            'user_id' => $admin->id, 'user_name' => 'Admin X', 'action' => 'UPDATE', 'entity_type' => 'User', 'entity_id' => $me->id, 'entity_name' => 'Target Person',
+            'old_values' => json_encode(['role' => 'student', 'name' => 'Target Person']), 'new_values' => json_encode(['role' => 'teacher', 'name' => 'Target Person']),
+            'ip_address' => '198.51.100.7', 'user_agent' => 'AdminBrowser', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $ownRow = DB::table('audit_logs')->insertGetId([
+            'user_id' => $me->id, 'user_name' => 'Target Person', 'user_email' => 'target@example.test', 'action' => 'LOGIN', 'entity_type' => 'User', 'entity_id' => $me->id,
+            'ip_address' => '203.0.113.5', 'user_agent' => 'MyBrowser', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+
+        $admin = DB::table('audit_logs')->find($adminRow);
+        $this->assertSame('198.51.100.7', $admin->ip_address, 'the administrator\'s address is evidence about the administrator');
+        $this->assertSame('AdminBrowser', $admin->user_agent);
+        $this->assertNull($admin->entity_name);
+        $this->assertSame(['role' => 'teacher'], json_decode($admin->new_values, true), 'the role change stays, the person\'s details go');
+        $own = DB::table('audit_logs')->find($ownRow);
+        $this->assertNull($own->user_name);
+        $this->assertNull($own->user_email);
+        $this->assertNull($own->ip_address);
+        $this->assertNull($own->user_agent);
+    }
+
+    public function test_the_account_erase_and_export_limits_are_their_own_and_do_not_use_up_other_routes(): void
+    {
+        $me = $this->student();
+        // the numeric throttles of the same user share one counter; the two named limiters must not
+        $this->assertNotNull(\Illuminate\Support\Facades\RateLimiter::limiter('data_export'));
+        $this->assertNotNull(\Illuminate\Support\Facades\RateLimiter::limiter('account_erase'));
+        $routes = collect(app('router')->getRoutes()->getRoutes())->filter(fn ($r) => str_ends_with($r->uri(), 'profile/export') || ($r->uri() === 'api/profile' && in_array('DELETE', $r->methods(), true)));
+        $this->assertGreaterThanOrEqual(2, $routes->count());
+        foreach ($routes as $route) {
+            $this->assertEmpty(preg_grep('/^throttle:\d/', $route->gatherMiddleware()), $route->uri().' must use a named limiter');
+        }
+        $this->assertNotNull($me);
+    }
+
+    public function test_an_administrator_can_erase_any_account_from_the_command_line_and_it_is_audited(): void
+    {
+        $teacher = $this->student(['role' => 'teacher', 'name' => 'Teacher Person', 'email' => 'teacher@example.test']);
+
+        $this->artisan('users:erase', ['id' => $teacher->id, '--force' => true, '--by' => 'ticket-77'])->assertSuccessful();
+
+        $row = User::withTrashed()->find($teacher->id);
+        $this->assertNotNull($row->anonymized_at);
+        $this->assertSame('حساب محذوف', $row->name);
+        $log = AuditLog::query()->where('action', 'account.erased')->where('entity_id', $teacher->id)->firstOrFail();
+        $this->assertSame('admin_request:ticket-77', $log->metadata['by'] ?? null);
+    }
+
+    public function test_the_command_still_refuses_an_account_with_an_open_payment_and_does_nothing_for_an_unknown_id(): void
+    {
+        $student = $this->student();
+        DB::table('orders')->insert(['user_id' => $student->id, 'order_number' => 'ORD-C-1', 'type' => 'course', 'subtotal' => 10, 'tax_amount' => 0, 'total' => 10, 'currency' => 'EUR', 'status' => 'pending', 'payment_provider' => 'stripe', 'created_at' => now(), 'updated_at' => now()]);
+
+        $this->artisan('users:erase', ['id' => $student->id, '--force' => true])->assertFailed();
+        $this->assertNull(User::withTrashed()->find($student->id)->anonymized_at);
+
+        $this->artisan('users:erase', ['id' => 999999, '--force' => true])->assertFailed();
     }
 
     public function test_erasing_twice_does_nothing_more(): void

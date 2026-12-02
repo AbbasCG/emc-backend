@@ -18,33 +18,66 @@ use Illuminate\Support\Str;
  * It ANONYMIZES instead of deleting the row, on purpose:
  *   - orders, invoices, payments and bookkeeping rows point at users.id (some with ON DELETE CASCADE): the row must stay, and must
  *     never be force-deleted, or the cascade would destroy records we are obliged to keep;
- *   - everything that identifies the person is removed: name, email, phone, place, photo, sign-in credentials, push subscriptions,
- *     notification choices, and the personal copies kept on registrations and support tickets.
- * Nothing here writes name / email into the audit log.
+ *   - what identifies the person on those retained financial records is kept AS THE RECORD: the buyer's name and email are
+ *     snapshotted on each order (an invoice must still say who the customer was), and a registration that has a payment keeps its
+ *     contact copy; everything else that identifies the person is removed (name, email, phone, place, photo, sign-in credentials,
+ *     push subscriptions, notification choices, the contact copies on other registrations and support tickets, AI conversations,
+ *     and the name / email / device in the audit, security and notification trails).
+ *
+ * Self-service erasure is deliberately narrow: only a plain student account whose financial position is settled (see blockers()).
+ * Anyone else (staff, instructors, leaders, partners, volunteers, ambassadors) asks the administration, who can hand over what that
+ * account is responsible for first.
  */
 final class AccountErasureService
 {
     public const DELETED_NAME = 'حساب محذوف';
 
-    /** What the audit and activity trails remember about WHO (name, email, address, device, copies of the old values); the actions stay. */
-    private function scrubTrails(int $userId): void
+    public const DELETED_DOMAIN = 'deleted.invalid';
+
+    /**
+     * Why this account cannot erase itself right now, or null when it can.
+     *
+     * @return array{code: string, message: string}|null
+     */
+    public function blockers(User $user): ?array
     {
-        if (Schema::hasTable('audit_logs')) {
-            DB::table('audit_logs')->where('entity_type', 'User')->where('entity_id', $userId)->update([
-                'entity_name' => null, 'old_values' => null, 'new_values' => null, 'description' => null, 'ip_address' => null, 'user_agent' => null,
-            ]);
-            DB::table('audit_logs')->where('user_id', $userId)->update([
-                'user_name' => null, 'user_email' => null, 'ip_address' => null, 'user_agent' => null,
-            ]);
+        if ($user->anonymized_at !== null) {
+            return ['code' => 'already_erased', 'message' => 'هذا الحساب محذوف مسبقًا.'];
         }
-        if (Schema::hasTable('activity_logs')) {
-            DB::table('activity_logs')->where('user_id', $userId)->update([
-                'ip_address' => null, 'user_agent' => null, 'changes' => null, 'old_values' => null, 'new_values' => null,
-            ]);
+        if ($user->role !== 'student') {
+            return ['code' => 'role_not_self_service', 'message' => 'حسابات المدربين والفريق والشركاء والمتطوعين والسفراء والإدارة تُحذف بطلب إلى الإدارة (info@edumc.nl)، لتسليم ما يرتبط بها من مسؤوليات أولًا. يمكنك تنزيل بياناتك الآن.'];
         }
+        if (Schema::hasTable('manual_payments') && DB::table('manual_payments')->where('student_id', $user->id)->where('status', 'pending_review')->whereNull('deleted_at')->exists()) {
+            return ['code' => 'pending_payment', 'message' => 'لديك تحويل بنكي قيد المراجعة؛ لا يمكن حذف الحساب قبل اعتماده أو رفضه حتى لا يضيع المبلغ المدفوع.'];
+        }
+        if (Schema::hasTable('orders') && DB::table('orders')->where('user_id', $user->id)->where('status', 'pending')->exists()) {
+            return ['code' => 'pending_order', 'message' => 'لديك طلب دفع غير مكتمل؛ أكمله أو ألغِه أولًا.'];
+        }
+        if (Schema::hasTable('payment_reconciliations') && DB::table('payment_reconciliations')->where('user_id', $user->id)->where('status', 'open')->exists()) {
+            return ['code' => 'open_reconciliation', 'message' => 'لديك دفعة قيد التسوية لدى الإدارة؛ لا يمكن حذف الحساب حتى تُغلق.'];
+        }
+
+        return null;
     }
 
-    public function erase(User $user): void
+    /** What this account is still responsible for (shown to the operator of `users:erase`; the self-service route refuses staff instead). @return list<string> */
+    public function responsibilities(User $user): array
+    {
+        $lines = [];
+        if (Schema::hasTable('departments') && DB::table('departments')->where(fn ($q) => $q->where('leader_id', $user->id)->orWhere('deputy_leader_id', $user->id))->exists()) {
+            $lines[] = 'leads (or deputizes for) a department';
+        }
+        if (Schema::hasTable('instructors') && DB::table('instructors')->where('user_id', $user->id)->exists()) {
+            $lines[] = 'has an instructor profile (courses, classes, submissions)';
+        }
+        if (Schema::hasTable('tasks') && Schema::hasColumn('tasks', 'assigned_to') && DB::table('tasks')->where('assigned_to', $user->id)->whereNotIn('status', ['completed', 'cancelled'])->exists()) {
+            $lines[] = 'has open tasks assigned';
+        }
+
+        return $lines;
+    }
+
+    public function erase(User $user, string $by = 'self_service'): void
     {
         if ($user->anonymized_at !== null) {
             return;
@@ -52,29 +85,44 @@ final class AccountErasureService
 
         $oldEmail = (string) $user->email;
         $avatar = $user->avatar;
+        $identity = [
+            'name' => (string) $user->name, 'email' => $oldEmail, 'country_code' => $user->country_code,
+            'captured_at' => now()->toIso8601String(), 'reason' => 'account_erased',
+        ];
 
-        DB::transaction(function () use ($user, $oldEmail) {
+        DB::transaction(function () use ($user, $oldEmail, $identity, $by) {
+            // two parallel requests (a double click) must not both erase: lock the row and look again
+            $locked = User::withTrashed()->lockForUpdate()->find($user->id);
+            if (! $locked || $locked->anonymized_at !== null) {
+                return;
+            }
+
+            // the buyer on a retained order/invoice, kept as the record (legal duty), BEFORE the account loses its name
+            if (Schema::hasTable('orders') && Schema::hasColumn('orders', 'buyer_snapshot')) {
+                DB::table('orders')->where('user_id', $user->id)->whereNull('buyer_snapshot')->update(['buyer_snapshot' => json_encode($identity, JSON_UNESCAPED_UNICODE)]);
+            }
+
             // events off: the Auditable trait would otherwise copy the old name and email into the audit log
             User::withoutEvents(function () use ($user) {
                 $user->forceFill([
-                    'name'                     => self::DELETED_NAME,
+                    'name'                      => self::DELETED_NAME,
                     // the reserved .invalid TLD never resolves; the random part keeps the unique index happy and lets the person register again later
-                    'email'                    => 'deleted-'.$user->id.'-'.Str::lower(Str::random(10)).'@deleted.invalid',
-                    'email_verified_at'        => null,
-                    'phone'                    => null,
-                    'phone_country_code'       => null,
-                    'country'                  => null,
-                    'country_code'             => null,
-                    'city'                     => null,
-                    'gender'                   => null,
-                    'department'               => null,
+                    'email'                     => 'deleted-'.$user->id.'-'.Str::lower(Str::random(10)).'@'.self::DELETED_DOMAIN,
+                    'email_verified_at'         => null,
+                    'phone'                     => null,
+                    'phone_country_code'        => null,
+                    'country'                   => null,
+                    'country_code'              => null,
+                    'city'                      => null,
+                    'gender'                    => null,
+                    'department'                => null,
                     'how_did_you_hear_about_us' => null,
-                    'avatar'                   => null,
-                    'password'                 => Hash::make(Str::random(64)),
-                    'remember_token'           => null,
-                    'must_change_password'     => false,
-                    'is_active'                => false,
-                    'anonymized_at'            => now(),
+                    'avatar'                    => null,
+                    'password'                  => Hash::make(Str::random(64)),
+                    'remember_token'            => null,
+                    'must_change_password'      => false,
+                    'is_active'                 => false,
+                    'anonymized_at'             => now(),
                 ])->save();
             });
 
@@ -89,26 +137,39 @@ final class AccountErasureService
 
             PushSubscription::query()->where('user_id', $user->id)->delete();
             NotificationPreference::query()->where('user_id', $user->id)->delete();
+            if (Schema::hasTable('ai_conversations')) {
+                DB::table('ai_conversations')->where('user_id', $user->id)->delete();
+            }
 
-            // the personal copies other tables keep of the same person (the rows themselves stay: they are part of the service record)
+            // the contact copies other tables keep of the same person. A registration that has a payment IS part of the financial record
+            // (a legacy payment has no order, so the registration is the only payer identity): it is kept. The rest are scrubbed.
             if (Schema::hasTable('registrations')) {
-                DB::table('registrations')->where('user_id', $user->id)->update([
-                    'full_name' => self::DELETED_NAME, 'phone' => null, 'email' => 'deleted@deleted.invalid',
-                    'city' => null, 'notes' => null,
+                $query = DB::table('registrations')->where('user_id', $user->id);
+                if (Schema::hasTable('payments')) {
+                    $query->whereNotExists(fn ($q) => $q->select(DB::raw(1))->from('payments')->whereColumn('payments.registration_id', 'registrations.id'));
+                }
+                $query->update([
+                    'full_name' => self::DELETED_NAME, 'phone' => null, 'email' => 'deleted@'.self::DELETED_DOMAIN, 'city' => null, 'notes' => null,
                 ]);
+                // a registration with a payment keeps only the payer's name and email (the legal record); phone, place and notes go
+                DB::table('registrations')->where('user_id', $user->id)->where('full_name', '!=', self::DELETED_NAME)->update(['phone' => null, 'city' => null, 'notes' => null]);
+            }
+            if (Schema::hasTable('certificates') && Schema::hasColumn('certificates', 'recipient_email')) {
+                // the certificate stays verifiable by its code (with the holder's name); the holder's email address does not
+                DB::table('certificates')->where('user_id', $user->id)->update(['recipient_email' => null]);
             }
             if (Schema::hasTable('support_tickets')) {
                 DB::table('support_tickets')->where('user_id', $user->id)->update([
-                    'name' => self::DELETED_NAME, 'full_name' => self::DELETED_NAME, 'email' => 'deleted@deleted.invalid', 'phone' => null,
+                    'name' => self::DELETED_NAME, 'full_name' => self::DELETED_NAME, 'email' => 'deleted@'.self::DELETED_DOMAIN, 'phone' => null,
                 ]);
             }
 
-            $this->scrubTrails($user->id);
-
+            // the account.erased row is written first, so the scrub below also removes the request's own IP and device from it
             AuditLogService::log('account.erased', 'User', $user->id, null, null, null, [
-                'self_service'   => true,
+                'by'             => $by,
                 'financial_rows' => 'kept for '.config('legal.financial_retention_years', 7).' years',
             ]);
+            $this->scrubTrails($user->id, $oldEmail);
 
             // soft delete: sign-in is impossible, the row (and what points at it) stays; never forceDelete() this model
             User::withoutEvents(fn () => $user->delete());
@@ -116,7 +177,58 @@ final class AccountErasureService
 
         // files are removed after the commit, so a rolled-back erasure never loses a photo
         if ($avatar) {
-            Storage::disk('public')->delete($avatar);
+            try {
+                Storage::disk('public')->delete($avatar);
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::warning('Erased account: photo file could not be removed', ['user_id' => $user->id, 'path' => $avatar]);
+            }
+        }
+    }
+
+    /** Keys that identify a person inside the old/new values copied into an audit row. */
+    private const PII_KEYS = ['name', 'email', 'phone', 'phone_country_code', 'city', 'country', 'country_code', 'gender', 'avatar', 'full_name', 'recipient_name', 'recipient_email'];
+
+    /**
+     * What the trails remember about WHO (name, email, address, device); the actions stay. Only the erased person's OWN identity is
+     * removed: the IP address and device of someone else who acted on this account (an administrator, an impersonation) is evidence
+     * about that other person and stays.
+     */
+    private function scrubTrails(int $userId, string $oldEmail): void
+    {
+        foreach (['audit_logs', 'audit_logs_archive'] as $table) {
+            if (! Schema::hasTable($table)) {
+                continue;
+            }
+            // rows where the person is the one who acted
+            DB::table($table)->where('user_id', $userId)->update(['user_name' => null, 'user_email' => null, 'ip_address' => null, 'user_agent' => null]);
+            // rows about the person's own account: the label and the copies of their details go; who changed it and from where stays
+            DB::table($table)->where('entity_type', 'User')->where('entity_id', $userId)->update(['entity_name' => null, 'description' => null]);
+            DB::table($table)->where('entity_type', 'User')->where('entity_id', $userId)->orderBy('id')->each(function ($row) use ($table) {
+                $update = [];
+                foreach (['old_values', 'new_values'] as $column) {
+                    $decoded = is_string($row->{$column} ?? null) ? json_decode($row->{$column}, true) : null;
+                    if (is_array($decoded)) {
+                        $update[$column] = json_encode(array_diff_key($decoded, array_flip(self::PII_KEYS)), JSON_UNESCAPED_UNICODE);
+                    }
+                }
+                if ($update !== []) {
+                    DB::table($table)->where('id', $row->id)->update($update);
+                }
+            });
+        }
+        if (Schema::hasTable('activity_logs')) {
+            DB::table('activity_logs')->where('user_id', $userId)->update([
+                'ip_address' => null, 'user_agent' => null, 'changes' => null, 'old_values' => null, 'new_values' => null,
+            ]);
+        }
+        if (Schema::hasTable('security_logs')) {
+            // as the actor: all of it. As the target of someone else's action: only the free-text details (names), not the other person's IP / device.
+            DB::table('security_logs')->where('actor_id', $userId)->update(['metadata' => null, 'ip_address' => null, 'user_agent' => null]);
+            DB::table('security_logs')->where('target_user_id', $userId)->where(fn ($q) => $q->whereNull('actor_id')->orWhere('actor_id', '!=', $userId))->update(['metadata' => null]);
+        }
+        if (Schema::hasTable('notification_logs')) {
+            DB::table('notification_logs')->where('user_id', $userId)
+                ->update(['recipient' => 'deleted@'.self::DELETED_DOMAIN, 'recipient_name' => null, 'payload' => null, 'subject' => null]);
         }
     }
 }

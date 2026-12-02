@@ -11,6 +11,7 @@ use App\Services\PersonalDataExportService;
 use App\Services\AvatarService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
@@ -141,12 +142,21 @@ class ProfileController extends Controller
         ]);
     }
 
-    // ─── GET /api/profile/export ─────────────────────────────────────────────
+    // ─── POST /api/profile/export ────────────────────────────────────────────
 
-    /** «تصدير بياناتي» (AVG art. 15 / 20): a downloadable JSON copy of the personal data held about the signed-in person. */
+    /**
+     * «تصدير بياناتي» (AVG art. 15 / 20): a downloadable JSON copy of the personal data held about the signed-in person.
+     * It is a POST that needs the CURRENT password: the copy holds everything about the person, so a stolen session or token must not be
+     * enough to take it.
+     */
     public function export(Request $request, PersonalDataExportService $export): JsonResponse
     {
         $user = $request->user();
+
+        if ($refusal = $this->passwordRefusal($request, 'ACCOUNT_EXPORT_FAILED', 'لم يُنزَّل شيء.')) {
+            return $refusal;
+        }
+
         $data = $export->build($user);
 
         AuditLogService::log('account.data_exported', 'User', $user->id, null, null, null, ['sections' => array_keys($data)], $request);
@@ -161,40 +171,61 @@ class ProfileController extends Controller
 
     /**
      * «حذف حسابي» (AVG art. 17). The person is ANONYMIZED, not removed: see AccountErasureService (financial records are kept for 7 years).
-     * The current password is required, so a stolen session cannot erase an account.
+     * The current password is required, so a stolen session cannot erase an account; only a settled student account may erase itself
+     * (everyone else asks the administration), and the session that made the request is ended.
      */
     public function destroy(Request $request, AccountErasureService $erasure): JsonResponse
     {
         $user = $request->user();
 
-        if (! is_string($request->input('password')) || ! Hash::check($request->input('password'), (string) $user->password)) {
+        if ($refusal = $this->passwordRefusal($request, 'ACCOUNT_ERASURE_FAILED', 'لم يُحذف الحساب.')) {
+            return $refusal;
+        }
+
+        if ($blocker = $erasure->blockers($user)) {
             return response()->json([
                 'success' => false,
-                'message' => 'كلمة المرور غير صحيحة؛ لم يُحذف الحساب.',
-                'errors'  => ['password' => ['كلمة المرور غير صحيحة.']],
+                'reason'  => $blocker['code'],
+                'message' => $blocker['message'],
+                'errors'  => ['account' => [$blocker['message']]],
             ], 422);
         }
 
-        // Guard: super_admin cannot delete if they are the last one
-        if ($user->isSuperAdmin()) {
-            $otherSuperAdmins = User::where('role', 'super_admin')
-                ->where('id', '!=', $user->id)
-                ->count();
-
-            if ($otherSuperAdmins === 0) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Cannot delete the only super_admin account. Assign another super_admin first.',
-                ], 422);
-            }
-        }
-
         $erasure->erase($user);
+
+        // end the cookie session this request came in on, whatever the session driver is
+        if ($request->hasSession()) {
+            Auth::guard('web')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+        }
 
         return response()->json([
             'success' => true,
             'message' => 'Your account has been deleted.',
         ]);
+    }
+
+    /**
+     * The current password, from the request BODY only (never the query string, which ends up in access logs). A wrong attempt is
+     * audited, like a failed login.
+     */
+    private function passwordRefusal(Request $request, string $auditAction, string $suffix): ?JsonResponse
+    {
+        $user = $request->user();
+        $password = $request->isJson() ? $request->json('password') : $request->request->get('password');
+
+        if (! is_string($password) || $password === '' || strlen($password) > 128 || ! Hash::check($password, (string) $user->password)) {
+            AuditLogService::log($auditAction, 'User', $user->id, null, null, null, ['reason' => 'wrong_password'], $request);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'كلمة المرور غير صحيحة؛ '.$suffix,
+                'errors'  => ['password' => ['كلمة المرور غير صحيحة.']],
+            ], 422);
+        }
+
+        return null;
     }
 
 }

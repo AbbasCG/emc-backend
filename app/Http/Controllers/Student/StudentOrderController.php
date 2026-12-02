@@ -72,10 +72,7 @@ class StudentOrderController extends Controller
                     'paid_at'      => $invoice->order?->paid_at?->toDateTimeString(),
                     'course_title' => $invoice->order?->course?->title,
                 ],
-                'user' => [
-                    'name'  => $invoice->user?->name,
-                    'email' => $invoice->user?->email,
-                ],
+                'user' => $invoice->buyerIdentity(),
             ],
         ]);
     }

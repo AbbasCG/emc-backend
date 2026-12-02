@@ -302,6 +302,18 @@ final class AmbassadorInvitationService
         });
     }
 
+    /** A hard delete would cascade into records the law makes us keep (orders, invoices, manual payments, registrations). */
+    private function hasFinancialHistory(int $userId): bool
+    {
+        foreach (['orders' => 'user_id', 'invoices' => 'user_id', 'manual_payments' => 'student_id', 'registrations' => 'user_id', 'financial_transactions' => 'user_id'] as $table => $column) {
+            if (\Illuminate\Support\Facades\Schema::hasTable($table) && DB::table($table)->where($column, $userId)->exists()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /** Runs inside the caller's transaction. @return bool whether the (never used) account was deleted */
     private function release(AmbassadorApplication $locked): bool
     {
@@ -309,7 +321,8 @@ final class AmbassadorInvitationService
 
         $user = User::withTrashed()->lockForUpdate()->find($locked->user_id);
         $wasMadeByInvitation = $user && AmbassadorAccountInvitation::query()->where('ambassador_application_id', $locked->id)->where('user_id', $user->id)->exists();
-        $neverUsed = $user && $user->role === 'ambassador' && ! $user->is_active && $user->email_verified_at === null && $user->last_login_at === null;
+        $neverUsed = $user && $user->role === 'ambassador' && ! $user->is_active && $user->email_verified_at === null && $user->last_login_at === null
+            && $user->anonymized_at === null && ! $this->hasFinancialHistory($user->id);
 
         $locked->forceFill(['user_id' => null, 'acceptance_email_kind' => null, 'acceptance_email_log_id' => null, 'account_activated_at' => null,
             'account_activated_by' => null, 'activation_role_before' => null])->saveQuietly();

@@ -73,8 +73,8 @@ class AdminOrderController extends Controller
                 'currency'       => strtoupper($inv->order?->currency ?? 'EUR'),
                 'status'         => $inv->order?->status,
                 'course_title'   => $inv->order?->course?->title,
-                'student_name'   => $inv->user?->name,
-                'student_email'  => $inv->user?->email,
+                'student_name'   => $inv->buyerIdentity()['name'],
+                'student_email'  => $inv->buyerIdentity()['email'],
             ];
         });
 
@@ -104,8 +104,8 @@ class AdminOrderController extends Controller
                 'status'         => $invoice->order?->status,
                 'paid_at'        => $invoice->order?->paid_at?->toDateTimeString(),
                 'course_title'   => $invoice->order?->course?->title,
-                'student_name'   => $invoice->user?->name,
-                'student_email'  => $invoice->user?->email,
+                'student_name'   => $invoice->buyerIdentity()['name'],
+                'student_email'  => $invoice->buyerIdentity()['email'],
             ],
         ]);
     }

@@ -50,8 +50,14 @@ final class PersonalDataExportService
             'payments' => $this->paymentRows($orderIds, $registrationIds),
 
             'financial_transactions' => $this->rows('financial_transactions', ['user_id' => $id], [
-                'id', 'type', 'amount', 'currency', 'status', 'description', 'occurred_at',
+                'id', 'type', 'amount', 'currency', 'status', 'occurred_at',
             ]),
+
+            'manual_payments' => $this->rows('manual_payments', ['student_id' => $id], [
+                'id', 'purchasable_type', 'purchasable_id', 'expected_amount', 'paid_amount', 'currency', 'payment_method', 'status', 'payment_date', 'created_at',
+            ]),
+
+            'learning_path_enrollments' => $this->rows('learning_path_enrollments', ['user_id' => $id], ['id', 'learning_path_id', 'status', 'enrolled_at', 'completed_at']),
 
             'certificates' => $this->rows('certificates', ['user_id' => $id], [
                 'id', 'title', 'certificate_type', 'recipient_name', 'certificate_code', 'verification_code', 'status', 'issued_at', 'expires_at',

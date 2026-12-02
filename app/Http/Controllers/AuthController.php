@@ -18,7 +18,7 @@ class AuthController extends Controller
 {
     public function register(RegisterRequest $request): JsonResponse
     {
-        $user = User::create([
+        $user = new User([
             'name'               => $request->name,
             'email'              => $request->email,
             'password'           => Hash::make($request->password),
@@ -31,7 +31,8 @@ class AuthController extends Controller
             'how_did_you_hear_about_us' => $request->how_did_you_hear_about_us,
         ]);
 
-        // what was agreed to and when (the version of the documents shown): kept so it can be proven, and shown in the personal-data export
+        // what was agreed to and when (the version of the documents shown): kept so it can be proven, and shown in the personal-data export.
+        // Written in the same INSERT, so there is never an account without it.
         $user->forceFill([
             'terms_accepted_at' => now(),
             'terms_version'     => (string) config('legal.documents_version'),
