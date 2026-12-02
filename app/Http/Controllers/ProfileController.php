@@ -5,10 +5,13 @@ namespace App\Http\Controllers;
 use App\Http\Resources\UserResource;
 use App\Models\Instructor;
 use App\Models\User;
+use App\Services\AccountErasureService;
 use App\Services\AuditLogService;
+use App\Services\PersonalDataExportService;
 use App\Services\AvatarService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 
@@ -138,15 +141,39 @@ class ProfileController extends Controller
         ]);
     }
 
-    // ─── DELETE /api/profile ──────────────────────────────────────────────────
+    // ─── GET /api/profile/export ─────────────────────────────────────────────
 
-    /**
-     * Self-deletion: sets is_active=false, revokes tokens, removes avatar, soft-deletes.
-     * super_admin cannot delete if they are the only one.
-     */
-    public function destroy(Request $request): JsonResponse
+    /** «تصدير بياناتي» (AVG art. 15 / 20): a downloadable JSON copy of the personal data held about the signed-in person. */
+    public function export(Request $request, PersonalDataExportService $export): JsonResponse
     {
         $user = $request->user();
+        $data = $export->build($user);
+
+        AuditLogService::log('account.data_exported', 'User', $user->id, null, null, null, ['sections' => array_keys($data)], $request);
+
+        return response()->json($data, 200, [
+            'Content-Disposition' => 'attachment; filename="emc-my-data-'.now()->format('Y-m-d').'.json"',
+            'Cache-Control'       => 'no-store, private',
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+    }
+
+    // ─── DELETE /api/profile ─────────────────────────────────────────────────
+
+    /**
+     * «حذف حسابي» (AVG art. 17). The person is ANONYMIZED, not removed: see AccountErasureService (financial records are kept for 7 years).
+     * The current password is required, so a stolen session cannot erase an account.
+     */
+    public function destroy(Request $request, AccountErasureService $erasure): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! is_string($request->input('password')) || ! Hash::check($request->input('password'), (string) $user->password)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'كلمة المرور غير صحيحة؛ لم يُحذف الحساب.',
+                'errors'  => ['password' => ['كلمة المرور غير صحيحة.']],
+            ], 422);
+        }
 
         // Guard: super_admin cannot delete if they are the last one
         if ($user->isSuperAdmin()) {
@@ -162,19 +189,7 @@ class ProfileController extends Controller
             }
         }
 
-        if ($user->avatar) {
-            Storage::disk('public')->delete($user->avatar);
-            $user->update(['avatar' => null]);
-        }
-
-        $user->tokens()->delete();
-
-        $user->update(['is_active' => false]);
-
-        AuditLogService::log('deleted', 'User', $user->id, $user->name,
-            ['role' => $user->role, 'email' => $user->email], null, ['self_deletion' => true], $request);
-
-        $user->delete();
+        $erasure->erase($user);
 
         return response()->json([
             'success' => true,

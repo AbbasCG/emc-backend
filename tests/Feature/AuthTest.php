@@ -26,6 +26,8 @@ class AuthTest extends TestCase
             'phone'                 => '+31612345678',
             'city'                  => 'Breda',
             'gender'                => 'male',
+            'accept_terms'          => true,
+            'age_confirmed'         => true,
         ], $overrides);
     }
 
@@ -94,6 +96,8 @@ class AuthTest extends TestCase
             'email'                 => 'quick-join@example.com',
             'password'              => 'Password123!',
             'password_confirmation' => 'Password123!',
+            'accept_terms'          => true,
+            'age_confirmed'         => true,
         ]);
 
         $response->assertCreated()

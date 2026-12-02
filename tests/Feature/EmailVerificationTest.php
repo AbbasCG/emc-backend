@@ -132,7 +132,7 @@ class EmailVerificationTest extends TestCase
         $res = $this->postJson('/api/auth/register', [
             'name' => 'طالب جديد', 'email' => 'student.new@example.com', 'password' => 'Str0ng!Passw0rd', 'password_confirmation' => 'Str0ng!Passw0rd',
             'country_code' => 'SA', 'phone_country_code' => '+966', 'phone' => '500000000', 'city' => 'الرياض', 'gender' => 'male',
-            'how_did_you_hear_about_us' => 'social',
+            'how_did_you_hear_about_us' => 'social', 'accept_terms' => true, 'age_confirmed' => true,
         ]);
 
         if ($res->status() === 422) {

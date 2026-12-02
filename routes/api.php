@@ -2337,7 +2337,9 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::match(['put', 'patch'], '/profile', [ProfileController::class, 'update']);
     Route::post('/profile/avatar', [ProfileController::class, 'uploadAvatar']);
     // Deleting the account is never something an impersonator or a scoped token may do.
-    Route::delete('/profile',     [ProfileController::class, 'destroy'])->middleware('credential.first_party');
+    Route::delete('/profile',     [ProfileController::class, 'destroy'])->middleware(['credential.first_party', 'throttle:5,1']);
+    // «تصدير بياناتي»: the person's own data only, never through an impersonation or a scoped token.
+    Route::get('/profile/export', [ProfileController::class, 'export'])->middleware(['credential.first_party', 'throttle:3,60']);
 });
 
 // ─── Placement tests — admin management ──────────────────────────────────────
