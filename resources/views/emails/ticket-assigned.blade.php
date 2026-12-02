@@ -155,7 +155,7 @@
 
               <p style="margin:14px 0 0;font-family:{!! $font !!};font-size:13px;line-height:1.8;color:#475569;text-align:center;">
                 أو اعرض كل المهام المسندة إليك في
-                <a href="{{ $workspaceUrl }}" style="color:{{ $blue }};text-decoration:none;font-weight:700;">مساحة عمل المكلّف</a>
+                <a href="{{ $workspaceUrl }}" style="color:{{ $blue }};text-decoration:none;font-weight:700;">مساحة العمل المكلّف بها</a>
               </p>
               <p style="margin:14px 0 0;font-family:{!! $font !!};font-size:12px;line-height:1.8;color:#94A3B8;text-align:center;">
                 تحتاج إلى تسجيل الدخول إلى حسابك لعرض التفاصيل.
