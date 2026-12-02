@@ -417,7 +417,7 @@ class MyWorkTasksTest extends TestCase
     public function test_the_new_routes_are_throttled_and_authenticated(): void
     {
         $routes = collect(\Illuminate\Support\Facades\Route::getRoutes()->getRoutes())->filter(fn ($r) => str_starts_with($r->uri(), 'api/my-work/'));
-        $this->assertCount(7, $routes);
+        $this->assertCount(8, $routes);
         foreach ($routes as $r) {
             $this->assertTrue(collect($r->gatherMiddleware())->contains(fn ($m) => is_string($m) && str_starts_with($m, 'throttle:')), $r->uri().' is throttled');
             $this->assertContains('auth:sanctum', $r->gatherMiddleware());

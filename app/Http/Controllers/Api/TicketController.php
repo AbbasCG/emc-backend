@@ -50,6 +50,9 @@ class TicketController extends Controller
     private readonly TicketQuery $ticketQuery;
 
     /**
+     * MUST stay side-effect free (no queries, no I/O, no state): MyWorkWorkspaceController resolves this controller from the
+     * container to reuse assignedRowsFor(), so building it has to be as cheap and harmless as building any service.
+     *
      * The original one-argument construction keeps working (a subclass or test may build the controller
      * with only the department service); the shared access and query services then come from the
      * container. When the container builds the controller it injects all three.
@@ -265,31 +268,7 @@ class TicketController extends Controller
 
         // Same capability computation as show() - one canonical source, so the work queue and the
         // detail page can never drift on which actions a given ticket/user pair actually permits.
-        $tickets->getCollection()->transform(function (Ticket $ticket) use ($user, $lite, $tab) {
-            // Someone who is only the submitter gets the reporter-safe row (no assignee, deadline or notes).
-            if ($this->isReporterOnly($user, $ticket)) {
-                // With a tab the row keeps the same two keys as every other row (a submitter has no step and nobody to name).
-                return app(TicketReporterView::class)->row($ticket) + ($tab !== null ? ['needs_my_action' => false, 'awaiting' => null] : []);
-            }
-
-            $data = $ticket->toArray();
-            if ($lite) {
-                // The list never needs the long text; the detail request has it.
-                unset($data['description']);
-            }
-            $data['capabilities'] = $this->buildCapabilities($user, $ticket);
-            $data = $this->access->redactInternal($user, $ticket, $data);
-
-            if ($tab !== null) {
-                // The queue's tabs: whether THIS viewer has a step to take (the very predicate of the needs_action tab), and who must act
-                // next. `awaiting` names workflow actors, so it follows the same redaction as the status detail (managers, global roles
-                // and the assignee); a plain department member keeps the status only.
-                $data['needs_my_action'] = $this->ticketQuery->needsMyAction($user, $ticket);
-                $data['awaiting'] = $this->access->canSeeInternal($user, $ticket) ? $this->ticketQuery->awaiting($ticket) : null;
-            }
-
-            return $data;
-        });
+        $tickets->getCollection()->transform(fn (Ticket $ticket) => $this->listRow($user, $ticket, $lite, $tab));
 
         $response = ['success' => true, 'data' => $tickets];
         if ($tab !== null) {
@@ -298,6 +277,71 @@ class TicketController extends Controller
         }
 
         return response()->json($response);
+    }
+
+    /**
+     * One row of the ticket list, exactly as `index` returns it (so every list that shows tickets uses ONE serializer).
+     *
+     * @return array<string, mixed>
+     */
+    private function listRow(User $user, Ticket $ticket, bool $lite, ?string $tab): array
+    {
+        // Someone who is only the submitter gets the reporter-safe row (no assignee, deadline or notes).
+        if ($this->isReporterOnly($user, $ticket)) {
+            // With a tab the row keeps the same two keys as every other row (a submitter has no step and nobody to name).
+            return app(TicketReporterView::class)->row($ticket) + ($tab !== null ? ['needs_my_action' => false, 'awaiting' => null] : []);
+        }
+
+        $data = $ticket->toArray();
+        if ($lite) {
+            // The list never needs the long text; the detail request has it.
+            unset($data['description']);
+        }
+        $data['capabilities'] = $this->buildCapabilities($user, $ticket);
+        $data = $this->access->redactInternal($user, $ticket, $data);
+
+        if ($tab !== null) {
+            // The queue's tabs: whether THIS viewer has a step to take (the very predicate of the needs_action tab), and who must act
+            // next. `awaiting` names workflow actors, so it follows the same redaction as the status detail (managers, global roles
+            // and the assignee); a plain department member keeps the status only.
+            $data['needs_my_action'] = $this->ticketQuery->needsMyAction($user, $ticket);
+            $data['awaiting'] = $this->access->canSeeInternal($user, $ticket) ? $this->ticketQuery->awaiting($ticket) : null;
+        }
+
+        return $data;
+    }
+
+    /**
+     * The tickets assigned to the caller, in the very row shape of `GET /v1/tickets?assigned_to_id=<caller>` (same visibility,
+     * same relations, same default sort, same row serializer). Used by the assignee workspace (MyWorkWorkspaceController).
+     * The scope is fixed to `$user`: nothing in the request reaches this method. NOT ROUTED: it is a public method only so
+     * that controller can call it; no route may point at it.
+     *
+     * The rows are the full (non-lite) rows on purpose: the detail panel needs the description and the attachments. That makes
+     * a row heavy, so `$limit` (config workspace.max_tickets, default 200) is the payload bound; `truncated` reports a cut.
+     *
+     * @return array{rows: array<int, array<string, mixed>>, total: int, truncated: bool}
+     */
+    public function assignedRowsFor(User $user, int $limit = 200): array
+    {
+        $f = ['assigned_to_id' => $user->id];
+
+        $query = $this->ticketQuery->visible($user);
+        $this->ticketQuery->filter($query, $f, $user);
+        $this->ticketQuery->withLastActivity($query);
+        $query->with(['department', 'unit', 'creator', 'approver', 'assignee', 'creditor:id,name', 'attachments']);
+        $this->ticketQuery->sort($query, $f);
+
+        $total = (clone $query)->toBase()->getCountForPagination();
+        $tickets = $query->limit($limit)->get();
+
+        $tickets->filter(fn (Ticket $t) => ! $this->isReporterOnly($user, $t))->loadMissing(['reviewApprover:id,name', 'deployer:id,name']);
+
+        return [
+            'rows' => $tickets->map(fn (Ticket $ticket) => $this->listRow($user, $ticket, false, null))->values()->all(),
+            'total' => $total,
+            'truncated' => $total > $limit,
+        ];
     }
 
     /**

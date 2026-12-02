@@ -2564,6 +2564,8 @@ Route::middleware(['auth:sanctum', 'permission:ambassadors.activate_account'])->
 // member could not see or accept a task assigned to them. These are own-only (assigned_to = the caller) and have
 // no admin override. Password-change and scoped-token gates apply as on every api route (api middleware group).
 Route::middleware('auth:sanctum')->prefix('my-work')->group(function () {
+    // The assignee workspace page in ONE request: own tasks, plus own tickets for a technology member (server-decided; see WorkspaceScope).
+    Route::get('/workspace', [\App\Http\Controllers\Api\MyWorkWorkspaceController::class, 'index'])->middleware('throttle:60,1');
     Route::get('/tasks', [\App\Http\Controllers\Api\MyWorkTaskController::class, 'index'])->middleware('throttle:60,1');
     Route::get('/tasks/{task}', [\App\Http\Controllers\Api\MyWorkTaskController::class, 'show'])->whereNumber('task')->middleware('throttle:60,1');
     Route::patch('/tasks/{task}/status', [\App\Http\Controllers\Api\MyWorkTaskController::class, 'status'])->whereNumber('task')->middleware('throttle:30,1');

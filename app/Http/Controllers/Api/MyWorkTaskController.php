@@ -8,6 +8,7 @@ use App\Http\Resources\TaskCommentResource;
 use App\Http\Resources\TaskResource;
 use App\Models\Task;
 use App\Models\TaskChecklistItem;
+use App\Services\MyWorkTaskList;
 use App\Services\TaskAcceptanceService;
 use App\Services\TaskCollaborationService;
 use App\Services\TaskStatusService;
@@ -31,12 +32,12 @@ use Illuminate\Validation\Rule;
 class MyWorkTaskController extends Controller
 {
     /** Most rows returned; `meta.truncated` says when the real total is larger. */
-    public const LIMIT = 300;
+    public const LIMIT = MyWorkTaskList::LIMIT;
 
     private const STATUSES = TaskStatusService::STATUSES;
 
     // GET /my-work/tasks
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, MyWorkTaskList $list): JsonResponse
     {
         // Only narrowing filters, from an allow-list. Anything else in the query string (assigned_to, user_id ...) is never read.
         $filters = $request->validate([
@@ -47,31 +48,13 @@ class MyWorkTaskController extends Controller
             'status.in' => 'حالة المهمة غير صالحة.',
         ]);
 
-        $uid = $request->user()->id;
-
-        $query = Task::query()
-            ->where('assigned_to', $uid)
-            // A collective task is stored as a parent plus one child per member (parent_task_id), and the parent is
-            // itself assigned to its first member. Each member's assignment is the CHILD, so a parent whose child the
-            // caller also owns is left out: one collective assignment shows once, never twice.
-            ->whereDoesntHave('subtasks', fn ($q) => $q->where('assigned_to', $uid))
-            ->when($filters['acceptance_status'] ?? null, fn ($q, $v) => $q->where('acceptance_status', $v))
-            ->when($filters['status'] ?? null, fn ($q, $v) => $q->where('status', $v));
-
-        $total = (clone $query)->count();
-
-        // The same relations the management list loads for TaskResource, in one batch each (no per-task queries).
-        $tasks = $query
-            ->with(['department', 'section', 'assignedTo', 'createdBy', 'checklistItems', 'evaluation', 'attachments', 'subtasks.assignedTo'])
-            ->orderByDesc('updated_at')
-            ->orderByDesc('id')
-            ->limit(self::LIMIT)
-            ->get();
+        // The query itself lives in MyWorkTaskList, shared with GET /my-work/workspace so the two can never drift.
+        $result = $list->forUser($request->user(), $filters);
 
         return response()->json([
             'success' => true,
-            'data' => TaskResource::collection($tasks),
-            'meta' => ['total' => $total, 'truncated' => $total > self::LIMIT],
+            'data' => TaskResource::collection($result['tasks']),
+            'meta' => ['total' => $result['total'], 'truncated' => $result['truncated']],
         ]);
     }
 
