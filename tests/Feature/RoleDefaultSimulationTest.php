@@ -306,4 +306,23 @@ class RoleDefaultSimulationTest extends TestCase
         $this->assertSame(0, DB::table('user_page_access_overrides')->count());
         $this->assertGreaterThan(0, DB::table('role_page_defaults')->count());
     }
+
+    /**
+     * «مساحة العمل المكلّف بها» (the member's own tasks and tickets) is a role default for every account except learners and teaching
+     * staff, and for no one else's data: page access only. Root roles are covered by root authority and never seeded.
+     */
+    public function test_the_assignee_workspace_is_a_role_default_for_everyone_except_students_and_instructors(): void
+    {
+        $key = 'operations.tickets_workspace';
+        $withoutIt = ['student', 'instructor'];
+
+        foreach (array_keys(\App\Support\PageAccess\RoleDefaultMap::all()) as $role) {
+            $has = in_array($key, \App\Support\PageAccess\RoleDefaultMap::forRole($role), true);
+            $this->assertSame(! in_array($role, $withoutIt, true), $has, $role);
+        }
+        foreach (['volunteer', 'department_member', 'ambassador', 'hr_manager', 'operations_manager', 'support_agent'] as $role) {
+            $this->assertContains($key, \App\Support\PageAccess\RoleDefaultMap::forRole($role), $role);
+        }
+        $this->assertSame('/dashboard/workspace', \App\Support\PageAccess\PageAccessCatalog::find($key)?->primaryRoute ?? null);
+    }
 }

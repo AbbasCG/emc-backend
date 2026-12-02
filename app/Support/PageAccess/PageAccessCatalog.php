@@ -134,7 +134,11 @@ final class PageAccessCatalog
             ['operations.tickets', '/dashboard/tickets', 'تذاكر EMC', $C::Operations, $R::SafeDelegatable, false, null, false, [
                 '/dashboard/tickets/new', '/dashboard/tickets/:id',
             ], true],
-            ['operations.tickets_workspace', '/dashboard/tickets/workspace', 'مساحة عمل التذاكر', $C::Operations, $R::SafeDelegatable, true, null, false, []],
+            // «مساحة العمل المكلّف بها»: the assignee's own tasks AND tickets. Its address no longer says «tickets»; the old address stays a pattern so bells,
+            // e-mails and bookmarks keep opening the same page key.
+            ['operations.tickets_workspace', '/dashboard/workspace', 'مساحة العمل المكلّف بها', $C::Operations, $R::SafeDelegatable, true, null, false, [
+                '/dashboard/tickets/workspace',
+            ]],
             ['operations.registrations_requests', '/dashboard/admin/registrations', 'طلبات التسجيل', $C::Operations, $R::AdminOnly, false, P::VIEW_REGISTRATIONS, false, []],
             ['operations.calendar', '/dashboard/admin/calendar', 'التقويم الإداري', $C::Operations, $R::AdminOnly, false, null, false, []],
 

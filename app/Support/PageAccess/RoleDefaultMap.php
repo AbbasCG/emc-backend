@@ -142,14 +142,19 @@ final class RoleDefaultMap
         ],
         'advisors_manager' => [
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'organizational_departments.workspace',
         ],
         'ai_manager' => [
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'organizational_departments.ai_expert_applications',
             'organizational_departments.ai_trainer_applications',
             'organizational_departments.ai_workspace',
+        ],
+        'ambassador' => [
+            'operations.tickets_workspace',
         ],
         'community_manager' => [
             'operations.forms',
@@ -157,6 +162,7 @@ final class RoleDefaultMap
             'operations.meeting_lounge',
             'operations.meetings',
             'operations.tasks',
+            'operations.tickets_workspace',
             'operations.volunteers_management',
             'operations.workshop_requests',
             'organizational_departments.community_manager',
@@ -165,11 +171,16 @@ final class RoleDefaultMap
         'department_manager' => [
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'organizational_departments.department_overview',
         ],
+        'department_member' => [
+            'operations.tickets_workspace',
+        ],
         'digital_ambassadors_manager' => [
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'organizational_departments.workspace',
         ],
         'executive_admin' => [
@@ -179,6 +190,7 @@ final class RoleDefaultMap
             'operations.kpi_dashboard',
             'operations.meeting_lounge',
             'operations.reports_dashboard',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'personal.resource_center_courses',
             'technical_system.department_dashboards',
@@ -200,6 +212,7 @@ final class RoleDefaultMap
             'finance.transactions',
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'personal.resource_center_courses',
         ],
@@ -220,6 +233,7 @@ final class RoleDefaultMap
             'operations.accepted_volunteers',
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'operations.volunteers',
             'operations.workshop_requests',
             'personal.resource_center_courses',
@@ -233,6 +247,7 @@ final class RoleDefaultMap
         'marketing_manager' => [
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'organizational_departments.marketing',
             'personal.resource_center_courses',
@@ -243,18 +258,21 @@ final class RoleDefaultMap
             'operations.meeting_lounge',
             'operations.meetings',
             'operations.tasks',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'organizational_departments.operations_manager',
             'personal.resource_center_courses',
         ],
         'partner' => [
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'personal.partner_portal',
         ],
         'partnerships_manager' => [
             'lms.programs',
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'organizational_departments.partners',
             'organizational_departments.partnership_requests',
@@ -273,6 +291,7 @@ final class RoleDefaultMap
             'operations.impact_points',
             'operations.meeting_lounge',
             'operations.registrations_requests',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'organizational_departments.programs_manager',
             'personal.resource_center_courses',
@@ -280,6 +299,7 @@ final class RoleDefaultMap
         'quality_manager' => [
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'operations.workshop_requests',
             'personal.resource_center_courses',
             'quality.audit_logs',
@@ -296,10 +316,12 @@ final class RoleDefaultMap
         'section_lead' => [
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'organizational_departments.section_lead',
         ],
         'strategy_planning_manager' => [
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'organizational_departments.workspace',
         ],
         'student' => [
@@ -316,6 +338,7 @@ final class RoleDefaultMap
         'volunteer' => [
             'operations.impact_points',
             'operations.meeting_lounge',
+            'operations.tickets_workspace',
             'personal.resource_center_courses',
         ],
     ];

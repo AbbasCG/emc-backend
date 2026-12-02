@@ -366,6 +366,8 @@ class AuthenticatedBaselineTest extends TestCase
         // The admin/management ticket surfaces are separate capabilities and
         // remain denied.
         $this->assertFalse($this->resolver()->canAccess($user, 'administration.tickets_admin'));
+        // «مساحة العمل المكلّف بها» (the member's OWN tasks and tickets) is a role default for volunteers since 2026-12-02, granted by
+        // access:sync-role-defaults rather than by the baseline: before the sync it is still closed, and it never widens the ticket data.
         $this->assertFalse($this->resolver()->canAccess($user, 'operations.tickets_workspace'));
 
         // And the backend still refuses the admin ticket endpoint.
