@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\User;
 use App\Services\AccountErasureService;
+use App\Support\ProtectedAuthority;
 use Illuminate\Console\Command;
 
 /**
@@ -35,7 +36,20 @@ class EraseUserCommand extends Command
         }
 
         $this->line("User #{$user->id} · role {$user->role} · ".($user->is_active ? 'active' : 'inactive'));
-        $this->warn('The account is anonymized for good (name, email, phone, photo, sign-in, trails). Orders, invoices and payments are kept.');
+        $this->warn('The account is anonymized for good (name, email, phone, photo, sign-in, and the name/email/device in the audit, security and notification trails). Orders, invoices and payments are kept.');
+        $this->warn('NOT touched here: profiles kept in other tables (ambassador / volunteer / team / instructor / HR applications, form submissions, queued jobs). Handle those separately if the person asked for them.');
+
+        // the platform must never lose its last owner or a protected account through this command
+        if (ProtectedAuthority::isProtectedUser($user)) {
+            $this->error('Refused: this is a protected account.');
+
+            return self::FAILURE;
+        }
+        if ($user->role === 'super_admin' && ! User::query()->where('role', 'super_admin')->where('is_active', true)->whereKeyNot($user->id)->exists()) {
+            $this->error('Refused: this is the only active super admin.');
+
+            return self::FAILURE;
+        }
 
         // what the person is still responsible for: shown, never silently ignored (self-service refuses these; here the operator decides)
         $blocker = $erasure->blockers($user);
@@ -54,7 +68,12 @@ class EraseUserCommand extends Command
             return self::SUCCESS;
         }
 
-        $erasure->erase($user, 'admin_request'.($this->option('by') ? ':'.$this->option('by') : ''));
+        $blocked = $erasure->erase($user, 'admin_request'.($this->option('by') ? ':'.$this->option('by') : ''), selfService: false);
+        if ($blocked !== null) {
+            $this->error('Refused: '.$blocked['message']);
+
+            return self::FAILURE;
+        }
         $this->info('Erased.');
 
         return self::SUCCESS;

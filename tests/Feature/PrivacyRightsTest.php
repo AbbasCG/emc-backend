@@ -334,7 +334,10 @@ class PrivacyRightsTest extends TestCase
         $me = $this->student(['name' => 'Cert Person', 'email' => 'cert@example.test']);
         $cert = Certificate::factory()->create(['user_id' => $me->id, 'recipient_name' => 'Cert Person', 'recipient_email' => 'cert@example.test', 'verification_code' => 'EMC-TEST-0001']);
 
-        $before = $this->getJson('/api/certificates/verify/EMC-TEST-0001')->assertOk()->json('data');
+        $res = $this->getJson('/api/certificates/verify/EMC-TEST-0001')->assertOk();
+        $this->assertStringNotContainsString('cert@example.test', $res->getContent(), 'the holder\'s email must not be anywhere in the public response');
+        $before = $res->json('data');
+        $this->assertArrayNotHasKey('user', $before);
         $this->assertArrayNotHasKey('recipient_email', $before);
         $this->assertSame('Cert Person', $before['recipient_name']);
 
@@ -409,6 +412,66 @@ class PrivacyRightsTest extends TestCase
         $this->assertNull(User::withTrashed()->find($student->id)->anonymized_at);
 
         $this->artisan('users:erase', ['id' => 999999, '--force' => true])->assertFailed();
+    }
+
+    public function test_audit_rows_of_the_persons_registrations_and_certificates_and_mail_sent_to_the_old_address_are_scrubbed(): void
+    {
+        $me = $this->student(['name' => 'Trail Two', 'email' => 'trail2@example.test']);
+        $reg = Registration::factory()->create(['user_id' => $me->id, 'full_name' => 'Trail Two', 'email' => 'trail2@example.test', 'phone' => '+31633333333']);
+        $row = DB::table('audit_logs')->insertGetId([
+            'user_id' => $me->id, 'action' => 'CREATE', 'entity_type' => 'Registration', 'entity_id' => $reg->id, 'entity_name' => 'trail2@example.test',
+            'description' => 'Created Registration "trail2@example.test"', 'new_values' => json_encode(['full_name' => 'Trail Two', 'phone' => '+31633333333', 'status' => 'pending']),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $other = DB::table('audit_logs')->insertGetId([
+            'user_id' => null, 'action' => 'CREATE', 'entity_type' => 'Registration', 'entity_id' => $reg->id + 1000, 'entity_name' => 'someone-else@example.test',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // a message sent to the address with no user id on it
+        DB::table('notification_logs')->insert(['user_id' => null, 'channel' => 'email', 'type' => 'x', 'recipient' => 'trail2@example.test', 'status' => 'failed', 'subject' => 'Hello', 'created_at' => now(), 'updated_at' => now()]);
+
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+
+        $log = DB::table('audit_logs')->find($row);
+        $this->assertNull($log->entity_name);
+        $this->assertNull($log->description);
+        $this->assertSame(['status' => 'pending'], json_decode($log->new_values, true));
+        $this->assertSame('someone-else@example.test', DB::table('audit_logs')->find($other)->entity_name, 'rows about other people are not touched');
+        $this->assertDatabaseMissing('notification_logs', ['recipient' => 'trail2@example.test']);
+    }
+
+    public function test_the_buyer_on_the_admin_order_and_payment_screens_is_the_retained_one_not_the_anonymized_account(): void
+    {
+        $me = $this->student(['name' => 'Buyer Name', 'email' => 'buyer@example.test']);
+        $money = $this->money($me);
+        $this->actingAs($me, 'sanctum')->deleteJson('/api/profile', ['password' => 'Secret-Pass-1'])->assertOk();
+        $this->app['auth']->forgetGuards();
+
+        $admin = User::factory()->create(['role' => 'super_admin']);
+        $orders = $this->actingAs($admin, 'sanctum')->getJson('/api/admin/orders')->assertOk()->getContent();
+        $this->assertStringContainsString('buyer@example.test', $orders);
+        $this->assertStringNotContainsString('deleted.invalid', $orders);
+        $this->assertNotEmpty($money);
+    }
+
+    public function test_the_command_never_erases_the_only_super_admin(): void
+    {
+        $root = User::factory()->create(['role' => 'super_admin', 'is_active' => true]);
+
+        $this->artisan('users:erase', ['id' => $root->id, '--force' => true])->assertFailed();
+        $this->assertNull(User::withTrashed()->find($root->id)->anonymized_at);
+    }
+
+    public function test_eligibility_is_checked_again_under_the_lock_so_a_stale_instance_cannot_erase_an_account_with_a_pending_order(): void
+    {
+        $me = $this->student();
+        $stale = User::find($me->id);   // loaded before the order below exists
+        DB::table('orders')->insert(['user_id' => $me->id, 'order_number' => 'ORD-LOCK-1', 'type' => 'course', 'subtotal' => 10, 'tax_amount' => 0, 'total' => 10, 'currency' => 'EUR', 'status' => 'pending', 'payment_provider' => 'stripe', 'created_at' => now(), 'updated_at' => now()]);
+
+        $blocker = app(\App\Services\AccountErasureService::class)->erase($stale);
+
+        $this->assertSame('pending_order', $blocker['code'] ?? null);
+        $this->assertNull(User::withTrashed()->find($me->id)->anonymized_at);
     }
 
     public function test_erasing_twice_does_nothing_more(): void

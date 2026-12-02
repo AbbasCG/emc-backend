@@ -77,25 +77,41 @@ final class AccountErasureService
         return $lines;
     }
 
-    public function erase(User $user, string $by = 'self_service'): void
+    /**
+     * @param bool $selfService true: the account erases itself, so every blocker applies (including «only a student»); false: the administration
+     *                          erases it by request, so the role rule is waived and the financial ones still hold
+     * @return array{code: string, message: string}|null the blocker found under the lock (nothing was changed), else null
+     */
+    public function erase(User $user, string $by = 'self_service', bool $selfService = true): ?array
     {
         if ($user->anonymized_at !== null) {
-            return;
+            return null;
         }
 
-        $oldEmail = (string) $user->email;
         $avatar = $user->avatar;
-        $identity = [
-            'name' => (string) $user->name, 'email' => $oldEmail, 'country_code' => $user->country_code,
-            'captured_at' => now()->toIso8601String(), 'reason' => 'account_erased',
-        ];
+        $blocked = null;
 
-        DB::transaction(function () use ($user, $oldEmail, $identity, $by) {
+        DB::transaction(function () use ($user, $by, $selfService, &$blocked) {
             // two parallel requests (a double click) must not both erase: lock the row and look again
             $locked = User::withTrashed()->lockForUpdate()->find($user->id);
             if (! $locked || $locked->anonymized_at !== null) {
                 return;
             }
+
+            // eligibility is decided HERE, with the row locked and read fresh: not from the instance the request started with
+            $blocker = $this->blockers($locked);
+            if ($blocker !== null && ! (! $selfService && $blocker['code'] === 'role_not_self_service')) {
+                $blocked = $blocker;
+
+                return;
+            }
+
+            $oldEmail = (string) $locked->email;
+            $identity = [
+                'name' => (string) $locked->name, 'email' => $oldEmail, 'country_code' => $locked->country_code,
+                'captured_at' => now()->toIso8601String(), 'reason' => 'account_erased',
+            ];
+            $user = $locked;
 
             // the buyer on a retained order/invoice, kept as the record (legal duty), BEFORE the account loses its name
             if (Schema::hasTable('orders') && Schema::hasColumn('orders', 'buyer_snapshot')) {
@@ -141,6 +157,10 @@ final class AccountErasureService
                 DB::table('ai_conversations')->where('user_id', $user->id)->delete();
             }
 
+            // ids of the records whose audit rows also carry the person's details (their e-mail is the record's label there)
+            $registrationIds = Schema::hasTable('registrations') ? DB::table('registrations')->where('user_id', $user->id)->pluck('id')->all() : [];
+            $certificateIds = Schema::hasTable('certificates') ? DB::table('certificates')->where('user_id', $user->id)->pluck('id')->all() : [];
+
             // the contact copies other tables keep of the same person. A registration that has a payment IS part of the financial record
             // (a legacy payment has no order, so the registration is the only payer identity): it is kept. The rest are scrubbed.
             if (Schema::hasTable('registrations')) {
@@ -169,7 +189,7 @@ final class AccountErasureService
                 'by'             => $by,
                 'financial_rows' => 'kept for '.config('legal.financial_retention_years', 7).' years',
             ]);
-            $this->scrubTrails($user->id, $oldEmail);
+            $this->scrubTrails($user->id, $oldEmail, $registrationIds, $certificateIds);
 
             // soft delete: sign-in is impossible, the row (and what points at it) stays; never forceDelete() this model
             User::withoutEvents(fn () => $user->delete());
@@ -183,6 +203,8 @@ final class AccountErasureService
                 \Illuminate\Support\Facades\Log::warning('Erased account: photo file could not be removed', ['user_id' => $user->id, 'path' => $avatar]);
             }
         }
+
+        return $blocked;
     }
 
     /** Keys that identify a person inside the old/new values copied into an audit row. */
@@ -193,7 +215,7 @@ final class AccountErasureService
      * removed: the IP address and device of someone else who acted on this account (an administrator, an impersonation) is evidence
      * about that other person and stays.
      */
-    private function scrubTrails(int $userId, string $oldEmail): void
+    private function scrubTrails(int $userId, string $oldEmail, array $registrationIds = [], array $certificateIds = []): void
     {
         foreach (['audit_logs', 'audit_logs_archive'] as $table) {
             if (! Schema::hasTable($table)) {
@@ -202,8 +224,12 @@ final class AccountErasureService
             // rows where the person is the one who acted
             DB::table($table)->where('user_id', $userId)->update(['user_name' => null, 'user_email' => null, 'ip_address' => null, 'user_agent' => null]);
             // rows about the person's own account: the label and the copies of their details go; who changed it and from where stays
-            DB::table($table)->where('entity_type', 'User')->where('entity_id', $userId)->update(['entity_name' => null, 'description' => null]);
-            DB::table($table)->where('entity_type', 'User')->where('entity_id', $userId)->orderBy('id')->each(function ($row) use ($table) {
+            // the person's registrations and certificates: their audit rows are labelled with the person's e-mail and hold the form details
+            $about = fn ($q) => $q->where(fn ($w) => $w->where('entity_type', 'User')->where('entity_id', $userId))
+                ->when($registrationIds !== [], fn ($qq) => $qq->orWhere(fn ($w) => $w->where('entity_type', 'Registration')->whereIn('entity_id', $registrationIds)))
+                ->when($certificateIds !== [], fn ($qq) => $qq->orWhere(fn ($w) => $w->where('entity_type', 'Certificate')->whereIn('entity_id', $certificateIds)));
+            DB::table($table)->where($about)->update(['entity_name' => null, 'description' => null]);
+            DB::table($table)->where($about)->orderBy('id')->each(function ($row) use ($table) {
                 $update = [];
                 foreach (['old_values', 'new_values'] as $column) {
                     $decoded = is_string($row->{$column} ?? null) ? json_decode($row->{$column}, true) : null;
@@ -227,8 +253,14 @@ final class AccountErasureService
             DB::table('security_logs')->where('target_user_id', $userId)->where(fn ($q) => $q->whereNull('actor_id')->orWhere('actor_id', '!=', $userId))->update(['metadata' => null]);
         }
         if (Schema::hasTable('notification_logs')) {
-            DB::table('notification_logs')->where('user_id', $userId)
-                ->update(['recipient' => 'deleted@'.self::DELETED_DOMAIN, 'recipient_name' => null, 'payload' => null, 'subject' => null]);
+            $clear = ['recipient' => 'deleted@'.self::DELETED_DOMAIN, 'recipient_name' => null, 'payload' => null, 'subject' => null];
+            foreach (['error_message', 'smtp_response'] as $column) {
+                if (Schema::hasColumn('notification_logs', $column)) {
+                    $clear[$column] = null;
+                }
+            }
+            // by account AND by the old address (a message sent before the account existed / without it carries no user id)
+            DB::table('notification_logs')->where(fn ($q) => $q->where('user_id', $userId)->orWhere('recipient', $oldEmail))->update($clear);
         }
     }
 }

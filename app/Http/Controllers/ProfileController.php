@@ -182,7 +182,8 @@ class ProfileController extends Controller
             return $refusal;
         }
 
-        if ($blocker = $erasure->blockers($user)) {
+        // checked again inside the erasure, under the row lock, so a checkout started in another tab a moment ago cannot slip through
+        if ($blocker = $erasure->erase($user)) {
             return response()->json([
                 'success' => false,
                 'reason'  => $blocker['code'],
@@ -190,8 +191,6 @@ class ProfileController extends Controller
                 'errors'  => ['account' => [$blocker['message']]],
             ], 422);
         }
-
-        $erasure->erase($user);
 
         // end the cookie session this request came in on, whatever the session driver is
         if ($request->hasSession()) {
@@ -215,7 +214,7 @@ class ProfileController extends Controller
         $user = $request->user();
         $password = $request->isJson() ? $request->json('password') : $request->request->get('password');
 
-        if (! is_string($password) || $password === '' || strlen($password) > 128 || ! Hash::check($password, (string) $user->password)) {
+        if (! is_string($password) || $password === '' || strlen($password) > 1024 || ! Hash::check($password, (string) $user->password)) {
             AuditLogService::log($auditAction, 'User', $user->id, null, null, null, ['reason' => 'wrong_password'], $request);
 
             return response()->json([

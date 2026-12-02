@@ -31,8 +31,9 @@ class OrderResource extends JsonResource
             ]),
             'user' => $this->whenLoaded('user', fn () => [
                 'id'                 => $this->user?->id,
-                'name'               => $this->user?->name,
-                'email'              => $this->user?->email,
+                // the buyer as the retained record says (the snapshot taken at erasure wins over the anonymized account)
+                'name'               => $this->buyerIdentity()['name'],
+                'email'              => $this->buyerIdentity()['email'],
                 'phone'              => $this->user?->phone,
                 'phone_country_code' => $this->user?->phone_country_code,
                 'city'               => $this->user?->city,
