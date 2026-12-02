@@ -171,7 +171,7 @@ class TicketAssignmentNotificationsTest extends TestCase
         $this->assertStringContainsString('الموعد النهائي للحل', $html);
         $this->assertStringContainsString('مراجعة التذكرة', $html);
         $this->assertStringContainsString("{$frontend}/dashboard/tickets/{$t->id}?review=assigned", $html);
-        $this->assertStringContainsString("{$frontend}/dashboard/tickets/workspace", $html);
+        $this->assertStringContainsString("{$frontend}/dashboard/workspace", $html);
         $this->assertStringNotContainsString(self::SECRET_NOTE, $html);
         $this->assertStringNotContainsString('submitter@example.com', $html);
     }

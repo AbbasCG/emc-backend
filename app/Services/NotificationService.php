@@ -1867,7 +1867,7 @@ class NotificationService
             assignedAt: self::arabicDateTime($assignedAt ?? now()),
             excerpt: $ticket->description ? mb_strimwidth(trim(preg_replace('/\s+/u', ' ', (string) $ticket->description)), 0, 280, '…') : null,
             reviewUrl: "{$frontend}/dashboard/tickets/{$ticketId}?review=assigned",
-            workspaceUrl: "{$frontend}/dashboard/tickets/workspace",
+            workspaceUrl: "{$frontend}/dashboard/workspace",
         );
 
         self::dispatchAssignmentEmail($type, $user, $mail, $mail->subjectLine(),
