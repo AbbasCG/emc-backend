@@ -22,28 +22,28 @@ class UserDeletionTest extends TestCase
 
     // ─── Profile (self) deletion ──────────────────────────────────────────────
 
-    public function test_self_delete_preserves_name_and_email(): void
+    public function test_self_delete_anonymizes_the_name_and_email_but_keeps_the_row(): void
     {
-        $user = $this->makeStudent(['name' => 'John Doe', 'email' => 'john@example.com']);
+        // CHANGED ON PURPOSE (privacy rights): this used to assert that the name and email were kept. Erasing now removes the identity
+        // (AVG art. 17) and keeps only the anonymous row that the 7-year financial records point at: see PrivacyRightsTest.
+        $user = $this->makeStudent(['name' => 'John Doe', 'email' => 'john@example.com', 'password' => bcrypt('secret123')]);
 
         $this->actingAs($user, 'sanctum')
-            ->deleteJson('/api/profile')
+            ->deleteJson('/api/profile', ['password' => 'secret123'])
             ->assertOk()
             ->assertJson(['success' => true]);
 
-        $this->assertDatabaseHas('users', [
-            'id'    => $user->id,
-            'name'  => 'John Doe',
-            'email' => 'john@example.com',
-        ]);
+        $this->assertDatabaseMissing('users', ['email' => 'john@example.com']);
+        $this->assertDatabaseMissing('users', ['name' => 'John Doe']);
+        $this->assertNotNull(User::withTrashed()->find($user->id), 'the row stays');
     }
 
     public function test_self_delete_sets_is_active_false_and_soft_deletes(): void
     {
-        $user = $this->makeStudent();
+        $user = $this->makeStudent(['password' => bcrypt('secret123')]);
 
         $this->actingAs($user, 'sanctum')
-            ->deleteJson('/api/profile')
+            ->deleteJson('/api/profile', ['password' => 'secret123'])
             ->assertOk();
 
         $row = User::withTrashed()->find($user->id);

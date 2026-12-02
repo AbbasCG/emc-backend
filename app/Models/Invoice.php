@@ -26,7 +26,18 @@ class Invoice extends Model
 
     public function user(): BelongsTo
     {
-        return $this->belongsTo(User::class);
+        return $this->belongsTo(User::class)->withTrashed();
+    }
+
+    /** @return array{name: ?string, email: ?string} who the customer on this invoice was: the order's snapshot (erased accounts), else the live account */
+    public function buyerIdentity(): array
+    {
+        $fromOrder = $this->order?->buyerIdentity();
+
+        return [
+            'name'  => $fromOrder['name'] ?? $this->user?->name,
+            'email' => $fromOrder['email'] ?? $this->user?->email,
+        ];
     }
 
     public static function generateInvoiceNumber(): string

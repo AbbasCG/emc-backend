@@ -33,14 +33,23 @@ class CertificateVerificationController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'This certificate has expired.',
-                'data'    => new CertificateResource($certificate),
+                'data'    => $this->publicView($certificate),
             ], 410);
         }
 
         return response()->json([
             'success' => true,
             'message' => 'Certificate is valid.',
-            'data'    => new CertificateResource($certificate),
+            'data'    => $this->publicView($certificate),
         ]);
+    }
+
+    /** What anyone holding the code may see: never the holder's email address, account id or the file/internal fields (the name is the point of a verifiable certificate). */
+    private function publicView(\App\Models\Certificate $certificate): array
+    {
+        $data = (new CertificateResource($certificate))->resolve(request());
+        unset($data['recipient_email'], $data['user'], $data['pdf_info'], $data['metadata']);
+
+        return $data;
     }
 }

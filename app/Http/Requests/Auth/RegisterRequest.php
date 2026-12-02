@@ -22,6 +22,10 @@ class RegisterRequest extends FormRequest
             // Admin accounts are created by seeder or existing admin (Phase 3+).
             'role'                  => 'nullable|in:student,teacher',
 
+            // Explicit, unticked-by-default consent: the terms + privacy policy, and being old enough (or a guardian registering).
+            'accept_terms'          => ['accepted'],
+            'age_confirmed'         => ['accepted'],
+
             // Keep public signup short. Profile details are completed later,
             // at the point where a certificate, payment or contact flow needs them.
             'country_code'          => 'nullable|string|max:5',
@@ -45,6 +49,8 @@ class RegisterRequest extends FormRequest
             'password.confirmed'             => 'تأكيد كلمة المرور غير متطابق',
             'password_confirmation.required' => 'تأكيد كلمة المرور مطلوب',
             'role.in'                        => 'الدور يجب أن يكون student أو teacher',
+            'accept_terms.accepted'          => 'يجب الموافقة على الشروط وسياسة الخصوصية لإنشاء الحساب',
+            'age_confirmed.accepted'         => 'يجب تأكيد أن عمرك 16 سنة فأكثر، أو أن وليّ الأمر هو من يسجّل',
 
             'country_code.required'          => 'رمز الدولة مطلوب',
             'country_code.max'               => 'رمز الدولة يجب ألا يتجاوز 5 أحرف',

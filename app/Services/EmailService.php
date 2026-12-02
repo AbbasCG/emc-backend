@@ -33,6 +33,11 @@ class EmailService
             return null;
         }
 
+        // an erased account's address (AccountErasureService) must never get a message
+        if (str_ends_with(strtolower($toEmail), '@'.AccountErasureService::DELETED_DOMAIN)) {
+            return null;
+        }
+
         // ONE decision for every email (App\Services\EmailDeliveryPolicy): eligible recipient, central pause, personal choice, central
         // default. A skipped message is RECORDED, never silently dropped, so Email Logs can tell a message the settings stopped from
         // one that failed: no queue dispatch, no mail send, just an audit row with the reason.

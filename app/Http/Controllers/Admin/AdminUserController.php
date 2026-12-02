@@ -567,6 +567,14 @@ class AdminUserController extends Controller
             ], 422);
         }
 
+        // an erased (anonymized) person must not come back with an empty identity
+        if ($user->anonymized_at !== null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'This account was erased at the owner\'s request and cannot be restored.',
+            ], 422);
+        }
+
         if (ProtectedAuthority::isProtectedUser($user)) {
             ProtectedAuthority::requireSuperAdmin($request->user(), 'Only super_admin may restore a super_admin account.');
         }

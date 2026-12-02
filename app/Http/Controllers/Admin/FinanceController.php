@@ -185,8 +185,9 @@ class FinanceController extends Controller
             'data'    => $payments->through(function ($p) {
                 $user         = $p->order?->user;
                 $reg          = $p->registration;
-                $studentName  = $user?->name  ?? $reg?->full_name  ?? null;
-                $studentEmail = $user?->email ?? $reg?->email       ?? null;
+                $buyer        = $p->order?->buyerIdentity() ?? ['name' => null, 'email' => null];   // the retained buyer, not the anonymized account
+                $studentName  = $buyer['name']  ?? $user?->name  ?? $reg?->full_name  ?? null;
+                $studentEmail = $buyer['email'] ?? $user?->email ?? $reg?->email       ?? null;
                 $studentPhone = $user?->phone ?? null;
                 $studentAvatar = $user?->avatar_url ?? null;
 
