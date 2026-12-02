@@ -11,6 +11,7 @@ use App\Models\Certificate;
 use App\Models\LmsSession;
 use App\Models\PlatformNotification;
 use App\Models\Registration;
+use App\Support\VolunteerProfileLock;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -135,6 +136,11 @@ class MobileController extends Controller
     public function updateProfile(Request $request): JsonResponse
     {
         $user = $request->user();
+
+        // EMC-TCK-2026-081: the same lock as PUT /profile; this endpoint writes name and phone too
+        if ($locked = VolunteerProfileLock::refusal($request, $user)) {
+            return $locked;
+        }
 
         $data = $request->validate([
             'name'  => 'sometimes|string|max:255',

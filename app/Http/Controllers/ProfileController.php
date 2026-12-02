@@ -7,6 +7,7 @@ use App\Models\Instructor;
 use App\Models\User;
 use App\Services\AccountErasureService;
 use App\Services\AuditLogService;
+use App\Support\VolunteerProfileLock;
 use App\Services\PersonalDataExportService;
 use App\Services\AvatarService;
 use Illuminate\Http\JsonResponse;
@@ -38,6 +39,11 @@ class ProfileController extends Controller
     public function update(Request $request): JsonResponse
     {
         $user = $request->user();
+
+        // EMC-TCK-2026-081: a volunteer's profile data is not self-service (the avatar endpoints are not affected)
+        if ($locked = VolunteerProfileLock::refusal($request, $user)) {
+            return $locked;
+        }
 
         $data = $request->validate([
             'name'           => 'sometimes|string|max:255',
