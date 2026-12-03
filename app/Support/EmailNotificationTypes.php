@@ -30,7 +30,7 @@ use App\Models\User;
 final class EmailNotificationTypes
 {
     /** Security / credentials mail: no personal choice, no central default. */
-    public const MANDATORY = ['password_reset', 'email_verification', 'account_created', 'temporary_password', 'ambassador_account_invitation'];
+    public const MANDATORY = ['password_reset', 'email_verification', 'account_created', 'temporary_password', 'ambassador_account_invitation', 'instructor_course_invitation'];
 
     /**
      * Per key: audience wording for the administrator, who can choose (user_configurable), and who can receive (roles / leader).
@@ -46,6 +46,7 @@ final class EmailNotificationTypes
         'email_verification' => ['audience' => 'صاحب الحساب الذي يوثّق بريده'],
         'password_reset'     => ['audience' => 'صاحب الحساب الذي طلب إعادة تعيين كلمة المرور'],
         'ambassador_account_invitation' => ['audience' => 'السفير المقبول الذي أنشأت الإدارة حسابه (رابط إكمال الدعوة، دون كلمة مرور)'],
+        'instructor_course_invitation'  => ['audience' => 'المدرب الجديد الذي دعاه فريق البرامج إلى دورة (لا حساب له بعد؛ رابط إكمال الملف، دون كلمة مرور)'],
         // ── Learning (the person the event is about: every role can enrol and learn) ──
         'course_enrollment'        => ['audience' => 'المستخدم الذي سجّل في الدورة', 'roles' => null],
         'learning_path_enrollment' => ['audience' => 'المستخدم الذي انضم للمسار', 'roles' => null],

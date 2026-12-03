@@ -59,6 +59,7 @@ class EmailSettingsController extends Controller
         'ambassador_admin_notification'      => ['label' => 'طلب سفراء جديد (للإدارة)',       'description' => 'يُرسل للقسم المختص عند ورود طلب انضمام سفير جديد',                        'category' => 'applications'],
         'ambassador_status_changed'          => ['label' => 'تحديث حالة طلب السفراء',         'description' => 'يُرسل لمقدم الطلب عند قبول أو رفض طلب انضمامه كسفير',                     'category' => 'applications'],
         'ambassador_account_invitation'      => ['label' => 'دعوة حساب سفير (إكمال الحساب)',   'description' => 'يُرسل للسفير المقبول الذي أنشأت الإدارة حسابه، برابط لتعيين كلمة المرور وتفعيل ملفه (لا يحمل كلمة مرور)', 'category' => 'users'],
+        'instructor_course_invitation'       => ['label' => 'دعوة مدرب جديد إلى دورة',        'description' => 'يُرسل لمدرب جديد لا حساب له بدعوة من فريق البرامج، برابط يكمل منه ملفه ويختار كلمة مروره (لا يحمل كلمة مرور)', 'category' => 'courses'],
         'form_submission_confirmation'       => ['label' => 'تأكيد استلام رد على نموذج',     'description' => 'يُرسل لمن أجاب عن نموذج ذكي فُعّل فيه تأكيد الاستلام (رقم الرد ووقته فقط، دون الإجابات)', 'category' => 'applications'],
         // ── Certificates ──────────────────────────────────────────────────────
         'certificate_ready'                  => ['label' => 'شهادة جاهزة للتحميل',            'description' => 'يُرسل للطالب عند اكتمال إصدار الشهادة وتوفر ملف PDF',                     'category' => 'certificates'],

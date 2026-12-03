@@ -4,9 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>@yield('title', 'إشعار من منصة EMC')</title>
+  @yield('head')
 </head>
 <body style="margin:0;padding:0;background:#F1F5F9;font-family:'Segoe UI',Tahoma,Arial,sans-serif;direction:rtl;">
-  <table width="100%" cellpadding="0" cellspacing="0" style="background:#F1F5F9;padding:40px 20px;">
+  <table width="100%" cellpadding="0" cellspacing="0" class="emc-outer" style="background:#F1F5F9;padding:40px 20px;">
     <tr>
       <td align="center">
         <table width="600" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:16px;overflow:hidden;max-width:600px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
@@ -21,7 +22,7 @@
 
           {{-- Body --}}
           <tr>
-            <td style="padding:40px 40px 32px;">
+            <td class="emc-body" style="padding:40px 40px 32px;">
               @yield('content')
             </td>
           </tr>

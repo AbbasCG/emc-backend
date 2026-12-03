@@ -2050,6 +2050,23 @@ class NotificationService
         );
     }
 
+    /**
+     * A new instructor opened their invitation link, completed their profile and was assigned to the draft course: tell the staff member
+     * who sent the invitation, once (InstructorInvitationService::accept calls this after the commit). The course stays a draft.
+     */
+    public static function instructorInvitationCompleted(int $senderId, int $invitationId, int $courseId, string $courseTitle, string $instructorName, ?string $url = null): void
+    {
+        $title = self::shortTitle($courseTitle);
+
+        self::send($senderId, 'instructor_invitation_completed',
+            'اكتمل ملف المدرب المدعو',
+            "أكمل {$instructorName} ملفه وأُسندت إليه الدورة \"{$title}\". الدورة ما زالت مسودة حتى تنشرها."
+                .($url ? ' اضغط لمراجعتها.' : ''),
+            // Class A — one invitation is completed once; the key is stable per invitation.
+            self::assignmentExtra('course', $courseId, NotificationIdempotencyKey::forEntity('instructor_invitation_completed', $invitationId), $url, 'check-circle', 'green', null)
+        );
+    }
+
     /** The shared `extra` of the assignment notifications; `action_url` only when the recipient may open the page. */
     private static function assignmentExtra(string $entityType, int $entityId, string $key, ?string $url, string $icon, string $color, ?int $createdBy): array
     {
