@@ -59,7 +59,7 @@ class RolePermissionSeeder extends Seeder
                 Permissions::VIEW_USERS, Permissions::CREATE_USERS, Permissions::UPDATE_USERS, Permissions::DELETE_USERS,
                 // Education
                 Permissions::VIEW_PROGRAMS, Permissions::MANAGE_PROGRAMS,
-                Permissions::VIEW_COURSES, Permissions::MANAGE_COURSES,
+                Permissions::VIEW_COURSES, Permissions::MANAGE_COURSES, Permissions::INSTRUCTOR_INVITATIONS_MANAGE,
                 Permissions::VIEW_WORKSHOPS, Permissions::MANAGE_WORKSHOPS,
                 Permissions::VIEW_TRACKS, Permissions::MANAGE_TRACKS,
                 Permissions::VIEW_REGISTRATIONS, Permissions::MANAGE_REGISTRATIONS,
@@ -238,6 +238,7 @@ class RolePermissionSeeder extends Seeder
                 Permissions::COURSES_DELETE,
                 Permissions::COURSES_ASSIGN_INSTRUCTOR,
                 Permissions::COURSES_MANAGE,
+                Permissions::INSTRUCTOR_INVITATIONS_MANAGE,
                 // Granular attendance/assignments (view)
                 Permissions::ATTENDANCE_VIEW,
                 Permissions::ASSIGNMENTS_VIEW,
