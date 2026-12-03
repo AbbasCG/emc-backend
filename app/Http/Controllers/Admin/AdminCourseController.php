@@ -1132,9 +1132,13 @@ class AdminCourseController extends Controller
             // If course has no instructor and LP has one, inherit it
             $lpInstructorId = \App\Models\LearningPath::where('id', $learningPathId)->value('instructor_id');
             if ($lpInstructorId) {
-                Course::where('id', $courseId)
+                $inherited = Course::where('id', $courseId)
                     ->whereNull('instructor_id')
                     ->update(['instructor_id' => $lpInstructorId]);
+                if ($inherited > 0) {
+                    // a bulk update raises no model event: an open «invite a new instructor» invitation of this course is closed here
+                    app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse($courseId, 'instructor_changed');
+                }
             }
         });
     }
