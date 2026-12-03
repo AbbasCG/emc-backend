@@ -125,6 +125,7 @@ class MobileController extends Controller
                 'phone'      => $user->phone ?? null,
                 'role'       => $user->role,
                 'avatar_url' => $user->avatar_url ?? null,
+                'profile_locked' => VolunteerProfileLock::appliesTo($user),
                 'created_at' => $user->created_at->toDateString(),
             ],
         ]);

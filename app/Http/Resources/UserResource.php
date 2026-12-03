@@ -88,6 +88,10 @@ class UserResource extends JsonResource
             // True when this account is linked to an ambassador record: the sidebar then offers «ملف السفير» whatever the account's role.
             'is_ambassador'              => $this->when($isSelf, fn () => \App\Services\AmbassadorProfileService::visibleRecordFor($this->resource) !== null),
             'is_active'                  => $this->is_active ?? true,
+            // True when the account's own profile data (name, e-mail, phone, city, country) is kept by the organisation: a volunteer or a
+            // converted volunteer (VolunteerProfileLock::appliesTo, the same rule the write endpoints enforce). Self-only: one exists-query
+            // at most, never run for the rows of a list.
+            'profile_locked'             => $this->when($isSelf, fn () => \App\Support\VolunteerProfileLock::appliesTo($this->resource)),
             // True while the account still holds a temporary password: the SPA must send the user to the change-password screen.
             'must_change_password'       => $this->when($isSelf, fn () => (bool) $this->must_change_password),
             'city'                       => $this->city,
