@@ -2590,6 +2590,15 @@ Route::middleware('auth:sanctum')->prefix('my-work')->group(function () {
     Route::post('/tasks/{task}/reject', [\App\Http\Controllers\Api\MyWorkTaskController::class, 'reject'])->whereNumber('task')->middleware('throttle:30,1');
 });
 
+// ─── «صياغة بالذكاء الاصطناعي» لنماذج إنشاء التذاكر والمهام ──────────────────────────────────────────────────────────────
+// مسودة اقتراحية فقط، مستقلة عن الحفظ (لا تقرأ ولا تكتب تذكرة أو مهمة). مغلقة افتراضيًا (AI_DRAFT_ENABLED)؛ /status يعمل دائمًا.
+// التذكرة: أي مستخدم موثّق (كإنشاء التذكرة). المهمة: tasks.create. الحد لكل مستخدم داخل الخدمة (دقيقة + ساعة) برد 429 ai_draft_throttled.
+Route::middleware('auth:sanctum')->prefix('v1/ai-drafts')->group(function () {
+    Route::get('/status', [\App\Http\Controllers\Api\AiDraftController::class, 'status']);
+    Route::post('/ticket', [\App\Http\Controllers\Api\AiDraftController::class, 'ticket']);
+    Route::post('/task', [\App\Http\Controllers\Api\AiDraftController::class, 'task'])->middleware('permission:tasks.create');
+});
+
 // ─── EMC Unified Tickets & Issue Tracking System Routes ────────────────────
 // Every action requires authentication; object-level authorization (creator/
 // assignee/department-leader/global) is enforced inside TicketController via
