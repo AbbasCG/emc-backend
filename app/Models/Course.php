@@ -41,6 +41,25 @@ class Course extends Model
         return $this->capacity !== null && (int) $this->capacity > 0 ? max(0, (int) $this->capacity - $this->seatsTaken()) : null;
     }
 
+    protected static function booted(): void
+    {
+        // «دعوة مدرب جديد»: an open invitation of this course must never be able to change its assignment later. Choosing an instructor
+        // (through ANY path: the course form, assign-instructor, a learning path...) or deleting the course closes it, so the emailed link
+        // becomes «cancelled». The service never throws into this write.
+        static::saved(function (Course $course) {
+            if ($course->wasChanged('instructor_id') && $course->instructor_id) {
+                app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse((int) $course->id, 'instructor_changed');
+            }
+            // the invitation is for a DRAFT: published or archived while a link is out, the link must die with it
+            if ($course->wasChanged('status') && $course->status !== 'draft') {
+                app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse((int) $course->id, 'not_draft');
+            }
+        });
+        static::deleted(function (Course $course) {
+            app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse((int) $course->id, 'course_deleted');
+        });
+    }
+
     protected function instructorConflictScope(): array
     {
         // A new course has no learners yet.

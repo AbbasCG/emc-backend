@@ -112,6 +112,8 @@ class EmailSetting extends Model
             'certificate_needs_approval', 'certificate_pdf_failed',
             // Applications (Ambassador)
             'ambassador_confirmation', 'ambassador_admin_notification', 'ambassador_status_changed', 'ambassador_account_invitation',
+            // Instructors
+            'instructor_course_invitation',
             // Oral Assessment
             'oral_assessment_booking_confirmed', 'oral_assessment_meeting_link_updated',
             'oral_assessment_instructor_message',

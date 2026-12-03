@@ -26,5 +26,7 @@ final class PublicIntakePaths
         'api/forms/*/submit',
         'api/ambassador-invitations/inspect',   // the person opening an emailed link has no session; the one-time token is the credential
         'api/ambassador-invitations/accept',
+        'api/instructor-invitations/inspect',   // same: the emailed link is the credential, the visitor has no session
+        'api/instructor-invitations/accept',
     ];
 }

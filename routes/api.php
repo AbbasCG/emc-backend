@@ -169,6 +169,10 @@ Route::get('/email/verify/{id}/{hash}', [\App\Http\Controllers\Auth\EmailVerific
 Route::post('/ambassador-invitations/inspect', [\App\Http\Controllers\Public\AmbassadorInvitationController::class, 'inspect'])->middleware('throttle:20,1');
 Route::post('/ambassador-invitations/accept', [\App\Http\Controllers\Public\AmbassadorInvitationController::class, 'accept'])->middleware('throttle:10,1');
 
+// ─── Instructor invitation (public page behind the link in the message): the token travels in the POST body only ───
+Route::post('/instructor-invitations/inspect', [\App\Http\Controllers\Public\InstructorInvitationController::class, 'inspect'])->middleware('throttle:20,1');
+Route::post('/instructor-invitations/accept', [\App\Http\Controllers\Public\InstructorInvitationController::class, 'accept'])->middleware('throttle:10,1');
+
 // ─── Auth (throttle:auth — 5 req/min per IP, see AppServiceProvider::boot) ───
 Route::prefix('auth')->middleware('throttle:auth')->group(function () {
     Route::post('/register',       [AuthController::class, 'register']);
@@ -2141,6 +2145,17 @@ Route::post('admin/users/{id}/restore', [AdminUserController::class, 'restore'])
 Route::middleware(['auth:sanctum', 'role:hr_manager'])->group(function () {
     Route::get('admin/instructors',        [AdminInstructorController::class, 'index']);
     Route::get('admin/instructors/{user}', [AdminInstructorController::class, 'show']);
+});
+
+// ─── «دعوة مدرب جديد» from the course create / edit page: the admin-courses role list AND the instructor_invitations.manage permission
+// (re-checked in the controller). NOT the ambassador permission, and neither grants the other.
+Route::middleware(['auth:sanctum', 'role:admin,super_admin,tech_admin,department_manager,programs_manager', 'permission:instructor_invitations.manage'])->group(function () {
+    $c = \App\Http\Controllers\Admin\AdminInstructorInvitationController::class;
+    Route::post('admin/instructor-invitations/lookup',                                          [$c, 'lookup'])->middleware('throttle:60,1');
+    Route::post('admin/courses/{course}/instructor-invitations',                                [$c, 'store'])->whereNumber('course')->middleware('throttle:20,1');
+    Route::get('admin/courses/{course}/instructor-invitation',                                  [$c, 'show'])->whereNumber('course');
+    Route::post('admin/courses/{course}/instructor-invitations/{invitation}/resend',            [$c, 'resend'])->whereNumber(['course', 'invitation'])->middleware('throttle:30,1');
+    Route::post('admin/courses/{course}/instructor-invitations/{invitation}/cancel',            [$c, 'cancel'])->whereNumber(['course', 'invitation'])->middleware('throttle:30,1');
 });
 
 // ─── Admin Courses CRUD — full management with filters + instructor assignment ─

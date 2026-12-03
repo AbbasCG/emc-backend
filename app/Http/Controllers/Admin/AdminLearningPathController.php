@@ -551,11 +551,35 @@ class AdminLearningPathController extends Controller
 
             // Push LP instructor to newly-linked courses that have no instructor
             if ($path->instructor_id && ! empty($courseIds)) {
-                Course::whereIn('id', array_map('intval', $courseIds))
-                    ->whereNull('instructor_id')
-                    ->update(['instructor_id' => $path->instructor_id]);
+                $this->assignToCourses(
+                    Course::whereIn('id', array_map('intval', $courseIds))->whereNull('instructor_id'),
+                    (int) $path->instructor_id,
+                );
             }
         });
+    }
+
+    /**
+     * A bulk update raises no model event, so the courses it hands an instructor to are listed first, updated, and then each one's open
+     * «invite a new instructor» invitation is closed here (the same hook the Course model gives a single save).
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder  $courses  the courses to change, as a query
+     */
+    private function assignToCourses($courses, ?int $instructorId): void
+    {
+        $ids = (clone $courses)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        if ($ids === []) {
+            return;
+        }
+
+        Course::whereIn('id', $ids)->update(['instructor_id' => $instructorId]);
+
+        if ($instructorId) {
+            $invitations = app(\App\Services\InstructorInvitationService::class);
+            foreach ($ids as $id) {
+                $invitations->closeOpenForCourse($id, 'instructor_changed');
+            }
+        }
     }
 
     /**
@@ -575,16 +599,12 @@ class AdminLearningPathController extends Controller
 
         // Set on courses with no instructor
         if ($newInstructorId) {
-            Course::whereIn('id', $linkedCourseIds)
-                ->whereNull('instructor_id')
-                ->update(['instructor_id' => $newInstructorId]);
+            $this->assignToCourses(Course::whereIn('id', $linkedCourseIds)->whereNull('instructor_id'), (int) $newInstructorId);
         }
 
         // Update courses that had the old LP instructor (were inherited, not custom)
         if ($oldInstructorId) {
-            Course::whereIn('id', $linkedCourseIds)
-                ->where('instructor_id', $oldInstructorId)
-                ->update(['instructor_id' => $newInstructorId]);
+            $this->assignToCourses(Course::whereIn('id', $linkedCourseIds)->where('instructor_id', $oldInstructorId), $newInstructorId ? (int) $newInstructorId : null);
         }
     }
 

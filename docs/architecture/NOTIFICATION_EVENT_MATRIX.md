@@ -79,8 +79,9 @@ Maps every real `NotificationService` scenario method (56, verified by `grep -c 
 | 69 | `ticketAcceptedByAssignee` | Tickets (operations) | the assignee (via `TicketAssignmentObserver`: ASSIGNED -> IN_PROGRESS with `accepted_at`) | the performer of the latest `APPROVED_AND_ASSIGNED` / `REASSIGNED` row (skipped when none, self, inactive) | in_app | C | **Adopted** — `ticket_accepted:{ticketId}:{assigneeId}:{assignmentRowId}` |
 | 70 | `ticketRejectedByAssignee` | Tickets (operations) | the assignee (via `TicketAssignmentObserver`: ASSIGNED -> REJECTED_BY_ASSIGNEE) | the same assigner; the reason only when they may read internal rows | in_app | C | **Adopted** — `ticket_rejected_by_assignee:{ticketId}:{assigneeId}:{assignmentRowId}` |
 | 71 | `ticketRejectedByAdmin` | Tickets (operations) | department leader / global role (via `TicketStatusObserver`: -> REJECTED_BY_ADMIN) | the ticket's submitter (never the rejecter; skipped if inactive) with the reason written for them | in_app | A | **Adopted** — `ticket_rejected_by_admin:{ticketId}` |
+| 72 | `instructorInvitationCompleted` | Courses | the invited instructor (via `InstructorInvitationService::accept`, after the commit: profile saved and the draft course assigned) | the staff member who sent the invitation (skipped if inactive); the course stays a draft until staff publish it | in_app | A | **Adopted** — `instructor_invitation_completed:{invitationId}` |
 
-`grep -c "public static function" app/Services/NotificationService.php` returns **72** — `send()` (the core dispatcher, not a scenario) plus the **71 real scenario methods** above, one row each.
+`grep -c "public static function" app/Services/NotificationService.php` returns **73** — `send()` (the core dispatcher, not a scenario) plus the **72 real scenario methods** above, one row each.
 
 ## Legitimate-repeat decisions made explicit this pass
 
@@ -167,6 +168,7 @@ Source of truth: `App\Support\NotificationChannelPolicy::POLICY`. Verified this 
 | `ticket_accepted` | in_app | false | none | none | The assignee accepted an operations ticket: the assigner of the current round is told (Class C) |
 | `ticket_rejected_by_assignee` | in_app | false | none | none | The assignee declined an operations ticket: the assigner of the current round is told (Class C) |
 | `ticket_rejected_by_admin` | in_app | false | none | none | Management rejected a ticket: its submitter is told with the reason written for them (Class A) |
+| `instructor_invitation_completed` | in_app | false | none | none | A new instructor completed their invitation and was assigned to the draft course: the staff member who sent it is told once (Class A); the course stays a draft |
 | `ticket_returned_for_rework` | in_app | false | none | none | The reviewer returned the work to the assignee with a reason; nothing credited (in-app only) |
 | `ticket_live_verification_required` | in_app | false | none | none | The change is live: the assignee must verify it on the live site (the step that closes and credits the ticket); in-app only |
 | `ambassador_application` | in_app | false | existing_separate | none | AmbassadorApplicationAdminMail already sent |

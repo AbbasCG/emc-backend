@@ -272,6 +272,14 @@ final class Permissions
     const COURSES_ASSIGN_INSTRUCTOR = 'courses.assign_instructor';
     const COURSES_MANAGE            = 'courses.manage';
 
+    /**
+     * «دعوة مدرب جديد» from the course create / edit page: look an email up, invite a NEW instructor to a course (a draft), send the
+     * link again, cancel an invitation (routes under /api/admin/instructor-invitations and /api/admin/courses/{course}/instructor-invitation*).
+     * Its OWN key: the ambassador permission (ambassadors.activate_account) does not grant it and it grants nothing of the ambassador flow.
+     * Does not allow publishing a course. In all(): super_admin / tech_admin; granted by migration to programs_manager and admin.
+     */
+    const INSTRUCTOR_INVITATIONS_MANAGE = 'instructor_invitations.manage';
+
     // ── Attendance (granular) ────────────────────────────────────────────────
     const ATTENDANCE_VIEW   = 'attendance.view';
     const ATTENDANCE_MARK   = 'attendance.mark';
@@ -345,7 +353,7 @@ final class Permissions
             self::DEPTS_VIEW, self::DEPTS_VIEW_OWN, self::DEPTS_UPDATE_OWN, self::DEPTS_MANAGE,
             // Courses (granular)
             self::COURSES_VIEW, self::COURSES_CREATE, self::COURSES_UPDATE, self::COURSES_DELETE,
-            self::COURSES_ASSIGN_INSTRUCTOR, self::COURSES_MANAGE,
+            self::COURSES_ASSIGN_INSTRUCTOR, self::COURSES_MANAGE, self::INSTRUCTOR_INVITATIONS_MANAGE,
             // Attendance (granular)
             self::ATTENDANCE_VIEW, self::ATTENDANCE_MARK, self::ATTENDANCE_UPDATE, self::ATTENDANCE_MANAGE,
             // Assignments (granular)
@@ -406,7 +414,7 @@ final class Permissions
                 // Granular members / departments / courses / attendance / assignments
                 self::MEMBERS_MANAGE, self::DEPTS_MANAGE, self::DEPTS_VIEW,
                 self::COURSES_MANAGE, self::COURSES_VIEW, self::COURSES_CREATE,
-                self::COURSES_UPDATE, self::COURSES_DELETE, self::COURSES_ASSIGN_INSTRUCTOR,
+                self::COURSES_UPDATE, self::COURSES_DELETE, self::COURSES_ASSIGN_INSTRUCTOR, self::INSTRUCTOR_INVITATIONS_MANAGE,
                 self::ATTENDANCE_MANAGE, self::ATTENDANCE_VIEW,
                 self::ASSIGNMENTS_MANAGE, self::ASSIGNMENTS_VIEW,
                 // Legacy
@@ -471,7 +479,7 @@ final class Permissions
                 self::WR_VIEW_ALL, self::WR_REVIEW, self::WR_APPROVE, self::WR_REJECT,
                 self::WR_ASSIGN, self::WR_EXPORT,
                 self::COURSES_VIEW, self::COURSES_CREATE, self::COURSES_UPDATE,
-                self::COURSES_DELETE, self::COURSES_ASSIGN_INSTRUCTOR, self::COURSES_MANAGE,
+                self::COURSES_DELETE, self::COURSES_ASSIGN_INSTRUCTOR, self::COURSES_MANAGE, self::INSTRUCTOR_INVITATIONS_MANAGE,
                 self::ATTENDANCE_VIEW, self::ASSIGNMENTS_VIEW,
                 self::ASSIGNMENTS_CREATE, self::ASSIGNMENTS_UPDATE, self::ASSIGNMENTS_MANAGE,
                 self::MEMBERS_VIEW,
@@ -604,7 +612,7 @@ final class Permissions
             'workshop_requests'=> [self::WR_VIEW_OWN, self::WR_VIEW_DEPARTMENT, self::WR_VIEW_ALL, self::WR_CREATE, self::WR_REVIEW, self::WR_APPROVE, self::WR_REJECT, self::WR_ASSIGN, self::WR_EDIT, self::WR_DELETE, self::WR_EXPORT, self::WR_MANAGE],
             'members'          => [self::MEMBERS_VIEW, self::MEMBERS_VIEW_DEPARTMENT, self::MEMBERS_CREATE, self::MEMBERS_UPDATE, self::MEMBERS_DELETE, self::MEMBERS_RECOGNIZE, self::MEMBERS_MANAGE],
             'departments_g'    => [self::DEPTS_VIEW, self::DEPTS_VIEW_OWN, self::DEPTS_UPDATE_OWN, self::DEPTS_MANAGE],
-            'courses_g'        => [self::COURSES_VIEW, self::COURSES_CREATE, self::COURSES_UPDATE, self::COURSES_DELETE, self::COURSES_ASSIGN_INSTRUCTOR, self::COURSES_MANAGE],
+            'courses_g'        => [self::COURSES_VIEW, self::COURSES_CREATE, self::COURSES_UPDATE, self::COURSES_DELETE, self::COURSES_ASSIGN_INSTRUCTOR, self::COURSES_MANAGE, self::INSTRUCTOR_INVITATIONS_MANAGE],
             'attendance_g'     => [self::ATTENDANCE_VIEW, self::ATTENDANCE_MARK, self::ATTENDANCE_UPDATE, self::ATTENDANCE_MANAGE],
             'assignments_g'    => [self::ASSIGNMENTS_VIEW, self::ASSIGNMENTS_CREATE, self::ASSIGNMENTS_UPDATE, self::ASSIGNMENTS_DELETE, self::ASSIGNMENTS_REVIEW, self::ASSIGNMENTS_MANAGE],
         ];
