@@ -71,6 +71,9 @@ class AppServiceProvider extends ServiceProvider
         // Word attachment preview: LibreOffice headless is the only engine today; tests bind a fake in its place.
         $this->app->singleton(\App\Services\SubmissionPreviews\OfficeToPdfConverter::class, \App\Services\SubmissionPreviews\LibreOfficePdfConverter::class);
 
+        // AI drafting for the ticket / task forms: Anthropic, or the offline mock (AI_DRAFT_PROVIDER=mock / no key in local+testing). Not a singleton: config is read per request.
+        $this->app->bind(\App\Services\AiDraft\AiDraftProvider::class, fn () => \App\Services\AiDraft\AiDraftService::makeProvider());
+
         // Bind AiManager as a singleton so the same provider instance is reused
         $this->app->singleton(\App\AI\AiManager::class);
 
