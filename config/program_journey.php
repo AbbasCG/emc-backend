@@ -25,4 +25,9 @@ return [
      */
     'frontend_url' => rtrim((string) (env('PROGRAM_JOURNEY_FRONTEND_URL') ?: env('FRONTEND_URL', env('APP_URL', 'http://localhost'))), '/'),
 
+    /*
+     | An evaluation link stays usable this many days after it was issued; after that the page says it expired.
+     */
+    'evaluation_expires_days' => (int) env('PROGRAM_EVALUATION_EXPIRES_DAYS', 30),
+
 ];

@@ -62,6 +62,9 @@ Schedule::call(function () {
     }
 })->dailyAt('04:00')->name('rotate-log')->withoutOverlapping();
 
+// Post-program evaluation invitations — every five minutes, so an attendance approval that arrives late is picked up promptly
+Schedule::command('programs:send-evaluations')->everyFiveMinutes()->withoutOverlapping()->runInBackground()->appendOutputTo(storage_path('logs/scheduler.log'));
+
 // Session reminders — 24h and 1h before upcoming sessions (CourseSession + LmsSession)
 Schedule::command('emc:send-session-reminders')
     ->everyFifteenMinutes()
