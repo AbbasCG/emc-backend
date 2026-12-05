@@ -21,7 +21,7 @@ class ProgramNotification extends Model
 
     protected $fillable = [
         'course_id', 'occurrence_id', 'type', 'recipient_user_id', 'recipient_email', 'dedupe_key', 'schedule_hash',
-        'payload', 'status', 'notification_log_id', 'error', 'sent_at',
+        'payload', 'status', 'attempts', 'notification_log_id', 'error', 'sent_at',
     ];
 
     protected function casts(): array

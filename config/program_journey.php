@@ -30,4 +30,15 @@ return [
      */
     'evaluation_expires_days' => (int) env('PROGRAM_EVALUATION_EXPIRES_DAYS', 30),
 
+    /*
+     | A schedule announcement (confirmation / update mail) is queued this many minutes after the change, and waits again while the
+     | program is still being edited, so ten quick saves send ONE update. 0 = announce at once (the test default).
+     */
+    'announce_delay_minutes' => (int) env('PROGRAM_ANNOUNCE_DELAY_MINUTES', env('APP_ENV') === 'testing' ? 0 : 2),
+
+    /*
+     | `programs:reconcile-notifications` (every 10 minutes) re-sends ledger rows left `pending` / `failed` for longer than this.
+     */
+    'reconcile_after_minutes' => (int) env('PROGRAM_RECONCILE_AFTER_MINUTES', 10),
+
 ];

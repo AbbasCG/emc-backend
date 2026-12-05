@@ -274,7 +274,7 @@ class ProgramScheduleMailTest extends TestCase
         // a concurrent request / retry got there first
         ProgramNotification::query()->create([
             'course_id' => $c->id, 'type' => 'program_schedule_confirmed', 'recipient_user_id' => $user->id, 'recipient_email' => $user->email,
-            'dedupe_key' => "confirm:{$c->id}:{$user->id}:{$hash}", 'status' => 'queued',
+            'dedupe_key' => "confirm:{$c->id}:{$user->id}:v1", 'status' => 'queued',
         ]);
         $c->update(['status' => 'published']);
 
