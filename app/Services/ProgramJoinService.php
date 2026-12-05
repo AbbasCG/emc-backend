@@ -1,0 +1,160 @@
+<?php
+
+namespace App\Services;
+
+use App\Exceptions\ProgramJourneyException;
+use App\Models\Course;
+use App\Models\LmsSession;
+use App\Models\ProgramJoinAttempt;
+use App\Models\ProgramOccurrence;
+use App\Models\Registration;
+use App\Models\User;
+use App\Support\ProgramAccess;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * «انضمام»: the ONE place that turns an authenticated participant into the external meeting link.
+ *
+ * The link leaves the server only from join(), after every check below passed, and only to the participant who passed them:
+ *   a) signed in with a verified email            EMAIL_NOT_VERIFIED
+ *   b) an active enrollment of THIS user in the program, and not its instructor (LearnerEnrollmentGuard rule)   NOT_ENROLLED
+ *   c) the meeting is not cancelled               CANCELLED
+ *   d) inside the window: join_opens_minutes_before minutes before it starts, until it ends                      NOT_YET_OPEN / ENDED
+ *   e) a link exists                              NO_LINK
+ *
+ * A click is recorded as ONE row per (meeting, participant) whose counter grows: «حاولوا الانضمام». It never touches attendance.
+ */
+class ProgramJoinService
+{
+    public function __construct(private readonly LearnerEnrollmentGuard $guard)
+    {
+    }
+
+    /** Minutes before a meeting starts that «انضمام» opens. */
+    public function opensMinutesBefore(): int
+    {
+        return max(0, (int) config('program_journey.join_opens_minutes_before', 10));
+    }
+
+    public function opensAt(ProgramOccurrence $occurrence): CarbonImmutable
+    {
+        return CarbonImmutable::instance($occurrence->starts_at)->utc()->subMinutes($this->opensMinutesBefore());
+    }
+
+    /** Whether the participant is enrolled with an enrollment that grants access (by account or by the account's email). */
+    public function hasActiveEnrollment(User $user, Course $course): bool
+    {
+        return Registration::query()->forStudent($user)->where('course_id', $course->id)->activeEnrollment()->exists();
+    }
+
+    /**
+     * The external meeting URL of a meeting, or null: the curriculum session's link, else its legacy live session's, else the program's
+     * (the only one a workshop has). Only an http(s) address counts.
+     */
+    public function meetingUrl(ProgramOccurrence $occurrence, Course $course): ?string
+    {
+        $candidates = [
+            $occurrence->courseSession?->meeting_link,
+            $occurrence->lms_session_id !== null ? LmsSession::query()->whereKey($occurrence->lms_session_id)->value('meeting_url') : null,
+            $course->meeting_link,
+        ];
+
+        foreach ($candidates as $candidate) {
+            $url = trim((string) $candidate);
+            if ($url !== '' && preg_match('#^https?://#i', $url) === 1 && filter_var($url, FILTER_VALIDATE_URL) !== false) {
+                return $url;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The meeting a join targets: the one named by `$code`, or, without a code, the single meeting of a one-session program.
+     *
+     * @throws ProgramJourneyException  SESSION_REQUIRED when a multi-meeting course is joined without saying which meeting
+     */
+    public function resolveOccurrence(Course $course, ?string $code): ProgramOccurrence
+    {
+        if ($code !== null && $code !== '') {
+            return ProgramOccurrence::query()->where('course_id', $course->id)->where('code', $code)->firstOrFail();
+        }
+
+        if (! ProgramAccess::isOneSession($course)) {
+            throw new ProgramJourneyException('SESSION_REQUIRED', 'اختر اللقاء الذي تريد الانضمام إليه.', 422);
+        }
+
+        return ProgramOccurrence::query()->where('course_id', $course->id)->orderBy('sequence')->firstOrFail();
+    }
+
+    /**
+     * @return string  the external meeting URL
+     *
+     * @throws ProgramJourneyException
+     */
+    public function join(User $user, Course $course, ProgramOccurrence $occurrence): string
+    {
+        if ($user->email_verified_at === null) {
+            throw new ProgramJourneyException('EMAIL_NOT_VERIFIED', 'وثّق بريدك الإلكتروني أولًا ثم عد للانضمام.', 403);
+        }
+
+        if (! $this->hasActiveEnrollment($user, $course) || $this->guard->teachesCourse($user, $course)) {
+            throw new ProgramJourneyException('NOT_ENROLLED', 'لا يوجد تسجيل فعّال لحسابك في هذا البرنامج. سجّل أولًا ثم عد للانضمام.', 403);
+        }
+
+        if ($occurrence->isCancelled()) {
+            throw new ProgramJourneyException('CANCELLED', 'أُلغي هذا اللقاء.', 409);
+        }
+
+        $now = CarbonImmutable::now('UTC');
+        if ($now->greaterThan($occurrence->ends_at)) {
+            throw new ProgramJourneyException('ENDED', 'انتهى هذا اللقاء، ولم يعد الانضمام متاحًا.', 409);
+        }
+
+        $opensAt = $this->opensAt($occurrence);
+        if ($now->lessThan($opensAt)) {
+            throw new ProgramJourneyException(
+                'NOT_YET_OPEN',
+                'لم يفتح الانضمام بعد، يفتح قبل موعد اللقاء بـ '.$this->opensMinutesBefore().' دقائق.',
+                409,
+                ['opens_at' => $opensAt->toIso8601ZuluString()],
+            );
+        }
+
+        $url = $this->meetingUrl($occurrence, $course);
+        if ($url === null) {
+            throw new ProgramJourneyException('NO_LINK', 'لم يُضَف رابط اللقاء بعد. سيصلك إشعار حين يتوفر، أو تواصل مع فريق البرامج.', 409);
+        }
+
+        $this->recordAttempt($occurrence, $user, $now);
+
+        return $url;
+    }
+
+    /**
+     * One row per (meeting, participant): the first click inserts it, every later click only moves `last_attempt_at` and adds 1 to the
+     * counter, in a single UPDATE (so two simultaneous clicks both count and neither is lost).
+     */
+    private function recordAttempt(ProgramOccurrence $occurrence, User $user, CarbonImmutable $at): void
+    {
+        $bump = fn () => ProgramJoinAttempt::query()
+            ->where('occurrence_id', $occurrence->id)
+            ->where('user_id', $user->id)
+            ->update(['attempts_count' => DB::raw('attempts_count + 1'), 'last_attempt_at' => $at, 'updated_at' => $at]);
+
+        if ($bump() > 0) {
+            return;
+        }
+
+        try {
+            ProgramJoinAttempt::query()->create([
+                'occurrence_id' => $occurrence->id, 'user_id' => $user->id,
+                'first_attempt_at' => $at, 'last_attempt_at' => $at, 'attempts_count' => 1,
+            ]);
+        } catch (UniqueConstraintViolationException) {
+            $bump();   // a concurrent click inserted the row between our UPDATE and INSERT
+        }
+    }
+}

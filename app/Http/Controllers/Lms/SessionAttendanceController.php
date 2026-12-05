@@ -14,7 +14,10 @@ use App\Models\Registration;
 use App\Services\AttendanceSettingsService;
 use App\Services\AttendanceStatisticsService;
 use App\Services\NotificationService;
+use App\Models\Workshop;
 use App\Support\AttendanceStatus;
+use App\Support\ProgramAccess;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -45,7 +48,7 @@ class SessionAttendanceController extends Controller
         $perPage = min((int) $request->query('per_page', 25), 100);
 
         // ── LMS sessions ──────────────────────────────────────────────────────
-        $lmsSessions = LmsSession::with(['course:id,title,slug', 'attendances'])
+        $lmsRows = LmsSession::with(['course:id,title,slug', 'attendances'])
             ->where(function ($q) use ($profile, $courseIds) {
                 $q->whereIn('course_id', $courseIds);
                 if ($profile) {
@@ -54,8 +57,18 @@ class SessionAttendanceController extends Controller
             })
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->query('status')))
             ->orderByDesc('session_date')
-            ->get()
+            ->get();
+
+        // A one-session workshop's attendance belongs to the programs team: its sessions are not listed for its own instructor.
+        $workshopCourseIds = $this->restrictedWorkshopCourseIds(
+            $request,
+            $lmsRows->map(fn (LmsSession $s) => $this->courseIdOfLmsSession($s))->merge($courseIds),
+        );
+
+        $lmsSessions = $lmsRows
+            ->reject(fn (LmsSession $s) => in_array($this->courseIdOfLmsSession($s), $workshopCourseIds, true))
             ->map(fn (LmsSession $s) => $this->formatLmsSessionSummary($s));
+        $courseIds = $courseIds->reject(fn ($id) => in_array((int) $id, $workshopCourseIds, true))->values();
 
         // ── Course sessions ───────────────────────────────────────────────────
         $courseSessions = CourseSession::with(['course:id,title,slug'])
@@ -447,6 +460,20 @@ class SessionAttendanceController extends Controller
             return;
         }
 
+        // A one-session workshop's attendance is managed by the programs team only: even its assigned instructor is refused here.
+        $sessionCourseId = $session instanceof LmsSession ? $this->courseIdOfLmsSession($session) : ($session instanceof CourseSession ? (int) $session->course_id : null);
+        if ($sessionCourseId && ProgramAccess::oneSessionCourseIds([$sessionCourseId]) !== []) {
+            if (ProgramAccess::canManage($user)) {
+                return;
+            }
+
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'code'    => ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED,
+                'message' => ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED_AR,
+            ], 403));
+        }
+
         $profile = $user->instructorProfile;
         abort_if(! $profile, 403, 'Instructor profile not found.');
 
@@ -460,6 +487,34 @@ class SessionAttendanceController extends Controller
             || ($session instanceof LmsSession && $session->instructor_id === $profile->id);
 
         abort_if(! $ownedByInstructor, 403, 'You are not authorised to manage attendance for this session.');
+    }
+
+    /** The course a live session belongs to: its own, or (legacy workshop sessions) its workshop's. */
+    private function courseIdOfLmsSession(LmsSession $session): ?int
+    {
+        $courseId = $session->course_id ?: ($session->workshop_id ? Workshop::query()->whereKey($session->workshop_id)->value('course_id') : null);
+
+        return $courseId ? (int) $courseId : null;
+    }
+
+    /**
+     * Of these course ids, the one-session workshops the acting user may NOT see attendance of (every non-manager; programs managers
+     * and admins keep their access).
+     *
+     * @param  iterable<int|null>  $courseIds
+     * @return list<int>
+     */
+    private function restrictedWorkshopCourseIds(Request $request, iterable $courseIds): array
+    {
+        return ProgramAccess::canManage($request->user()) ? [] : ProgramAccess::oneSessionCourseIds($courseIds);
+    }
+
+    /** @param \Illuminate\Support\Collection<int, int|string> $courseIds */
+    private function withoutRestrictedWorkshops(Request $request, $courseIds)
+    {
+        $restricted = $this->restrictedWorkshopCourseIds($request, $courseIds);
+
+        return $courseIds->reject(fn ($id) => in_array((int) $id, $restricted, true))->values();
     }
 
     /**
@@ -577,6 +632,8 @@ class SessionAttendanceController extends Controller
             ? Course::query()->where('instructor_id', $profile->id)->pluck('id')
             : collect();
 
+        $courseIds = $this->withoutRestrictedWorkshops($request, $courseIds);
+
         if ($courseIds->isEmpty()) {
             return response()->json(['success' => true, 'data' => [
                 'today_sessions' => 0, 'today_attendance_marked' => 0,
@@ -672,6 +729,8 @@ class SessionAttendanceController extends Controller
         $courseIds = $profile
             ? Course::query()->where('instructor_id', $profile->id)->pluck('id')
             : collect();
+
+        $courseIds = $this->withoutRestrictedWorkshops($request, $courseIds);
 
         if (! empty($request->query('course_id'))) {
             $courseIds = $courseIds->filter(fn ($id) => (int) $id === (int) $request->query('course_id'));

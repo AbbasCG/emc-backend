@@ -1,0 +1,408 @@
+<?php
+
+namespace App\Services;
+
+use App\Enums\RegistrationStatus;
+use App\Exceptions\ProgramJourneyException;
+use App\Models\Attendance;
+use App\Models\AttendanceLock;
+use App\Models\Course;
+use App\Models\CourseSession;
+use App\Models\ProgramAttendance;
+use App\Models\ProgramAttendanceSheet;
+use App\Models\ProgramJoinAttempt;
+use App\Models\ProgramOccurrence;
+use App\Models\Registration;
+use App\Models\User;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Attendance of a program meeting (D7). Three DIFFERENT facts, never merged:
+ *
+ *   «المسجّلون»        registered   an enrollment that grants access (RegistrationStatus::activeEnrollment), guests without an account included
+ *   «حاولوا الانضمام»  tried_join   pressed «انضمام» inside the open window (program_join_attempts) — never attendance
+ *   «الحضور المؤكد»    confirmed    a staff member confirmed present | late (program_attendances)
+ *
+ * Authorization is NOT decided here (ProgramOccurrencePolicy does it); this class only enforces the data rules: a cancelled meeting takes
+ * no attendance, only registered participants can be recorded, and an approved sheet is edited by managers only.
+ *
+ * Every write to program_attendances is mirrored ONE WAY, inside the same transaction, to the legacy `attendances` table for a meeting
+ * that came from a curriculum session (course_session_id), so statistics, progress and certificates keep working. Reading falls back
+ * to the legacy rows while a meeting has no program rows at all.
+ */
+class ProgramAttendanceService
+{
+    public const SOURCE_LEGACY = 'legacy';
+
+    // ── reading ──────────────────────────────────────────────────────────────
+
+    /**
+     * The roster of a meeting: {occurrence, sheet, groups:{registered,tried_join,confirmed}, rows, summary}. `groups` hold the same row
+     * objects `rows` does (a row appears in every group it belongs to).
+     *
+     * @return array<string, mixed>
+     */
+    public function roster(ProgramOccurrence $occurrence): array
+    {
+        $registrations = $this->activeRegistrations($occurrence->course_id);
+        $attempts      = ProgramJoinAttempt::query()->where('occurrence_id', $occurrence->id)->get()->keyBy('user_id');
+        [$attendances, $legacy] = $this->attendanceFor($occurrence);
+
+        $userIds = $registrations->pluck('user_id')->filter()->merge($attempts->keys())->merge($attendances->keys())->unique()->values();
+        $users   = User::query()->whereIn('id', $userIds)->get(['id', 'name', 'email'])->keyBy('id');
+
+        $rows = collect();
+        $seenUsers = [];
+
+        foreach ($registrations as $registration) {
+            $uid = $registration->user_id ? (int) $registration->user_id : null;
+            if ($uid !== null) {
+                $seenUsers[$uid] = true;
+            }
+            $user = $uid !== null ? $users->get($uid) : null;
+
+            $rows->push($this->row(
+                key: $uid !== null ? "u{$uid}" : "r{$registration->id}",
+                userId: $uid,
+                registrationId: (int) $registration->id,
+                name: $user?->name ?? $registration->full_name,
+                email: $user?->email ?? $registration->email,
+                registrationStatus: (string) $this->statusValue($registration->status),
+                isRegistered: true,
+                readOnly: $uid === null,
+                attempt: $uid !== null ? $attempts->get($uid) : null,
+                attendance: $uid !== null ? $attendances->get($uid) : null,
+                legacy: $legacy,
+            ));
+        }
+
+        // someone who joined or was confirmed but whose enrollment no longer grants access: shown, honestly marked as not registered
+        foreach ($userIds as $uid) {
+            if (isset($seenUsers[(int) $uid])) {
+                continue;
+            }
+            $user = $users->get($uid);
+            $rows->push($this->row(
+                key: "u{$uid}",
+                userId: (int) $uid,
+                registrationId: null,
+                name: $user?->name,
+                email: $user?->email,
+                registrationStatus: null,
+                isRegistered: false,
+                readOnly: false,
+                attempt: $attempts->get($uid),
+                attendance: $attendances->get($uid),
+                legacy: $legacy,
+            ));
+        }
+
+        $rows = $rows->sortBy(fn (array $r) => mb_strtolower((string) ($r['name'] ?? '')).'|'.$r['key'])->values();
+
+        $groups = [
+            'registered' => $rows->filter(fn (array $r) => $r['is_registered'])->values()->all(),
+            'tried_join' => $rows->filter(fn (array $r) => $r['join_attempt'] !== null)->values()->all(),
+            'confirmed'  => $rows->filter(fn (array $r) => $r['attendance'] !== null && in_array($r['attendance']['status'], ProgramAttendance::ATTENDED, true))->values()->all(),
+        ];
+
+        return [
+            'occurrence' => $occurrence->toApi(),
+            'sheet'      => $this->sheetPayload($occurrence),
+            'groups'     => $groups,
+            'rows'       => $rows->all(),
+            'summary'    => [
+                'registered' => count($groups['registered']),
+                'tried_join' => count($groups['tried_join']),
+                'confirmed'  => count($groups['confirmed']),
+            ],
+        ];
+    }
+
+    /** @return array{status: string, approved_at: string|null, approved_by: array{id: int, name: string}|null} */
+    public function sheetPayload(ProgramOccurrence $occurrence): array
+    {
+        $sheet = ProgramAttendanceSheet::query()->with('approver:id,name')->where('occurrence_id', $occurrence->id)->first();
+
+        return [
+            'status'      => $sheet?->status ?? ProgramAttendanceSheet::DRAFT,
+            'approved_at' => $sheet?->approved_at?->clone()->utc()->toIso8601ZuluString(),
+            'approved_by' => $sheet?->approver ? ['id' => (int) $sheet->approver->id, 'name' => (string) $sheet->approver->name] : null,
+        ];
+    }
+
+    public function isApproved(ProgramOccurrence $occurrence): bool
+    {
+        return ProgramAttendanceSheet::query()->where('occurrence_id', $occurrence->id)->where('status', ProgramAttendanceSheet::APPROVED)->exists();
+    }
+
+    // ── writing ──────────────────────────────────────────────────────────────
+
+    /**
+     * Confirms attendance rows (`sheet` = from the roll-call sheet, `direct` = staff recorded a registered participant who is in the
+     * meeting). Idempotent per (meeting, participant): the latest row wins.
+     *
+     * @param  list<array{user_id: int, status: string, source?: string|null, notes?: string|null}>  $rows
+     *
+     * @throws ProgramJourneyException
+     */
+    public function record(ProgramOccurrence $occurrence, User $actor, array $rows, bool $actorIsManager): void
+    {
+        $this->assertOpenForWriting($occurrence);
+
+        $registeredIds = $this->activeRegistrations($occurrence->course_id)->pluck('user_id')->filter()->map(fn ($id) => (int) $id)->all();
+        $invalid = collect($rows)->pluck('user_id')->map(fn ($id) => (int) $id)->reject(fn (int $id) => in_array($id, $registeredIds, true))->unique()->values();
+        if ($invalid->isNotEmpty()) {
+            throw new ProgramJourneyException('NOT_REGISTERED', 'بعض المشاركين غير مسجّلين في هذا البرنامج، فلا يمكن تسجيل حضورهم.', 422, ['invalid_user_ids' => $invalid->all()]);
+        }
+
+        DB::transaction(function () use ($occurrence, $actor, $rows, $actorIsManager) {
+            $this->lockOccurrence($occurrence);
+            $sheet = $this->sheetFor($occurrence);
+
+            if ($sheet->isApproved() && ! $actorIsManager) {
+                throw new ProgramJourneyException('ATTENDANCE_SHEET_APPROVED', 'تم اعتماد كشف الحضور ولا يمكن تعديله إلا من فريق البرامج.', 423);
+            }
+
+            $now = now();
+            foreach ($rows as $row) {
+                $status = (string) $row['status'];
+                $notes  = isset($row['notes']) && $row['notes'] !== '' ? (string) $row['notes'] : null;
+
+                ProgramAttendance::query()->updateOrCreate(
+                    ['occurrence_id' => $occurrence->id, 'user_id' => (int) $row['user_id']],
+                    [
+                        'status'       => $status,
+                        'source'       => ($row['source'] ?? null) === ProgramAttendance::SOURCE_DIRECT ? ProgramAttendance::SOURCE_DIRECT : ProgramAttendance::SOURCE_SHEET,
+                        'confirmed_by' => $actor->id,
+                        'confirmed_at' => $now,
+                        'notes'        => $notes,
+                    ],
+                );
+
+                $this->mirrorToLegacy($occurrence, (int) $row['user_id'], $status, $notes, $now);
+            }
+        });
+    }
+
+    /**
+     * Approves the sheet of a meeting (idempotent: the first approval's approver and time stay). After it only managers edit the rows.
+     *
+     * @throws ProgramJourneyException
+     */
+    public function approve(ProgramOccurrence $occurrence, User $actor): ProgramAttendanceSheet
+    {
+        $this->assertOpenForWriting($occurrence);
+
+        return DB::transaction(function () use ($occurrence, $actor) {
+            $this->lockOccurrence($occurrence);
+            $sheet = $this->sheetFor($occurrence);
+
+            if ($sheet->isApproved()) {
+                return $sheet;
+            }
+
+            $sheet->forceFill(['status' => ProgramAttendanceSheet::APPROVED, 'approved_by' => $actor->id, 'approved_at' => now()])->save();
+            $this->lockLegacy($occurrence, $actor);
+
+            return $sheet;
+        });
+    }
+
+    // ── statistics ───────────────────────────────────────────────────────────
+
+    /**
+     * Per-meeting counts and the number of DIFFERENT participants confirmed (present | late) in at least one meeting.
+     *
+     * @return array{registered: int, unique_attended: int, occurrences: array<int, array{registered: int, tried_join: int, confirmed: int, sheet_status: string}>}
+     */
+    public function statsForCourse(Course|int $course): array
+    {
+        $courseId    = $course instanceof Course ? $course->id : $course;
+        $occurrences = ProgramOccurrence::query()->where('course_id', $courseId)->orderBy('starts_at')->orderBy('id')->get();
+        $ids         = $occurrences->pluck('id');
+
+        $registered = $this->activeRegistrations($courseId)->count();
+
+        $tried  = ProgramJoinAttempt::query()->whereIn('occurrence_id', $ids)->selectRaw('occurrence_id, COUNT(*) as c')->groupBy('occurrence_id')->pluck('c', 'occurrence_id');
+        $sheets = ProgramAttendanceSheet::query()->whereIn('occurrence_id', $ids)->pluck('status', 'occurrence_id');
+
+        $programRows = ProgramAttendance::query()->whereIn('occurrence_id', $ids)->get(['occurrence_id', 'user_id', 'status']);
+        $withProgramRows = $programRows->pluck('occurrence_id')->unique()->flip();
+
+        /** @var array<int, array<int, true>> $attended  occurrence id => set of user ids */
+        $attended = [];
+        foreach ($programRows->whereIn('status', ProgramAttendance::ATTENDED) as $row) {
+            $attended[(int) $row->occurrence_id][(int) $row->user_id] = true;
+        }
+
+        // meetings that still have no program rows read the legacy ones
+        $legacyOccurrences = $occurrences->filter(fn (ProgramOccurrence $o) => $o->course_session_id !== null && ! $withProgramRows->has($o->id));
+        if ($legacyOccurrences->isNotEmpty()) {
+            $byCourseSession = $legacyOccurrences->keyBy('course_session_id');
+            $legacyRows = Attendance::query()->whereIn('course_session_id', $byCourseSession->keys())->whereIn('status', ProgramAttendance::ATTENDED)->get(['course_session_id', 'user_id']);
+            foreach ($legacyRows as $row) {
+                $attended[(int) $byCourseSession[$row->course_session_id]->id][(int) $row->user_id] = true;
+            }
+        }
+
+        $perOccurrence = [];
+        foreach ($occurrences as $occurrence) {
+            $perOccurrence[(int) $occurrence->id] = [
+                'registered'   => $registered,
+                'tried_join'   => (int) ($tried[$occurrence->id] ?? 0),
+                'confirmed'    => count($attended[(int) $occurrence->id] ?? []),
+                'sheet_status' => (string) ($sheets[$occurrence->id] ?? ProgramAttendanceSheet::DRAFT),
+            ];
+        }
+
+        $unique = collect($attended)->flatMap(fn (array $set) => array_keys($set))->unique()->count();
+
+        return ['registered' => $registered, 'unique_attended' => $unique, 'occurrences' => $perOccurrence];
+    }
+
+    // ── internals ────────────────────────────────────────────────────────────
+
+    /** @throws ProgramJourneyException */
+    private function assertOpenForWriting(ProgramOccurrence $occurrence): void
+    {
+        if ($occurrence->isCancelled()) {
+            throw new ProgramJourneyException('OCCURRENCE_CANCELLED', 'هذا اللقاء ملغى، فلا يُسجَّل له حضور.', 422);
+        }
+    }
+
+    private function lockOccurrence(ProgramOccurrence $occurrence): void
+    {
+        // a row lock on the meeting serializes two simultaneous saves / an approval racing an edit (a no-op on SQLite)
+        ProgramOccurrence::query()->whereKey($occurrence->id)->lockForUpdate()->value('id');
+    }
+
+    private function sheetFor(ProgramOccurrence $occurrence): ProgramAttendanceSheet
+    {
+        try {
+            return ProgramAttendanceSheet::query()->firstOrCreate(['occurrence_id' => $occurrence->id], ['status' => ProgramAttendanceSheet::DRAFT]);
+        } catch (UniqueConstraintViolationException) {
+            return ProgramAttendanceSheet::query()->where('occurrence_id', $occurrence->id)->firstOrFail();
+        }
+    }
+
+    /**
+     * Active enrollments of a program, one per participant (the newest when a person has several), guests without an account kept one
+     * per registration.
+     *
+     * @return Collection<int, Registration>
+     */
+    private function activeRegistrations(int $courseId): Collection
+    {
+        return Registration::query()
+            ->where('course_id', $courseId)
+            ->whereIn('status', RegistrationStatus::activeEnrollment())
+            ->orderByDesc('id')
+            ->get()
+            ->unique(fn (Registration $r) => $r->user_id ? 'u'.$r->user_id : 'r'.$r->id)
+            ->values();
+    }
+
+    /**
+     * The confirmed rows of a meeting keyed by user id, and whether they came from the legacy table.
+     *
+     * @return array{0: Collection<int, ProgramAttendance|Attendance>, 1: bool}
+     */
+    private function attendanceFor(ProgramOccurrence $occurrence): array
+    {
+        $rows = ProgramAttendance::query()->with('confirmer:id,name')->where('occurrence_id', $occurrence->id)->get();
+        if ($rows->isNotEmpty()) {
+            return [$rows->keyBy('user_id'), false];
+        }
+
+        if ($occurrence->course_session_id === null && $occurrence->lms_session_id === null) {
+            return [collect(), false];
+        }
+
+        $legacy = Attendance::query()
+            ->where(function ($q) use ($occurrence) {
+                if ($occurrence->course_session_id !== null) {
+                    $q->where('course_session_id', $occurrence->course_session_id);
+                }
+                if ($occurrence->lms_session_id !== null) {
+                    $q->orWhere('session_id', $occurrence->lms_session_id);
+                }
+            })
+            ->get();
+
+        return [$legacy->keyBy('user_id'), true];
+    }
+
+    /** @param ProgramJoinAttempt|null $attempt @param ProgramAttendance|Attendance|null $attendance @return array<string, mixed> */
+    private function row(string $key, ?int $userId, ?int $registrationId, ?string $name, ?string $email, ?string $registrationStatus, bool $isRegistered, bool $readOnly, ?ProgramJoinAttempt $attempt, mixed $attendance, bool $legacy): array
+    {
+        return [
+            'key'                 => $key,
+            'user_id'             => $userId,
+            'registration_id'     => $registrationId,
+            'name'                => $name,
+            'email'               => $email,
+            'registration_status' => $registrationStatus,
+            'is_registered'       => $isRegistered,
+            'read_only'           => $readOnly,
+            'join_attempt'        => $attempt ? [
+                'count'    => (int) $attempt->attempts_count,
+                'first_at' => $attempt->first_attempt_at?->clone()->utc()->toIso8601ZuluString(),
+                'last_at'  => $attempt->last_attempt_at?->clone()->utc()->toIso8601ZuluString(),
+            ] : null,
+            'attendance'          => $attendance === null ? null : ($legacy ? [
+                'status'       => (string) $attendance->status,
+                'source'       => self::SOURCE_LEGACY,
+                'notes'        => $attendance->notes,
+                'confirmed_by' => null,
+                'confirmed_at' => ($attendance->checked_in_at ?? $attendance->created_at)?->clone()->utc()->toIso8601ZuluString(),
+            ] : [
+                'status'       => (string) $attendance->status,
+                'source'       => (string) $attendance->source,
+                'notes'        => $attendance->notes,
+                'confirmed_by' => $attendance->confirmer ? ['id' => (int) $attendance->confirmer->id, 'name' => (string) $attendance->confirmer->name] : null,
+                'confirmed_at' => $attendance->confirmed_at?->clone()->utc()->toIso8601ZuluString(),
+            ]),
+        ];
+    }
+
+    private function statusValue(mixed $status): string
+    {
+        return $status instanceof \BackedEnum ? (string) $status->value : (string) $status;
+    }
+
+    /** One-way mirror into the legacy `attendances` table (statistics, progress, certificates read it). Same transaction as the caller. */
+    private function mirrorToLegacy(ProgramOccurrence $occurrence, int $userId, string $status, ?string $notes, \DateTimeInterface $at): void
+    {
+        if ($occurrence->course_session_id === null) {
+            return;
+        }
+
+        $session = CourseSession::withTrashed()->find($occurrence->course_session_id);
+
+        Attendance::query()->updateOrCreate(
+            ['course_session_id' => $occurrence->course_session_id, 'user_id' => $userId],
+            [
+                'session_id'     => null,
+                'class_group_id' => $session?->class_group_id,
+                'status'         => $status,
+                'notes'          => $notes,
+                'checked_in_at'  => in_array($status, ProgramAttendance::ATTENDED, true) ? $at : null,
+            ],
+        );
+    }
+
+    /** An approved sheet also locks the legacy instructor screen of that curriculum session (it would otherwise diverge from the sheet). */
+    private function lockLegacy(ProgramOccurrence $occurrence, User $actor): void
+    {
+        if ($occurrence->course_session_id === null) {
+            return;
+        }
+
+        AttendanceLock::query()->firstOrCreate(
+            ['course_session_id' => $occurrence->course_session_id],
+            ['locked_by' => $actor->id, 'locked_at' => now()],
+        );
+    }
+}
