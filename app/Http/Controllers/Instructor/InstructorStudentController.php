@@ -11,6 +11,7 @@ use App\Models\OralAssessmentBooking;
 use App\Models\PlacementTestAttempt;
 use App\Models\Registration;
 use App\Services\PlacementProgressService;
+use App\Support\ProgramAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -33,6 +34,12 @@ class InstructorStudentController extends Controller
         abort_if(! $instructor, 403, 'ليس لديك صلاحية الوصول إلى بيانات الطلاب.');
 
         $courses = Course::where('instructor_id', $instructor->id)->get()->keyBy('id');
+
+        // A one-session workshop's roster belongs to the programs team: its own instructor never receives it (names, e-mails, phones).
+        if (! ProgramAccess::canManage($request->user())) {
+            $restricted = ProgramAccess::oneSessionCourseIds($courses->keys());
+            $courses = $courses->reject(fn ($c, $id) => in_array((int) $id, $restricted, true));
+        }
         $courseIds = $courses->keys()->all();
 
         if (empty($courseIds)) {

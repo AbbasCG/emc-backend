@@ -92,7 +92,7 @@ class StudentDashboardController extends Controller
 
         $currentCourses = $registrations->map(function (Registration $reg) use (
             $progressKeyed, $attemptMap, $bookingMap, $classAssignmentMap, $placement,
-            $activeStatuses, $completedStatuses
+            $activeStatuses, $completedStatuses, $user
         ) {
             $c   = $reg->course;
             $p   = $progressKeyed->get($reg->course_id);
@@ -140,7 +140,8 @@ class StudentDashboardController extends Controller
                 'status'                  => $reg->status,
                 'start_date'              => $c?->start_date?->format('Y-m-d'),
                 'start_time'              => $c?->start_time,
-                'meeting_link'            => $c?->meeting_link,
+                'meeting_link'            => \App\Support\ProgramAccess::concealsMeetingLink($user, $c) ? null : $c?->meeting_link,
+                'join_url'                => \App\Support\ProgramAccess::joinUrl($user, $c),
                 'course_image'            => $c?->course_image,
                 'requires_placement_test' => $requiresPlacement,
                 'placement_progress'      => $placementProgress,
@@ -185,7 +186,8 @@ class StudentDashboardController extends Controller
             ->orderBy('start_time')
             ->take(20)
             ->get()
-            ->map(function (LmsSession $s) use ($nowDate, $nowTime) {
+            ->map(function (LmsSession $s) use ($nowDate, $nowTime, $user) {
+                $concealed = \App\Support\ProgramAccess::concealsMeetingLink($user, $s->course);
                 $date      = $s->session_date?->toDateString();
                 $startTime = $s->start_time;
                 $endTime   = $s->end_time;
@@ -214,8 +216,9 @@ class StudentDashboardController extends Controller
                     'end_time'         => $endTime,
                     'starts_at'        => $startsAt,
                     'ends_at'          => $endsAt,
-                    'meeting_url'      => $s->meeting_url,
-                    'meeting_link'     => $s->meeting_url,
+                    'meeting_url'      => $concealed ? null : $s->meeting_url,
+                    'meeting_link'     => $concealed ? null : $s->meeting_url,
+                    'join_url'         => \App\Support\ProgramAccess::joinUrl($user, $s->course),
                     'recording_url'    => $s->recording_url,
                     'location'         => $s->location,
                     'status'           => $computed,   // computed real-time status

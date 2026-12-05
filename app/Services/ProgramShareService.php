@@ -68,7 +68,7 @@ class ProgramShareService
     public function build(Course $course, bool $public, ?string $code, ?User $viewer): array
     {
         $occurrences = $this->occurrences->list($course);
-        $oneSession  = ProgramAccess::isOneSession($course);
+        $oneSession  = ProgramAccess::isOneSessionForDisplay($course);
 
         $focus = null;
         if ($code !== null && $code !== '') {
@@ -89,7 +89,8 @@ class ProgramShareService
                 'registration_status' => $registration ? $this->statusValue($registration->status) : null,
                 'needs_timezone'      => $viewer !== null && ! $viewer->timezone,
             ],
-            'action'       => $this->action($course, $public, $occurrences, $focus, $code !== null && $code !== '', $viewer),
+            'action'       => $this->action($course, $public, $occurrences, $focus, $code !== null && $code !== '', $viewer)
+                + ['target_code' => $this->targetOf($occurrences, $focus)?->code],
             'registration' => $this->registrationPayload($course, $viewer),
             'links'        => [
                 'share_url'   => ProgramLinks::programUrl($course),
@@ -152,11 +153,7 @@ class ProgramShareService
         $live = $occurrences->filter(fn (ProgramOccurrence $o) => ! $o->isCancelled());
         $now  = CarbonImmutable::now('UTC');
 
-        // the meeting the action is about: the one the link names, else (for a course) the one in progress or the next one
-        $target = $focus;
-        if ($target === null) {
-            $target = $live->first(fn (ProgramOccurrence $o) => $o->ends_at->greaterThanOrEqualTo($now));
-        }
+        $target = $this->targetOf($occurrences, $focus);
 
         if ($focus !== null && $focus->isCancelled()) {
             return $this->result('cancelled', 'أُلغي هذا اللقاء.');
@@ -194,6 +191,24 @@ class ProgramShareService
         }
 
         return $this->result('join', null);
+    }
+
+    /**
+     * The meeting the action is about: the one the link names, else (for a course) the one in progress or the next one. The client sends
+     * this `target_code` back to join, so it never decides which meeting is «next» from its own clock.
+     *
+     * @param  \Illuminate\Support\Collection<int, ProgramOccurrence>  $occurrences
+     */
+    private function targetOf($occurrences, ?ProgramOccurrence $focus): ?ProgramOccurrence
+    {
+        if ($focus !== null) {
+            return $focus;
+        }
+
+        $now = CarbonImmutable::now('UTC');
+
+        return $occurrences->filter(fn (ProgramOccurrence $o) => ! $o->isCancelled())
+            ->first(fn (ProgramOccurrence $o) => $o->ends_at->greaterThanOrEqualTo($now));
     }
 
     /** @return array{type: string, label_ar: string, reason_ar: string|null, href: string|null, opens_at: string|null} */

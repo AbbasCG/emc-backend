@@ -23,6 +23,7 @@ use App\Services\ClassSessionGenerationService;
 use App\Services\LmsSessionTransitionService;
 use App\Services\NotificationService;
 use App\Services\PlacementProgressService;
+use App\Support\ProgramAccess;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Http\JsonResponse;
@@ -989,6 +990,9 @@ class InstructorClassController extends Controller
         if (! (new \App\Policies\ClassGroupPolicy())->view($request->user(), $group)) {
             abort(403, 'ليس لديك صلاحية الوصول إلى هذه المجموعة.');
         }
+
+        // a class group of a one-session workshop would hand its roster to the workshop's own instructor
+        ProgramAccess::refuseWorkshopRoster($request->user(), $group->course_id ? (int) $group->course_id : null);
     }
 
     /** Same ownership contract as authorizeGroup(), scoped to a Course. Unlike
@@ -1002,6 +1006,9 @@ class InstructorClassController extends Controller
         if ((int) $course->instructor_id !== $instructor->id) {
             abort(403, 'ليس لديك صلاحية الوصول إلى هذه الدورة.');
         }
+
+        // a one-session workshop's roster belongs to the programs team, never to its own instructor
+        ProgramAccess::refuseWorkshopRoster($request->user(), (int) $course->id);
 
         return $instructor;
     }

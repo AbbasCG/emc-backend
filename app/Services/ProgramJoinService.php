@@ -82,7 +82,7 @@ class ProgramJoinService
             return ProgramOccurrence::query()->where('course_id', $course->id)->where('code', $code)->firstOrFail();
         }
 
-        if (! ProgramAccess::isOneSession($course)) {
+        if (! ProgramAccess::isOneSessionForDisplay($course)) {
             throw new ProgramJourneyException('SESSION_REQUIRED', 'اختر اللقاء الذي تريد الانضمام إليه.', 422);
         }
 

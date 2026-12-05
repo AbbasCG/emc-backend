@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Student;
 
+use App\Enums\RegistrationStatus;
 use App\Http\Controllers\Controller;
 use App\Models\Certificate;
 use App\Models\ClassGroupStudent;
@@ -13,6 +14,7 @@ use App\Models\StudentProgress;
 use App\Services\CourseAccessEligibilityService;
 use App\Services\PlacementProgressService;
 use App\Support\CourseComputedStatus;
+use App\Support\ProgramAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -81,7 +83,10 @@ class StudentRegistrationsController extends Controller
                 'ends_at'          => CourseComputedStatus::resolveEndDateTime($reg->course)?->toIso8601String(),
                 'timezone'         => 'Europe/Amsterdam',
                 'location_type'=> $reg->course->location_type,
-                'meeting_link' => $reg->course->meeting_link,
+                // the raw link only for an enrollment that grants access: never for pending_payment / failed / refunded
+                // (a one-session workshop's link is only returned by POST /api/programs/{slug}/join: `join_url` is its program page)
+                'meeting_link' => $this->grantsAccess($reg->status) && ! ProgramAccess::concealsMeetingLink($user, $reg->course) ? $reg->course->meeting_link : null,
+                'join_url'     => ProgramAccess::joinUrl($user, $reg->course),
                 'track'        => $reg->course->track
                     ? ['id' => $reg->course->track->id, 'name' => $reg->course->track->title]
                     : null,
@@ -97,6 +102,14 @@ class StudentRegistrationsController extends Controller
             'success' => true,
             'data'    => $data,
         ]);
+    }
+
+    /** Whether a registration status is in the active enrollment set (the one set that opens a program's content and meeting link). */
+    private function grantsAccess(mixed $status): bool
+    {
+        $value = $status instanceof \BackedEnum ? (string) $status->value : (string) $status;
+
+        return in_array($value, RegistrationStatus::activeEnrollment(), true);
     }
 
     private function storageUrl(?string $path): ?string
@@ -185,7 +198,8 @@ class StudentRegistrationsController extends Controller
                 'level'                    => $course?->level,
                 'thumbnail'                => $course?->course_image,
                 'location_type'            => $course?->location_type,
-                'meeting_link'             => $course?->meeting_link,
+                'meeting_link'             => ProgramAccess::concealsMeetingLink($user, $course) ? null : $course?->meeting_link,
+                'join_url'                 => ProgramAccess::joinUrl($user, $course),
                 'start_date'               => $course?->start_date,
                 'start_time'               => $course?->start_time,
                 'end_date'                 => $course?->end_date,

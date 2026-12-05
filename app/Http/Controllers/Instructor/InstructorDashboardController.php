@@ -13,6 +13,7 @@ use App\Models\LmsSession;
 use App\Models\PlatformNotification;
 use App\Models\Registration;
 use App\Models\Workshop;
+use App\Support\ProgramAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -63,10 +64,16 @@ class InstructorDashboardController extends Controller
         $todayDate   = $now->toDateString();
         $currentTime = $now->format('H:i:s');
 
+        // A one-session workshop's attendance belongs to the programs team: its own instructor gets neither its count nor its roster.
+        $restrictedCourseIds = ProgramAccess::canManage($user) ? [] : ProgramAccess::oneSessionCourseIds($courseIds);
+
         $pendingAttendanceCount = LmsSession::where(function ($q) use ($courseIds, $profile) {
             $q->whereIn('course_id', $courseIds)
               ->orWhere('instructor_id', $profile->id);
-        })->where(function ($q) use ($todayDate, $currentTime) {
+        })->when($restrictedCourseIds !== [], fn ($q) => $q
+            ->where(fn ($c) => $c->whereNull('course_id')->orWhereNotIn('course_id', $restrictedCourseIds))
+            ->whereDoesntHave('workshop', fn ($w) => $w->whereIn('course_id', $restrictedCourseIds))
+        )->where(function ($q) use ($todayDate, $currentTime) {
             // Past sessions: date before today OR (today AND end_time has passed)
             $q->whereDate('session_date', '<', $todayDate)
               ->orWhere(function ($inner) use ($todayDate, $currentTime) {
@@ -115,8 +122,9 @@ class InstructorDashboardController extends Controller
             ->count();
 
         // Recent student registrations for instructor's courses
+        // (a workshop's registrants are not listed here: names and e-mails stay with the programs team)
         $recentRegistrations = Registration::with('course:id,title,slug')
-            ->whereIn('course_id', $courseIds)
+            ->whereIn('course_id', $courseIds->reject(fn ($id) => in_array((int) $id, $restrictedCourseIds, true))->values())
             ->where('status', 'Registered')
             ->latest()
             ->take(5)

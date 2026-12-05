@@ -38,6 +38,9 @@ class ProgramShareController extends Controller
         [$course, $public] = $this->share->resolve($slug, $user);
         abort_unless($public, 404);
 
+        // the target meeting comes from the path, or (the program-level button of a course) from the `target_code` the share payload named
+        $code ??= $request->validate(['code' => ['nullable', 'string', 'max:32']])['code'] ?? null;
+
         $occurrence = $this->join->resolveOccurrence($course, $code);
         $url        = $this->join->join($user, $course, $occurrence);
 

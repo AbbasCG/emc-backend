@@ -9,6 +9,7 @@ use App\Models\LmsSession;
 use App\Models\SessionLinkOpen;
 use App\Policies\LmsSessionPolicy;
 use App\Services\LmsEnrollmentService;
+use App\Support\ProgramAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -169,6 +170,16 @@ class StudentSessionController extends Controller
             ], 403);
         }
 
+        // A one-session workshop is joined from its program page (window + enrollment enforced, the attempt recorded), never from here
+        if (ProgramAccess::concealsMeetingLink($user, $courseSession->course)) {
+            return response()->json([
+                'success'  => false,
+                'code'     => 'USE_PROGRAM_JOIN',
+                'message'  => 'الانضمام لهذه الورشة من صفحة البرنامج.',
+                'join_url' => ProgramAccess::joinUrl($user, $courseSession->course),
+            ], 409);
+        }
+
         // Block ended / cancelled
         if ($courseSession->status === 'cancelled') {
             return response()->json([
@@ -220,6 +231,7 @@ class StudentSessionController extends Controller
         $date     = $s->session_date?->toDateString();
         $startsAt = $date && $s->start_time ? $date . 'T' . $s->start_time . ':00' : $date;
         $endsAt   = $date && $s->end_time   ? $date . 'T' . $s->end_time   . ':00' : null;
+        $hide     = ProgramAccess::concealsMeetingLink(request()->user(), $s->course);
 
         return [
             'id'           => $s->id,
@@ -236,8 +248,9 @@ class StudentSessionController extends Controller
             'session_date' => $date,
             'start_time'   => $s->start_time,
             'end_time'     => $s->end_time,
-            'meeting_url'  => $s->meeting_url,
-            'meeting_link' => $s->meeting_url,
+            'meeting_url'  => $hide ? null : $s->meeting_url,
+            'meeting_link' => $hide ? null : $s->meeting_url,
+            'join_url'     => ProgramAccess::joinUrl(request()->user(), $s->course),
             'recording_url'=> $s->recording_url,
             'location'     => $s->location,
             'status'       => $s->status ?? 'scheduled',
@@ -251,6 +264,7 @@ class StudentSessionController extends Controller
     {
         $startsAt = $s->start_at?->toIso8601String();
         $endsAt   = $s->end_at?->toIso8601String();
+        $hide     = ProgramAccess::concealsMeetingLink(request()->user(), $s->course);
 
         return [
             'id'           => $s->id,
@@ -267,8 +281,9 @@ class StudentSessionController extends Controller
             'session_date' => $s->start_at?->toDateString(),
             'start_time'   => $s->start_at?->format('H:i'),
             'end_time'     => $s->end_at?->format('H:i'),
-            'meeting_url'  => $s->meeting_link,
-            'meeting_link' => $s->meeting_link,
+            'meeting_url'  => $hide ? null : $s->meeting_link,
+            'meeting_link' => $hide ? null : $s->meeting_link,
+            'join_url'     => ProgramAccess::joinUrl(request()->user(), $s->course),
             'recording_url'=> null,
             'location'     => $s->location,
             'status'       => $s->status ?? 'draft',

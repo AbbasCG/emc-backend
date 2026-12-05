@@ -49,6 +49,7 @@ class CourseResource extends JsonResource
             'location_type'         => $this->location_type ?? 'unknown',
             'location'              => $this->location,
             'meeting_link'          => $this->canSeeMeetingLink($request) ? $this->meeting_link : null,
+            'join_url'              => \App\Support\ProgramAccess::joinUrl($request->user(), $this->resource),
             'is_online'             => (bool) $this->is_online,
             'whatsapp_community_url' => $this->whatsapp_community_url,
 
@@ -134,6 +135,10 @@ class CourseResource extends JsonResource
     {
         $user = $request->user();
         if (! $user) {
+            return false;
+        }
+        // A one-session workshop's link is only handed out by POST /api/programs/{slug}/join (managers and its own instructor excepted)
+        if (\App\Support\ProgramAccess::concealsMeetingLink($user, $this->resource)) {
             return false;
         }
         // Admins and staff always see it
