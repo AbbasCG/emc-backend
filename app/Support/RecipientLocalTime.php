@@ -92,20 +92,19 @@ final class RecipientLocalTime
         return self::ZONE_LABELS[$zone] ?? $zone;
     }
 
-    /** A real IANA identifier, or null (empty, unknown, garbage). */
+    /** @var array<string, string>|null  lower-cased IANA id => canonical id (built once per process) */
+    private static ?array $zoneIndex = null;
+
+    /** A real IANA identifier, or null (empty, unknown, garbage). Case-insensitive; the answer is the canonical spelling. */
     public static function validZone(?string $zone): ?string
     {
         $zone = trim((string) $zone);
         if ($zone === '') {
             return null;
         }
-        foreach (DateTimeZone::listIdentifiers() as $id) {
-            if (strcasecmp($id, $zone) === 0) {
-                return $id;
-            }
-        }
+        self::$zoneIndex ??= array_combine(array_map('strtolower', DateTimeZone::listIdentifiers()), DateTimeZone::listIdentifiers());
 
-        return null;
+        return self::$zoneIndex[strtolower($zone)] ?? null;
     }
 
     /** «الأحد 29 مارس 2026» without the day name: «29 مارس 2026». Latin digits. */

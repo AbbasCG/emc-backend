@@ -27,8 +27,12 @@ use Illuminate\Support\Facades\Log;
  *       $wallClock = false  CourseContentController / InstructorCourseContentController: already a UTC instant, passed through.
  *
  * Rules
- *   - An occurrence is written only for a schedule that is COMPLETE and VALID. An invalid or empty one leaves the existing occurrence
- *     untouched (never half-written, never silently «fixed») and the sync returns null; ProgramScheduleValidator says why.
+ *   - An occurrence is written only for a schedule that is COMPLETE and VALID. An invalid or empty one is never half-written and never
+ *     silently «fixed»; ProgramScheduleValidator says why. What happens to the EXISTING occurrence depends on who asked:
+ *       · an unrelated save (the schedule fields were not part of it): the occurrence is left exactly as it was;
+ *       · a save that EDITED the schedule into an empty / invalid one: the occurrence is CANCELLED, so the share page, the join button
+ *         and the calendar files stop showing a time nobody holds any more (it is re-opened, with a new revision, when the schedule
+ *         is valid again).
  *   - `code` is generated once and never changes. `sequence` is max + 1 at creation and never renumbered.
  *   - `revision` (ICS SEQUENCE) goes up when the instants change, and when the meeting is cancelled or re-opened (a cancellation with
  *     the same SEQUENCE would be ignored by calendars).
@@ -82,9 +86,12 @@ class ProgramOccurrenceService
 
     /**
      * Keeps the single occurrence of a one-session program in step with the course record. Null when the program is not a one-session
-     * one, or its schedule is empty / invalid (the existing occurrence, if any, is left as it was).
+     * one, or its schedule is empty / invalid (see the class notes for what happens to an existing occurrence).
+     *
+     * @param  bool  $scheduleEdited  the save that triggered this changed the schedule fields: an empty / invalid result then cancels
+     *                                the stale occurrence instead of leaving its old time published
      */
-    public function syncFromCourse(Course $course): ?ProgramOccurrence
+    public function syncFromCourse(Course $course, bool $scheduleEdited = false): ?ProgramOccurrence
     {
         if (! CourseDisplay::isOneSession($course->program_type, $course->session_format)) {
             return null;
@@ -97,7 +104,13 @@ class ProgramOccurrenceService
 
         $slot = $this->planCourse($course);
         if (is_string($slot)) {
-            Log::info('program.occurrence.skipped', ['course_id' => $course->id, 'reason' => $slot]);
+            Log::info('program.occurrence.skipped', ['course_id' => $course->id, 'reason' => $slot, 'edited' => $scheduleEdited]);
+            if ($scheduleEdited) {
+                $stale = ProgramOccurrence::query()->where('course_id', $course->id)->whereNull('course_session_id')->whereNull('lms_session_id')->orderBy('sequence')->first();
+                if ($stale !== null) {
+                    $this->cancel($stale);
+                }
+            }
 
             return null;
         }
@@ -150,9 +163,10 @@ class ProgramOccurrenceService
 
         $slot = $this->planSession($session, $wallClock);
         if (is_string($slot)) {
-            Log::info('program.occurrence.skipped', ['course_id' => $course->id, 'course_session_id' => $session->id, 'reason' => $slot]);
+            Log::info('program.occurrence.skipped', ['course_id' => $course->id, 'course_session_id' => $session->id, 'reason' => $slot, 'edited' => $instantsWritten]);
 
-            return $existing;
+            // this save wrote the times and they are now empty / invalid: the old time must not stay published
+            return $instantsWritten && $existing !== null ? $this->cancel($existing) : $existing;
         }
 
         return $this->upsert(

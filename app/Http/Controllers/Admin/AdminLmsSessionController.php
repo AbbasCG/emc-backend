@@ -108,6 +108,8 @@ class AdminLmsSessionController extends Controller
 
         // the wall clock is Amsterdam's: a time that does not exist (clocks go forward) or happens twice (clocks go back) is refused
         $this->assertWallClockExists($date, ['start_time' => $validated['start_time'], 'end_time' => $validated['end_time'] ?? null]);
+        // a meeting of a program needs BOTH ends, or the whole program can never be confirmed (and nobody would be told why)
+        $this->assertCompletePair($validated['start_time'], $validated['end_time'] ?? null, ! empty($validated['course_id']));
 
         $session = CourseSession::query()->create([
             'course_id'     => $validated['course_id'] ?? null,
@@ -142,25 +144,36 @@ class AdminLmsSessionController extends Controller
             'status'        => ['sometimes', 'in:scheduled,live,completed,cancelled,published,draft'],
         ]);
 
-        // Merge session_date + start_time / end_time into start_at / end_at
-        if (isset($validated['session_date']) || isset($validated['start_time'])) {
-            $date  = $validated['session_date'] ?? $session->start_at?->toDateString();
-            // only the times this request writes are checked: a saved session is never rejected by an unrelated save
+        // Merge session_date + start_time / end_time into start_at / end_at. start_at and end_at are ALWAYS written together: a request that
+        // moves only the date or only one end is completed from the stored value of the other, so the pair is never left half-updated
+        // (an end on the old day, or an end before the new start).
+        $touchesSchedule = isset($validated['session_date']) || isset($validated['start_time']) || array_key_exists('end_time', $validated);
+        if ($touchesSchedule) {
+            $date      = $validated['session_date'] ?? $session->start_at?->toDateString();
+            $startTime = $validated['start_time'] ?? $session->start_at?->format('H:i');
+            $endTime   = array_key_exists('end_time', $validated) ? $validated['end_time'] : $session->end_at?->format('H:i');
+
+            // only the times this request writes are checked against the clock change: a saved session is never rejected by an unrelated save
             $this->assertWallClockExists($date, [
                 'start_time' => $validated['start_time'] ?? null,
                 'end_time'   => $validated['end_time'] ?? null,
             ]);
-            if (isset($validated['start_time'])) {
-                $validated['start_at'] = $date . ' ' . $validated['start_time'] . ':00';
+            $courseId = array_key_exists('course_id', $validated) ? $validated['course_id'] : $session->course_id;
+            $this->assertCompletePair($startTime, $endTime, ! empty($courseId));
+
+            if ($date !== null && $startTime !== null) {
+                $validated['start_at'] = $date . ' ' . $startTime . ':00';
             }
-            if (isset($validated['end_time'])) {
-                $validated['end_at'] = $date . ' ' . $validated['end_time'] . ':00';
+            if ($date !== null && $endTime !== null) {
+                $validated['end_at'] = $date . ' ' . $endTime . ':00';
+            } elseif (array_key_exists('end_time', $validated)) {
+                $validated['end_at'] = null;
             }
         }
 
         unset($validated['session_date'], $validated['start_time'], $validated['end_time']);
 
-        $instantsWritten = isset($validated['start_at']) || isset($validated['end_at']);
+        $instantsWritten = isset($validated['start_at']) || array_key_exists('end_at', $validated);
 
         $session->update($validated);
 
@@ -206,6 +219,26 @@ class AdminLmsSessionController extends Controller
             if ($problem !== null) {
                 throw ValidationException::withMessages([$field => [$problem]]);
             }
+        }
+    }
+
+    /**
+     * start and end of ONE meeting, read together: a program's meeting needs both, and the end is after the start (this screen stores
+     * a single day, so a meeting cannot cross midnight here).
+     *
+     * @throws ValidationException
+     */
+    private function assertCompletePair(?string $startTime, ?string $endTime, bool $belongsToProgram): void
+    {
+        if ($endTime === null || $endTime === '') {
+            if ($belongsToProgram && $startTime !== null) {
+                throw ValidationException::withMessages(['end_time' => ['وقت نهاية اللقاء مطلوب للقاءات الدورة؛ بدونه لا يمكن اعتماد جدول الدورة']]);
+            }
+
+            return;
+        }
+        if ($startTime !== null && $startTime !== '' && substr($endTime, 0, 5) <= substr($startTime, 0, 5)) {
+            throw ValidationException::withMessages(['end_time' => [substr($endTime, 0, 5) === substr($startTime, 0, 5) ? 'وقت الانتهاء يساوي وقت البداية' : 'وقت الانتهاء يجب أن يكون بعد وقت البداية (اللقاء في يوم واحد)']]);
         }
     }
 

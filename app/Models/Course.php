@@ -86,7 +86,7 @@ class Course extends Model
             if ($course->wasChanged(self::JOURNEY_FIELDS)) {
                 $occurrences = app(\App\Services\ProgramOccurrenceService::class);
                 if ($course->wasChanged(self::SCHEDULE_FIELDS)) {
-                    $occurrences->guard(fn () => $occurrences->syncFromCourse($course));
+                    $occurrences->guard(fn () => $occurrences->syncFromCourse($course, scheduleEdited: true));
                 }
                 \App\Services\ProgramLifecycle::dispatchCourseChanged($course, $course->journeyCause());
             }
@@ -105,6 +105,8 @@ class Course extends Model
             app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse((int) $course->id, 'course_deleted');
             $occurrences = app(\App\Services\ProgramOccurrenceService::class);
             $occurrences->guard(fn () => $occurrences->cancelForCourse($course));
+            // the confirmed state of a deleted program is cleared (silently: nobody is mailed about a deletion here)
+            \App\Services\ProgramLifecycle::dispatchCourseChanged($course, \App\Services\ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
         });
     }
 
