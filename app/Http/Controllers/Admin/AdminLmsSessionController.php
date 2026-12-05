@@ -7,6 +7,10 @@ use App\Http\Resources\CourseSessionResource;
 use App\Http\Resources\LmsSessionResource;
 use App\Models\CourseSession;
 use App\Models\LmsSession;
+use App\Services\ProgramLifecycle;
+use App\Services\ProgramOccurrenceService;
+use App\Support\AmsterdamWallClock;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
@@ -102,6 +106,9 @@ class AdminLmsSessionController extends Controller
         $startAt   = $date . ' ' . $validated['start_time'] . ':00';
         $endAt     = isset($validated['end_time']) ? $date . ' ' . $validated['end_time'] . ':00' : null;
 
+        // the wall clock is Amsterdam's: a time that does not exist (clocks go forward) or happens twice (clocks go back) is refused
+        $this->assertWallClockExists($date, ['start_time' => $validated['start_time'], 'end_time' => $validated['end_time'] ?? null]);
+
         $session = CourseSession::query()->create([
             'course_id'     => $validated['course_id'] ?? null,
             'title'         => $validated['title'],
@@ -112,6 +119,8 @@ class AdminLmsSessionController extends Controller
             'meeting_link'  => $validated['meeting_link'] ?? null,
             'status'        => $validated['status'] ?? 'scheduled',
         ]);
+
+        $this->syncJourney($session);
 
         return (new CourseSessionResource($session->load('course.instructor.user')))
             ->additional(['success' => true])
@@ -136,6 +145,11 @@ class AdminLmsSessionController extends Controller
         // Merge session_date + start_time / end_time into start_at / end_at
         if (isset($validated['session_date']) || isset($validated['start_time'])) {
             $date  = $validated['session_date'] ?? $session->start_at?->toDateString();
+            // only the times this request writes are checked: a saved session is never rejected by an unrelated save
+            $this->assertWallClockExists($date, [
+                'start_time' => $validated['start_time'] ?? null,
+                'end_time'   => $validated['end_time'] ?? null,
+            ]);
             if (isset($validated['start_time'])) {
                 $validated['start_at'] = $date . ' ' . $validated['start_time'] . ':00';
             }
@@ -146,7 +160,11 @@ class AdminLmsSessionController extends Controller
 
         unset($validated['session_date'], $validated['start_time'], $validated['end_time']);
 
+        $instantsWritten = isset($validated['start_at']) || isset($validated['end_at']);
+
         $session->update($validated);
+
+        $this->syncJourney($session->fresh(), $instantsWritten);
 
         return (new CourseSessionResource($session->fresh()->load('course.instructor.user')))
             ->additional(['success' => true])
@@ -157,6 +175,50 @@ class AdminLmsSessionController extends Controller
     {
         $session->delete();
 
+        // the meeting is cancelled (not erased: reports and sent mail keep their target) and the program journey hears about it
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->cancelForCourseSession($session));
+        if ($session->course_id && ($course = \App\Models\Course::find($session->course_id))) {
+            ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
+        }
+
         return response()->json(['success' => true, 'message' => 'Session deleted successfully']);
+    }
+
+    /**
+     * This screen stores a naive wall-clock «date time» as it is typed (pinned by AdminLmsSessionWallClockTest), so the program journey
+     * reads these rows as Amsterdam wall clock. A time that cannot be ONE instant there is refused on the field that carried it.
+     *
+     * @param  array<string, string|null>  $times  field => 'H:i'
+     *
+     * @throws ValidationException
+     */
+    private function assertWallClockExists(?string $date, array $times): void
+    {
+        if ($date === null || $date === '') {
+            return;
+        }
+        foreach ($times as $field => $time) {
+            if ($time === null || $time === '') {
+                continue;
+            }
+            $problem = AmsterdamWallClock::problem($date, $time);
+            if ($problem !== null) {
+                throw ValidationException::withMessages([$field => [$problem]]);
+            }
+        }
+    }
+
+    /** The program journey after a session was written here: its meeting (wall-clock convention) and the lifecycle. Never fails the save. */
+    private function syncJourney(?CourseSession $session, bool $instantsWritten = true): void
+    {
+        if ($session === null || ! $session->course_id) {
+            return;
+        }
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->syncFromCourseSession($session, wallClock: true, instantsWritten: $instantsWritten));
+        if ($course = \App\Models\Course::find($session->course_id)) {
+            ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
+        }
     }
 }

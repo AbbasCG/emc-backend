@@ -17,6 +17,11 @@ use App\Models\Lesson;
 use App\Services\ContentReorderService;
 use App\Services\CourseAssignmentBridgeService;
 use App\Services\NotificationService;
+use App\Services\ProgramLifecycle;
+use App\Services\ProgramOccurrenceService;
+use App\Exceptions\ScheduleTimeException;
+use App\Support\AmsterdamWallClock;
+use Illuminate\Validation\ValidationException;
 use App\Support\CourseContentStatus;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
@@ -227,6 +232,8 @@ class InstructorCourseContentController extends Controller
 
         $session = CourseSession::create($data);
 
+        $this->syncJourney($session, $course);
+
         // Notify enrolled students about the new session.
         NotificationService::sessionScheduled(
             courseId:     $course->id,
@@ -258,6 +265,8 @@ class InstructorCourseContentController extends Controller
 
         $fresh = $session->fresh();
 
+        $this->syncJourney($fresh, Course::find($session->course_id), instantsWritten: array_key_exists('start_at', $data) || array_key_exists('end_at', $data));
+
         // Notify enrolled students about the session update.
         $courseTitle = Course::where('id', $session->course_id)->value('title') ?? 'الدورة';
         NotificationService::sessionScheduled(
@@ -281,6 +290,13 @@ class InstructorCourseContentController extends Controller
         $this->enforceCourseScope($request, $session->course_id);
         $this->authoriseByCourse($request, $session->course_id);
         $session->delete();
+
+        // the meeting is cancelled (not erased) and the program journey hears about it
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->cancelForCourseSession($session));
+        if ($course = Course::find($session->course_id)) {
+            ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
+        }
 
         return response()->json(['success' => true, 'message' => 'تم الحذف بنجاح']);
     }
@@ -719,13 +735,13 @@ class InstructorCourseContentController extends Controller
         // represents Europe/Amsterdam local time. Carbon without a TZ hint would
         // treat it as UTC (wrong). Parsing with the Amsterdam context gives the
         // correct UTC value (e.g. Amsterdam 23:00 CEST → UTC 21:00).
-        $displayTz = 'Europe/Amsterdam';
+        // A wall-clock time that does not exist (clocks go forward) or happens twice (clocks go back) in Amsterdam is refused with 422.
         foreach (['start_at', 'end_at'] as $field) {
             if (!empty($data[$field])) {
                 try {
-                    $data[$field] = \Carbon\Carbon::parse($data[$field], $displayTz)
-                        ->utc()
-                        ->toDateTimeString();
+                    $data[$field] = AmsterdamWallClock::parseInput((string) $data[$field])->toDateTimeString();
+                } catch (ScheduleTimeException $e) {
+                    throw ValidationException::withMessages([$field => [$e->getMessage()]]);
                 } catch (\Throwable) {
                     // leave original value; database cast will handle it
                 }
@@ -733,6 +749,16 @@ class InstructorCourseContentController extends Controller
         }
 
         return $data;
+    }
+
+    /** The program journey after a session was written here (already UTC, so no wall-clock conversion): its meeting and the lifecycle. */
+    private function syncJourney(CourseSession $session, ?Course $course, bool $instantsWritten = true): void
+    {
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->syncFromCourseSession($session, wallClock: false, instantsWritten: $instantsWritten));
+        if ($course !== null) {
+            ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
+        }
     }
 
     private function validateMaterial(Request $request, bool $required = true): array

@@ -99,6 +99,10 @@ class UserResource extends JsonResource
             'country'                    => $this->country,
             'country_code'               => $this->country_code,
             'how_did_you_hear_about_us'  => $this->how_did_you_hear_about_us,
+            // The person's own IANA timezone (null = never chosen: program times fall back to the Netherlands and say so) and when they
+            // confirmed it. Self-only: it is the account holder's setting, not a field of a list row.
+            'timezone'                   => $this->when($isSelf, fn () => $this->timezone),
+            'timezone_confirmed_at'      => $this->when($isSelf, fn () => $this->timezone_confirmed_at),
             'profile_photo_url'          => $this->avatar_url,
             'avatar_url'                 => $this->avatar_url,
             'instructor_bio'             => $this->when(

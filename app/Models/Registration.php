@@ -32,6 +32,34 @@ class Registration extends Model
         'levels_purchased',
     ];
 
+    protected static function booted(): void
+    {
+        // The program journey: a participant whose registration BECOMES active (registered, or payment confirmed: a card webhook, a manual
+        // payment, an admin action...) gets their confirmation, once. Only a change of status counts (or a row created already active),
+        // so editing a name or a note on an active registration does nothing here.
+        static::saved(function (Registration $registration) {
+            if ($registration->wasChanged('status') && self::isJourneyActive($registration)) {
+                \App\Services\ProgramLifecycle::dispatchRegistrationActivated($registration);
+            }
+        });
+        // Eloquent reports no «changes» for an INSERT: a row created already active has its own hook.
+        static::created(function (Registration $registration) {
+            if (self::isJourneyActive($registration)) {
+                \App\Services\ProgramLifecycle::dispatchRegistrationActivated($registration);
+            }
+        });
+    }
+
+    private static function isJourneyActive(Registration $registration): bool
+    {
+        $status = $registration->status instanceof \BackedEnum ? $registration->status->value : (string) $registration->status;
+
+        return in_array($status, self::JOURNEY_ACTIVE_STATUSES, true);
+    }
+
+    /** Statuses a registration enters when the participant is really in: the one that sends the participant's confirmation. */
+    public const JOURNEY_ACTIVE_STATUSES = ['registered', 'payment_confirmed', 'Registered', 'Payment Confirmed'];
+
     public function course()
     {
         return $this->belongsTo(Course::class);

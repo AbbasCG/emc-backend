@@ -41,6 +41,32 @@ class Course extends Model
         return $this->capacity !== null && (int) $this->capacity > 0 ? max(0, (int) $this->capacity - $this->seatsTaken()) : null;
     }
 
+    /** Course columns whose change can confirm, change or cancel a program's schedule (see booted()). */
+    public const SCHEDULE_FIELDS = ['start_date', 'end_date', 'start_time', 'end_time', 'program_type', 'session_format'];
+
+    public const JOURNEY_FIELDS = ['status', 'instructor_id', 'finance_approval_status', 'start_date', 'end_date', 'start_time', 'end_time', 'program_type', 'session_format'];
+
+    /**
+     * The cause the program journey is told after a save (it picks the wording of the mail). Meant for the save that just ran: read from
+     * the changes of THAT save. A publish wins over a finance approval, then an instructor assignment, then a schedule change.
+     */
+    public function journeyCause(bool $created = false): string
+    {
+        $changed = fn (string $field): bool => $created ? filled($this->{$field}) : $this->wasChanged($field);
+
+        if ($changed('status') && $this->status === 'published') {
+            return \App\Services\ProgramLifecycle::CAUSE_PUBLISH;
+        }
+        if ($changed('finance_approval_status') && $this->finance_approval_status === 'approved') {
+            return \App\Services\ProgramLifecycle::CAUSE_FINANCE_APPROVAL;
+        }
+        if ($changed('instructor_id') && $this->instructor_id) {
+            return \App\Services\ProgramLifecycle::CAUSE_INSTRUCTOR;
+        }
+
+        return \App\Services\ProgramLifecycle::CAUSE_SCHEDULE_CHANGED;
+    }
+
     protected static function booted(): void
     {
         // «دعوة مدرب جديد»: an open invitation of this course must never be able to change its assignment later. Choosing an instructor
@@ -54,9 +80,31 @@ class Course extends Model
             if ($course->wasChanged('status') && $course->status !== 'draft') {
                 app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse((int) $course->id, 'not_draft');
             }
+
+            // The program journey: keep the schedule truth (program_occurrences) in step, then tell the lifecycle. Only the fields that
+            // can change who is told what are watched, so an unrelated save (a title, a description, a cover) does nothing here.
+            if ($course->wasChanged(self::JOURNEY_FIELDS)) {
+                $occurrences = app(\App\Services\ProgramOccurrenceService::class);
+                if ($course->wasChanged(self::SCHEDULE_FIELDS)) {
+                    $occurrences->guard(fn () => $occurrences->syncFromCourse($course));
+                }
+                \App\Services\ProgramLifecycle::dispatchCourseChanged($course, $course->journeyCause());
+            }
+        });
+        // Eloquent reports no «changes» for an INSERT (and `wasRecentlyCreated` stays true on the instance for its whole life), so a new
+        // program has its own hook: its schedule is synced, and it reaches the lifecycle only when it is created already published
+        // (a draft can confirm nothing).
+        static::created(function (Course $course) {
+            $occurrences = app(\App\Services\ProgramOccurrenceService::class);
+            $occurrences->guard(fn () => $occurrences->syncFromCourse($course));
+            if ($course->status === 'published') {
+                \App\Services\ProgramLifecycle::dispatchCourseChanged($course, $course->journeyCause(created: true));
+            }
         });
         static::deleted(function (Course $course) {
             app(\App\Services\InstructorInvitationService::class)->closeOpenForCourse((int) $course->id, 'course_deleted');
+            $occurrences = app(\App\Services\ProgramOccurrenceService::class);
+            $occurrences->guard(fn () => $occurrences->cancelForCourse($course));
         });
     }
 

@@ -123,6 +123,7 @@ class InstructorInvitationTest extends TestCase
         $this->app['auth']->forgetGuards();
         $data = array_merge([
             'token' => $token, 'name' => 'منى الخالدي', 'title' => 'خبيرة تسويق رقمي', 'bio' => 'عشر سنوات في التسويق الرقمي.',
+            'country_code' => 'SA', 'city' => 'الرياض', 'timezone' => 'Asia/Riyadh',
             'password' => 'Str0ng-Pass-9', 'password_confirmation' => 'Str0ng-Pass-9', 'terms_accepted' => '1', 'age_confirmed' => '1',
         ], $over);
         if ($image !== null) {
@@ -628,7 +629,7 @@ class InstructorInvitationTest extends TestCase
 
         $r = $this->inspect($token)->assertOk()->assertJsonPath('success', true)->assertJsonPath('state', 'valid')
             ->assertJsonPath('course_title', 'التسويق الرقمي')->assertJsonPath('email_masked', 'v***@example.test');
-        $r->assertJsonPath('required_fields', ['name', 'title', 'bio', 'password', 'password_confirmation', 'terms_accepted', 'age_confirmed'])->assertJsonPath('optional_fields', ['image']);
+        $r->assertJsonPath('required_fields', ['name', 'title', 'bio', 'country_code', 'city', 'timezone', 'password', 'password_confirmation', 'terms_accepted', 'age_confirmed'])->assertJsonPath('optional_fields', ['image']);
         $this->assertStringNotContainsString('visible.person', $r->getContent(), 'the full address is not shown');
 
         $this->inspect('0123456789')->assertOk()->assertJsonPath('success', false)->assertJsonPath('state', 'unavailable')
@@ -662,6 +663,11 @@ class InstructorInvitationTest extends TestCase
         $this->assertSame('خبيرة تسويق رقمي', $instructor->title);
         $this->assertSame('عشر سنوات في التسويق الرقمي.', $instructor->bio);
         $this->assertSame('منى الخالدي', $instructor->name);
+        // where they are: stored on the account, and the zone counts as confirmed (they chose it on the form)
+        $this->assertSame('SA', $user->country_code);
+        $this->assertSame('الرياض', $user->city);
+        $this->assertSame('Asia/Riyadh', $user->timezone);
+        $this->assertNotNull($user->timezone_confirmed_at);
 
         $course = $c->fresh();
         $this->assertSame($instructor->id, (int) $course->instructor_id, 'the course is linked');
@@ -738,6 +744,12 @@ class InstructorInvitationTest extends TestCase
         $this->accept($token, ['password_confirmation' => 'different-9'])->assertStatus(422)->assertJsonStructure(['errors' => ['password']]);
         $this->accept($token, [], UploadedFile::fake()->create('cv.pdf', 100, 'application/pdf'))->assertStatus(422)->assertJsonStructure(['errors' => ['image']]);
         $this->accept($token, [], UploadedFile::fake()->image('big.jpg')->size(4000))->assertStatus(422)->assertJsonStructure(['errors' => ['image']]);
+        $this->accept($token, ['country_code' => ''])->assertStatus(422)->assertJsonStructure(['errors' => ['country_code']]);
+        $this->accept($token, ['country_code' => 'SAU'])->assertStatus(422)->assertJsonStructure(['errors' => ['country_code']]);
+        $this->accept($token, ['country_code' => '12'])->assertStatus(422)->assertJsonStructure(['errors' => ['country_code']]);
+        $this->accept($token, ['city' => ''])->assertStatus(422)->assertJsonStructure(['errors' => ['city']]);
+        $this->accept($token, ['timezone' => ''])->assertStatus(422)->assertJsonStructure(['errors' => ['timezone']]);
+        $this->accept($token, ['timezone' => 'Mars/Olympus'])->assertStatus(422)->assertJsonStructure(['errors' => ['timezone']]);
         $this->accept('', [])->assertStatus(422);
 
         $this->assertSame(0, User::query()->where('email', 'v@example.test')->count());

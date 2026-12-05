@@ -19,6 +19,11 @@ use App\Models\CourseSession;
 use App\Models\Lesson;
 use App\Services\AuditLogService;
 use App\Services\CourseAssignmentBridgeService;
+use App\Services\ProgramLifecycle;
+use App\Services\ProgramOccurrenceService;
+use App\Exceptions\ScheduleTimeException;
+use App\Support\AmsterdamWallClock;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -143,6 +148,8 @@ class CourseContentController extends Controller
 
         $session = CourseSession::create($data);
 
+        $this->syncJourney($session, $course);
+
         AuditLogService::logModel('created', $session, null, null, ['course_id' => $course->id], $request);
 
         return response()->json([
@@ -163,6 +170,8 @@ class CourseContentController extends Controller
         $old = $courseSession->only(['title', 'description', 'status', 'start_at', 'end_at', 'location']);
         $courseSession->update($data);
 
+        $this->syncJourney($courseSession->fresh(), $course, instantsWritten: array_key_exists('start_at', $data) || array_key_exists('end_at', $data));
+
         AuditLogService::logModel('updated', $courseSession->fresh(), $old, null, null, $request);
 
         return response()->json([
@@ -178,6 +187,11 @@ class CourseContentController extends Controller
 
         AuditLogService::logModel('deleted', $courseSession, null, null, ['course_id' => $courseSession->course_id], $request);
         $courseSession->delete();
+
+        // the meeting is cancelled (not erased) and the program journey hears about it
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->cancelForCourseSession($courseSession));
+        ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
 
         return response()->json(['success' => true, 'message' => 'تم الحذف بنجاح']);
     }
@@ -443,9 +457,17 @@ class CourseContentController extends Controller
         }
         unset($data['meeting_url']);
 
-        $this->convertAmsterdamFieldsToUtc($data, ['start_at', 'end_at']);
+        $this->convertAmsterdamFieldsToUtc($data, ['start_at', 'end_at'], strict: true);
 
         return $data;
+    }
+
+    /** The program journey after a session was written here (already UTC, so no wall-clock conversion): its meeting and the lifecycle. */
+    private function syncJourney(CourseSession $session, Course $course, bool $instantsWritten = true): void
+    {
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->syncFromCourseSession($session, wallClock: false, instantsWritten: $instantsWritten));
+        ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_SCHEDULE_CHANGED);
     }
 
     /**
@@ -455,14 +477,17 @@ class CourseContentController extends Controller
      * treat it as UTC (wrong). Parsing with the Amsterdam context gives the
      * correct UTC value (e.g. Amsterdam 23:00 CEST → UTC 21:00).
      */
-    private function convertAmsterdamFieldsToUtc(array &$data, array $fields): void
+    private function convertAmsterdamFieldsToUtc(array &$data, array $fields, bool $strict = false): void
     {
         foreach ($fields as $field) {
             if (!empty($data[$field])) {
                 try {
-                    $data[$field] = \Carbon\Carbon::parse($data[$field], 'Europe/Amsterdam')
-                        ->utc()
-                        ->toDateTimeString();
+                    // $strict (session times): a wall-clock time that does not exist / happens twice in Amsterdam is refused with 422
+                    $data[$field] = $strict
+                        ? AmsterdamWallClock::parseInput((string) $data[$field])->toDateTimeString()
+                        : \Carbon\Carbon::parse($data[$field], 'Europe/Amsterdam')->utc()->toDateTimeString();
+                } catch (ScheduleTimeException $e) {
+                    throw ValidationException::withMessages([$field => [$e->getMessage()]]);
                 } catch (\Throwable) {
                     // leave original value; database cast will handle it
                 }

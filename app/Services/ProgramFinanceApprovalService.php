@@ -302,7 +302,15 @@ class ProgramFinanceApprovalService
     public function approve(Model $program, User $reviewer, ?string $note = null): ProgramFinanceApproval
     {
         try {
-            return $this->approveLocked($program, $reviewer, $note);
+            $approval = $this->approveLocked($program, $reviewer, $note);
+
+            // The program journey: finance approval alone never publishes, but it can be the LAST thing a published program was waiting
+            // for. (The Course model's own hook reports the same event; the journey is idempotent, this call makes it independent of it.)
+            if ($program instanceof \App\Models\Course) {
+                \App\Services\ProgramLifecycle::dispatchCourseChanged($program, \App\Services\ProgramLifecycle::CAUSE_FINANCE_APPROVAL);
+            }
+
+            return $approval;
         } catch (StaleFinanceApprovalException $e) {
             // Logged AFTER the transaction rolled back — inside it, the
             // rollback would erase the very record of the blocked attempt.
