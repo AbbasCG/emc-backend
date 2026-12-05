@@ -10,9 +10,11 @@ use App\Models\AttendanceLock;
 use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\LmsSession;
+use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Services\AttendanceSettingsService;
 use App\Services\AttendanceStatisticsService;
+use App\Services\ProgramAttendanceService;
 use App\Services\NotificationService;
 use App\Models\Workshop;
 use App\Support\AttendanceStatus;
@@ -58,6 +60,8 @@ class SessionAttendanceController extends Controller
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->query('status')))
             ->orderByDesc('session_date')
             ->get();
+
+        $this->prefetchWorkshopCourses($lmsRows);
 
         // A one-session workshop's attendance belongs to the programs team: its sessions are not listed for its own instructor.
         $workshopCourseIds = $this->restrictedWorkshopCourseIds(
@@ -264,6 +268,20 @@ class SessionAttendanceController extends Controller
 
         $classGroupId = $session->class_group_id;
 
+        // A meeting of the program journey has ONE attendance truth (program_attendances): the save goes through its service (approved
+        // sheet, legacy lock, registered-only rules) and, for a curriculum session, the service mirrors the legacy rows itself.
+        $occurrence = $this->journeyOccurrence($session);
+        if ($occurrence !== null) {
+            $isManager = ProgramAccess::canManage($user);
+            if (! $isManager && app(ProgramAttendanceService::class)->isApproved($occurrence)) {
+                return response()->json([
+                    'success' => false,
+                    'code'    => 'ATTENDANCE_SHEET_APPROVED',
+                    'message' => 'تم اعتماد كشف الحضور ولا يمكن تعديله إلا من فريق البرامج.',
+                ], 423);
+            }
+        }
+
         // Recovery gap closed: course enrollment alone isn't enough for a
         // class-scoped session — a student enrolled in the course but a
         // member of a DIFFERENT class group must not be markable for this
@@ -298,8 +316,20 @@ class SessionAttendanceController extends Controller
             }
         }
 
-        DB::transaction(function () use ($session, $validated, $sessionId, $courseSessionId, $classGroupId) {
-            foreach ($validated['rows'] as $row) {
+        if ($occurrence !== null) {
+            app(ProgramAttendanceService::class)->record(
+                $occurrence,
+                $user,
+                collect($validated['rows'])->map(fn (array $row) => ['user_id' => (int) $row['user_id'], 'status' => $row['status'], 'notes' => $row['notes'] ?? null, 'source' => 'sheet'])->all(),
+                ProgramAccess::canManage($user),
+            );
+        }
+
+        // a curriculum-session meeting was mirrored into `attendances` by the service above; every other session is written here
+        $legacyRows = $occurrence !== null && $occurrence->course_session_id !== null ? [] : $validated['rows'];
+
+        DB::transaction(function () use ($session, $legacyRows, $sessionId, $courseSessionId, $classGroupId) {
+            foreach ($legacyRows as $row) {
                 $match = ['user_id' => $row['user_id']];
 
                 if ($sessionId) {
@@ -489,12 +519,50 @@ class SessionAttendanceController extends Controller
         abort_if(! $ownedByInstructor, 403, 'You are not authorised to manage attendance for this session.');
     }
 
+    /** The program-journey meeting a legacy session stands for (curriculum session or live session), if one was created for it. */
+    private function journeyOccurrence($session): ?ProgramOccurrence
+    {
+        if (! ($session instanceof CourseSession || $session instanceof LmsSession)) {
+            return null;
+        }
+
+        return ProgramOccurrence::query()
+            ->when($session instanceof CourseSession, fn ($q) => $q->where('course_session_id', $session->id))
+            ->when($session instanceof LmsSession, fn ($q) => $q->where('lms_session_id', $session->id))
+            ->first();
+    }
+
     /** The course a live session belongs to: its own, or (legacy workshop sessions) its workshop's. */
     private function courseIdOfLmsSession(LmsSession $session): ?int
     {
-        $courseId = $session->course_id ?: ($session->workshop_id ? Workshop::query()->whereKey($session->workshop_id)->value('course_id') : null);
+        if ($session->course_id) {
+            return (int) $session->course_id;
+        }
+        if (! $session->workshop_id) {
+            return null;
+        }
+
+        $courseId = array_key_exists($session->workshop_id, $this->workshopCourseMap)
+            ? $this->workshopCourseMap[$session->workshop_id]
+            : ($this->workshopCourseMap[$session->workshop_id] = Workshop::query()->whereKey($session->workshop_id)->value('course_id'));
 
         return $courseId ? (int) $courseId : null;
+    }
+
+    /** workshop id => course id, filled once per list so deciding the course of N sessions costs one query, not N */
+    private array $workshopCourseMap = [];
+
+    private function prefetchWorkshopCourses($lmsRows): void
+    {
+        $ids = $lmsRows->filter(fn (LmsSession $s) => ! $s->course_id && $s->workshop_id)->pluck('workshop_id')->unique()->values()->all();
+        if ($ids === []) {
+            return;
+        }
+
+        $found = Workshop::query()->whereIn('id', $ids)->pluck('course_id', 'id')->all();
+        foreach ($ids as $id) {
+            $this->workshopCourseMap[(int) $id] = $found[$id] ?? null;
+        }
     }
 
     /**

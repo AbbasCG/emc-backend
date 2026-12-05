@@ -411,9 +411,10 @@ class ProgramAttendanceTest extends TestCase
         [$teacher] = $this->instructor($mine);
 
         Sanctum::actingAs($teacher);
-        $this->getJson($this->url('instructor', $mine, $foreign))->assertNotFound();
-        $this->saveRows('instructor', $mine, $foreign, [['user_id' => $student->id, 'status' => 'present']])->assertNotFound();
-        $this->postJson($this->url('instructor', $mine, $foreign, 'attendance/approve'))->assertNotFound();
+        // the policy answers first: a caller who may not touch that meeting gets the same 403 whatever course the URL names
+        $this->getJson($this->url('instructor', $mine, $foreign))->assertForbidden();
+        $this->saveRows('instructor', $mine, $foreign, [['user_id' => $student->id, 'status' => 'present']])->assertForbidden();
+        $this->postJson($this->url('instructor', $mine, $foreign, 'attendance/approve'))->assertForbidden();
         // and the other program in the URL is simply not his
         $this->getJson($this->url('instructor', $foreignCourse, $foreign))->assertForbidden();
 

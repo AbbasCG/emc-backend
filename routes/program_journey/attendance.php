@@ -15,7 +15,7 @@ Route::middleware(['auth:sanctum', 'role.or.permission:manage_programs,'.implode
     ->where(['course' => '[0-9]+', 'occurrence' => '[0-9]+'])
     ->group(function () {
         Route::get('attendance',          [ProgramAttendanceController::class, 'show']);
-        Route::put('attendance',          [ProgramAttendanceController::class, 'update']);
+        Route::put('attendance',          [ProgramAttendanceController::class, 'update'])->middleware('throttle:60,1');
         Route::post('attendance/approve', [ProgramAttendanceController::class, 'approve'])->middleware('throttle:30,1');
     });
 
@@ -25,10 +25,9 @@ Route::middleware(['auth:sanctum'])
     ->where(['course' => '[0-9]+', 'occurrence' => '[0-9]+'])
     ->group(function () {
         Route::get('attendance',          [ProgramAttendanceController::class, 'show']);
-        Route::put('attendance',          [ProgramAttendanceController::class, 'update']);
+        Route::put('attendance',          [ProgramAttendanceController::class, 'update'])->middleware('throttle:60,1');
         Route::post('attendance/approve', [ProgramAttendanceController::class, 'approve'])->middleware('throttle:30,1');
     });
-
 
 // The meetings picker of the instructor page (a course the caller teaches; a workshop is refused with WORKSHOP_ATTENDANCE_RESTRICTED).
 Route::middleware(['auth:sanctum'])

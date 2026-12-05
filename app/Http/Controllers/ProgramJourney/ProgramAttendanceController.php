@@ -42,7 +42,7 @@ class ProgramAttendanceController extends Controller
             throw new ProgramJourneyException(ProgramOccurrencePolicy::FORBIDDEN, 'غير مصرّح لك بحضور هذه الدورة.', 403);
         }
         if (ProgramAccess::isOneSession($course)) {
-            throw new ProgramJourneyException(ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED, ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED_AR, 403);
+            throw new ProgramJourneyException(ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED, ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED_AR, 403, ['attendance_restricted' => true]);
         }
 
         $stats = $this->attendance->statsForCourse($course);
@@ -59,6 +59,8 @@ class ProgramAttendanceController extends Controller
 
         return response()->json([
             'course'          => ['id' => $course->id, 'title' => $course->title],
+            // false here by construction (a one-session workshop is refused above with attendance_restricted = true): the UI mirrors the rule
+            'attendance_restricted' => false,
             'occurrences'     => $occurrences,
             'unique_attended' => $stats['unique_attended'],
         ]);
@@ -76,7 +78,7 @@ class ProgramAttendanceController extends Controller
         $this->authorizeFor($request, 'recordAttendance', $course, $occurrence);
 
         $validated = $request->validate([
-            'rows'           => ['required', 'array', 'min:1', 'max:1000'],
+            'rows'           => ['required', 'array', 'min:1', 'max:'.ProgramAttendanceService::MAX_ROWS],
             'rows.*.user_id' => ['required', 'integer', 'min:1'],
             'rows.*.status'  => ['required', 'string', 'in:'.implode(',', ProgramAttendance::STATUSES)],
             'rows.*.source'  => ['nullable', 'string', 'in:'.ProgramAttendance::SOURCE_SHEET.','.ProgramAttendance::SOURCE_DIRECT],
@@ -92,7 +94,7 @@ class ProgramAttendanceController extends Controller
     {
         $this->authorizeFor($request, 'approveAttendance', $course, $occurrence);
 
-        $this->attendance->approve($occurrence, $request->user());
+        $this->attendance->approve($occurrence, $request->user(), ProgramAccess::canManage($request->user()));
 
         return response()->json($this->attendance->roster($occurrence->refresh()));
     }
@@ -100,21 +102,22 @@ class ProgramAttendanceController extends Controller
     /** @throws ProgramJourneyException */
     private function authorizeFor(Request $request, string $ability, Course $course, ProgramOccurrence $occurrence): void
     {
+        // who you are is decided BEFORE whether the URL is coherent: a caller who may not touch this meeting gets the same 403
+        // whether or not the course in the URL matches it (no probing of which meeting belongs to which program)
+        $response = Gate::forUser($request->user())->inspect($ability, $occurrence);
+        if (! $response->allowed()) {
+            $code = is_string($response->code()) ? $response->code() : ProgramOccurrencePolicy::FORBIDDEN;
+
+            throw new ProgramJourneyException(
+                $code,
+                $response->message() ?: 'غير مصرّح لك بهذا الإجراء.',
+                $code === ProgramOccurrencePolicy::SHEET_APPROVED ? 423 : 403,
+                $code === ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED ? ['attendance_restricted' => true] : [],
+            );
+        }
+
         if ((int) $occurrence->course_id !== (int) $course->id) {
             abort(404);
         }
-
-        $response = Gate::forUser($request->user())->inspect($ability, $occurrence);
-        if ($response->allowed()) {
-            return;
-        }
-
-        $code = is_string($response->code()) ? $response->code() : ProgramOccurrencePolicy::FORBIDDEN;
-
-        throw new ProgramJourneyException(
-            $code,
-            $response->message() ?: 'غير مصرّح لك بهذا الإجراء.',
-            $code === ProgramOccurrencePolicy::SHEET_APPROVED ? 423 : 403,
-        );
     }
 }
