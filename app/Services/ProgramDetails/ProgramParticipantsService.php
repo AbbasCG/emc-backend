@@ -37,7 +37,7 @@ final class ProgramParticipantsService
      * The registration's user, or the account whose email equals the registration's (a guest who later opened an account): the same
      * identity rule the join check uses (user_id or email).
      */
-    private const EFFECTIVE_USER_SQL = 'COALESCE(registrations.user_id, (SELECT u.id FROM users u WHERE u.deleted_at IS NULL AND LOWER(u.email) = LOWER(registrations.email) LIMIT 1))';
+    private const EFFECTIVE_USER_SQL = 'COALESCE(registrations.user_id, (SELECT u.id FROM users u WHERE u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL AND LOWER(u.email) = LOWER(registrations.email) LIMIT 1))';
 
     public function __construct(private readonly ProgramAttendanceReader $attendance) {}
 

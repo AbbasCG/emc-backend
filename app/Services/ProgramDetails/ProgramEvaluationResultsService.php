@@ -19,6 +19,9 @@ final class ProgramEvaluationResultsService
     /** Newest comments returned in one response (the total is reported beside it). */
     public const COMMENTS_LIMIT = 500;
 
+    /** Free-text comments are shown only from this many responses on: with fewer, a comment (and its day) points at one person. */
+    public const MIN_RESPONSES_FOR_COMMENTS = 3;
+
     /** @return array<string, mixed> */
     public function results(Course $course): array
     {
@@ -96,12 +99,14 @@ final class ProgramEvaluationResultsService
         }
 
         usort($comments, fn (array $a, array $b) => $b['submitted_at'] <=> $a['submitted_at']);
-        $commentsTotal = count($comments);
-        $comments = array_map(fn (array $c) => [
+        $commentsTotal  = count($comments);
+        $commentsHidden = $commentsTotal > 0 && $answered < self::MIN_RESPONSES_FOR_COMMENTS;
+        // anonymity: nothing below the threshold, and the instant is rounded to its DAY so a comment cannot be tied to a mail or a click
+        $comments = $commentsHidden ? [] : array_map(fn (array $c) => [
             'key'          => $c['key'],
             'label_ar'     => $c['label_ar'],
             'text'         => $c['text'],
-            'submitted_at' => $c['submitted_at']?->clone()->utc()->toIso8601ZuluString(),
+            'submitted_at' => $c['submitted_at']?->clone()->utc()->startOfDay()->toIso8601ZuluString(),
         ], array_slice($comments, 0, self::COMMENTS_LIMIT));
 
         $perQuestion = [];
@@ -118,6 +123,8 @@ final class ProgramEvaluationResultsService
             'per_question'     => $perQuestion,
             'comments'         => $comments,
             'comments_total'   => $commentsTotal,
+            'comments_hidden'  => $commentsHidden,
+            'comments_min_responses' => self::MIN_RESPONSES_FOR_COMMENTS,
             // nobody is left who can still answer: every invitation is answered or has expired
             'completed'        => $invited > 0 && $open === 0,
         ];

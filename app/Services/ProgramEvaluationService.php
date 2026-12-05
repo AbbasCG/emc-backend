@@ -77,7 +77,7 @@ class ProgramEvaluationService
         $occurrences = ProgramOccurrence::query()
             ->where('course_id', $course->id)
             ->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)
-            ->get(['id', 'ends_at']);
+            ->get(['id', 'ends_at', 'course_session_id', 'lms_session_id']);
 
         if ($occurrences->isEmpty()) {
             return $this->verdict(false, 'no_meetings');
@@ -88,15 +88,53 @@ class ProgramEvaluationService
             return $this->verdict(false, 'not_ended', $lastEnd);
         }
 
-        $approved = ProgramAttendanceSheet::query()
+        $approvedIds = ProgramAttendanceSheet::query()
             ->whereIn('occurrence_id', $occurrences->pluck('id'))
             ->where('status', ProgramAttendanceSheet::APPROVED)
-            ->count();
-        if ($approved < $occurrences->count()) {
+            ->pluck('occurrence_id')->map(fn ($id) => (int) $id)->all();
+
+        // rollout: a meeting whose attendance was saved (and so locked) on the LEGACY instructor screen before the sheets existed counts as approved
+        $legacyLocked = $this->legacyLockedOccurrenceIds($occurrences->reject(fn (ProgramOccurrence $o) => in_array((int) $o->id, $approvedIds, true)));
+
+        if (count($approvedIds) + count($legacyLocked) < $occurrences->count()) {
             return $this->verdict(false, 'sheets_pending', $lastEnd);
         }
 
         return $this->verdict(true, null, $lastEnd);
+    }
+
+    /**
+     * Of these meetings, the ids whose legacy session (curriculum or live) holds an attendance lock.
+     *
+     * @param  \Illuminate\Support\Collection<int, ProgramOccurrence>  $occurrences
+     * @return list<int>
+     */
+    private function legacyLockedOccurrenceIds($occurrences): array
+    {
+        if ($occurrences->isEmpty()) {
+            return [];
+        }
+
+        $byCourseSession = $occurrences->filter(fn (ProgramOccurrence $o) => $o->course_session_id !== null)->mapWithKeys(fn (ProgramOccurrence $o) => [(int) $o->course_session_id => (int) $o->id]);
+        $byLmsSession    = $occurrences->filter(fn (ProgramOccurrence $o) => $o->lms_session_id !== null)->mapWithKeys(fn (ProgramOccurrence $o) => [(int) $o->lms_session_id => (int) $o->id]);
+
+        $locks = \App\Models\AttendanceLock::query()
+            ->where(function ($q) use ($byCourseSession, $byLmsSession) {
+                $q->whereIn('course_session_id', $byCourseSession->keys()->all())->orWhereIn('session_id', $byLmsSession->keys()->all());
+            })
+            ->get(['course_session_id', 'session_id']);
+
+        $ids = [];
+        foreach ($locks as $lock) {
+            if ($lock->course_session_id !== null && $byCourseSession->has((int) $lock->course_session_id)) {
+                $ids[] = $byCourseSession[(int) $lock->course_session_id];
+            }
+            if ($lock->session_id !== null && $byLmsSession->has((int) $lock->session_id)) {
+                $ids[] = $byLmsSession[(int) $lock->session_id];
+            }
+        }
+
+        return array_values(array_unique($ids));
     }
 
     /**
@@ -118,6 +156,21 @@ class ProgramEvaluationService
             })
             ->distinct()
             ->pluck('user_id');
+
+        // meetings that finished before the sheets existed still hold their attendance in the legacy table
+        $legacy = ProgramOccurrence::query()
+            ->where('course_id', $course->id)
+            ->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)
+            ->whereNotNull('course_session_id')
+            ->whereNotIn('id', ProgramAttendance::query()->select('occurrence_id'))
+            ->pluck('course_session_id');
+        if ($legacy->isNotEmpty()) {
+            $already = ProgramEvaluationInvitation::query()->where('course_id', $course->id)->pluck('user_id');
+            $ids = $ids->merge(
+                \App\Models\Attendance::query()->whereIn('course_session_id', $legacy)->whereIn('status', ProgramAttendance::ATTENDED)
+                    ->whereNotIn('user_id', $already)->distinct()->pluck('user_id'),
+            )->unique()->values();
+        }
 
         return User::query()->whereIn('id', $ids)->orderBy('id')->get();
     }

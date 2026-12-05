@@ -65,6 +65,11 @@ class ProgramMailBuilder
     {
         $location = trim((string) $course->location);
 
+        // a web address is never a venue (it is how an online meeting link ends up in the «location» column)
+        if (preg_match('#^\s*https?://#i', $location) === 1) {
+            return null;
+        }
+
         return $location !== '' && in_array(self::mode($course), ['offline', 'hybrid'], true) ? $location : null;
     }
 
@@ -73,6 +78,9 @@ class ProgramMailBuilder
     {
         return self::kind($course) === 'workshop' ? ProgramLinks::programUrl($course) : ProgramLinks::sessionUrl($course, $occurrence);
     }
+
+    /** @var \WeakMap<Course, array{0: int|null, 1: ?string}>|null  the instructor's name per Course OBJECT: one lookup per fan-out, not per mail */
+    private static ?\WeakMap $instructorNames = null;
 
     public static function instructorName(Course $course): ?string
     {
@@ -84,10 +92,19 @@ class ProgramMailBuilder
         if (! $course->instructor_id) {
             return null;
         }
+
+        self::$instructorNames ??= new \WeakMap();
+        $cached = self::$instructorNames[$course] ?? null;
+        if ($cached !== null && $cached[0] === (int) $course->instructor_id) {
+            return $cached[1];
+        }
+
         $instructor = Instructor::query()->with('user:id,name')->find($course->instructor_id);
         $name = trim((string) ($instructor?->name ?: $instructor?->user?->name));
+        $name = $name !== '' ? $name : null;
+        self::$instructorNames[$course] = [(int) $course->instructor_id, $name];
 
-        return $name !== '' ? $name : null;
+        return $name;
     }
 
     // ── subjects ─────────────────────────────────────────────────────────────

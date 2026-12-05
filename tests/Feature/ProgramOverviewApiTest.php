@@ -600,23 +600,41 @@ class ProgramOverviewApiTest extends TestCase
         $this->assertSame(2, $q['what_did_you_like']['answered']);
         $this->assertSame(1, $q['additional_notes']['answered']);     // the empty note is not counted
 
-        // newest first, an empty answer is dropped, and nothing identifies the author
-        $comments = $res->json('comments');
+        // anonymity: with fewer than 3 responses no free text is shown at all (it would point at one person); the count is still reported
         $this->assertSame(5, $res->json('comments_total'));
-        $this->assertCount(5, $comments);
-        $this->assertSame('2026-07-26T09:00:00Z', $comments[0]['submitted_at']);
-        $this->assertSame('2026-07-25T09:00:00Z', $comments[array_key_last($comments)]['submitted_at']);
-        foreach ($comments as $c) {
-            $this->assertSame(['key', 'label_ar', 'text', 'submitted_at'], array_keys($c));
-        }
-        $this->assertContains('جودة الصوت', array_column($comments, 'text'));
-        $this->assertNotContains('', array_column($comments, 'text'));
+        $this->assertTrue($res->json('comments_hidden'));
+        $this->assertSame([], $res->json('comments'));
 
         $body = $res->getContent();
         foreach (['u1@example.test', 'u2@example.test', 'u4@example.test', 'Name-u1', 'Name-u2', 'Name-u4', 'user_id', 'invitation_id', 'token'] as $pii) {
             $this->assertStringNotContainsString($pii, $body);
         }
         $this->noMeetingLink($body);
+    }
+
+    public function test_comments_appear_from_three_responses_and_carry_only_the_day(): void
+    {
+        $d = $this->seededWorkshop();
+        $course = $d['course'];
+        $this->invitation($course, $d['u']['u1'], $this->answers(), submittedAt: '2026-07-25 09:13:44');
+        $this->invitation($course, $d['u']['u2'], $this->answers(['what_can_be_improved' => 'جودة الصوت', 'additional_notes' => '']), submittedAt: '2026-07-26 21:40:10');
+        $this->invitation($course, $d['u']['u3'], $this->answers(), submittedAt: '2026-07-26 22:05:00');
+
+        Sanctum::actingAs($d['manager']);
+        $res = $this->getJson("/api/admin/programs/{$course->id}/evaluations")->assertOk();
+
+        $this->assertFalse($res->json('comments_hidden'));
+        $comments = $res->json('comments');
+        $this->assertSame(8, $res->json('comments_total'));   // 3 x (liked + improved) + 2 notes
+        $this->assertCount(8, $comments);
+        $this->assertSame('2026-07-26T00:00:00Z', $comments[0]['submitted_at']);
+        $this->assertSame('2026-07-25T00:00:00Z', $comments[array_key_last($comments)]['submitted_at']);
+        foreach ($comments as $c) {
+            $this->assertSame(['key', 'label_ar', 'text', 'submitted_at'], array_keys($c));
+            $this->assertStringEndsWith('T00:00:00Z', $c['submitted_at']);
+        }
+        $this->assertContains('جودة الصوت', array_column($comments, 'text'));
+        $this->assertNotContains('', array_column($comments, 'text'));
     }
 
     public function test_each_invitation_is_read_with_its_own_questions_even_after_the_questions_changed(): void
@@ -750,7 +768,7 @@ class ProgramOverviewApiTest extends TestCase
         $this->assertSame('failed', $rows[$failed->id]['status']);
         $this->assertSame('فشل الإرسال', $rows[$failed->id]['status_label_ar']);
         $this->assertStringContainsString('تعذّر إرسال الرسالة', $rows[$failed->id]['error']);
-        $this->assertSame('Connection refused by smtp.example.test', $rows[$failed->id]['error_detail']);
+        $this->assertSame('Connection refused by […]', $rows[$failed->id]['error_detail']);   // a non-super role never reads the host
         $this->assertSame('تحديث موعد البرنامج', $rows[$failed->id]['type_label_ar']);
         $this->assertSame('2026-07-24T18:00:00Z', $rows[$failed->id]['schedule_snapshot']['previous'][0]['starts_at_utc']);
         $this->assertSame('2026-07-24T20:00:00+02:00', $rows[$failed->id]['schedule_snapshot']['previous'][0]['starts_at_nl']);
