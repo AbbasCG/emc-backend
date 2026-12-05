@@ -124,6 +124,19 @@ class PageAccessCatalogTest extends TestCase
         $this->assertNull(PageAccessCatalog::find('does.not.exist'));
     }
 
+    public function test_the_program_details_page_belongs_to_the_programs_capability(): void
+    {
+        // The details page of ONE program (overview, participants, attendance, evaluations, mail log) is gated by the same capability as
+        // the programs list, never by a capability of its own, and no other capability may claim it.
+        $entry = PageAccessCatalog::findByRoute('/dashboard/admin/programs/:courseId');
+
+        $this->assertNotNull($entry);
+        $this->assertSame('lms.programs', $entry->key);
+        $this->assertContains('/dashboard/admin/programs/:courseId', PageAccessCatalog::find('lms.programs')->routePatterns);
+        // the course CONTENT page keeps its own mount and does not clash with it
+        $this->assertNotContains('/dashboard/super-admin/crud/programs/:courseId', PageAccessCatalog::find('lms.programs')->routePatterns);
+    }
+
     public function test_find_by_route_resolves_an_alternate_mount_point_to_its_capability(): void
     {
         // /dashboard/admin/finance/payments is an alternate mount point of the

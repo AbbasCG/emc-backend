@@ -245,6 +245,8 @@ final class PageAccessCatalog
             ]],
             ['lms.programs', '/dashboard/admin/programs', 'البرامج', $C::Lms, $R::SafeDelegatable, true, P::MANAGE_PROGRAMS, true, [
                 '/dashboard/super-admin/crud/programs', '/dashboard/executive/programs', '/dashboard/department/programs',
+                // the details page of ONE program (overview, participants, attendance, evaluations, mail log)
+                '/dashboard/admin/programs/:courseId',
             ]],
             ['lms.learning_paths', '/dashboard/super-admin/crud/learning-paths', 'المسارات التعليمية', $C::Lms, $R::SafeDelegatable, true, P::MANAGE_TRACKS, true, [
                 '/dashboard/tech-admin/learning-paths', '/dashboard/programs-manager/learning-paths',
