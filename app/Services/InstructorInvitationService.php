@@ -13,6 +13,7 @@ use App\Models\NotificationLog;
 use App\Models\Registration;
 use App\Models\User;
 use App\Enums\RegistrationStatus;
+use App\Support\InstructorInvitationMailData;
 use App\Support\Permissions;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\UploadedFile;
@@ -1071,13 +1072,16 @@ final class InstructorInvitationService
             return 'failed';
         }
 
+        // what the message says about the program (kind, cover, excerpt, schedule) is built in one place, shared with the preview command
+        $program = InstructorInvitationMailData::fromCourse($course);
+
         $logId = EmailService::dispatch(
             self::MAIL_TYPE,
             $inv->email,
             '',
             null,
-            new InstructorCourseInvitationMail((string) $course->title, self::inviteUrl($token), $this->expiresText($this->validityHours($inv))),
-            InstructorCourseInvitationMail::subjectFor((string) $course->title),
+            new InstructorCourseInvitationMail((string) $course->title, self::inviteUrl($token), $this->expiresText($this->validityHours($inv)), null, null, $program),
+            InstructorCourseInvitationMail::subjectFor((string) $course->title, (string) $program['kind_label']),
             // the log keeps who and what, never the link
             ['invitation_id' => $invitationId, 'course_id' => $course->id],
             ['triggered_by_user_id' => $actorId, 'related_course_id' => $course->id],

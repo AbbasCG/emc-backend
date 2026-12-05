@@ -31,6 +31,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\Concerns\GrantsTicketReviewPermissions;
@@ -178,7 +179,7 @@ class InstructorInvitationTest extends TestCase
         $this->assertStringContainsString('72 ساعة', $html);
         $this->assertStringContainsString('dir="rtl"', $html);
         $this->assertStringNotContainsString('كلمة المرور المؤقتة', $html);
-        $this->assertStringContainsString('دعوة لإكمال ملفك التدريبي في EMC — التسويق الرقمي', $job->mailable->envelope()->subject);
+        $this->assertStringContainsString('دعوة من مركز EMC لتقديم دورة «التسويق الرقمي»', $job->mailable->envelope()->subject);
 
         // the response never carries the token or the link
         $this->assertStringNotContainsString($this->tokenInLastMail(), $r->getContent());
@@ -198,10 +199,8 @@ class InstructorInvitationTest extends TestCase
     {
         $this->invite($this->draft())->assertCreated();
         $job = Queue::pushed(SendLoggedEmailJob::class)->first();
-        $text = view('emails.instructor-course-invitation-text', [
-            'courseTitle' => 'التسويق الرقمي', 'inviteUrl' => 'https://app.test/instructor-invitation#t=abc', 'expiresText' => '72 ساعة (3 أيام)',
-            'supportEmail' => 'support@example.test', 'supportName' => 'EMC Support',
-        ])->render();
+        $mail = new \App\Mail\InstructorCourseInvitationMail('التسويق الرقمي', 'https://app.test/instructor-invitation#t=abc', '72 ساعة (3 أيام)', 'support@example.test', 'EMC Support');
+        $text = view($mail->content()->text, $mail->viewData() + ['courseTitle' => 'التسويق الرقمي', 'inviteUrl' => 'https://app.test/instructor-invitation#t=abc', 'expiresText' => '72 ساعة (3 أيام)'])->render();
 
         $this->assertStringContainsString('التسويق الرقمي', $text);
         $this->assertStringContainsString('https://app.test/instructor-invitation#t=abc', $text);
@@ -1586,7 +1585,7 @@ class InstructorInvitationTest extends TestCase
 
         $this->assertStringContainsString('<meta name="viewport"', $html);
         $this->assertStringContainsString('@media', $html);
-        $this->assertStringContainsString('إكمال ملف المدرب', $html);
+        $this->assertStringContainsString('فتح الدعوة وإكمال الملف التدريبي', $html);
         $this->assertStringContainsString('support@example.test', $html);
         $this->assertStringContainsString('72 ساعة (3 أيام)', $html);
     }
@@ -1601,5 +1600,265 @@ class InstructorInvitationTest extends TestCase
 
         $this->assertStringContainsString('mailto:help@emc.test', $html);
         $this->assertStringContainsString('EMC Help', $html);
+    }
+
+    // ═══ 8. The redesigned invitation message: kind, cover, schedule card, text alternative ═══════════════
+
+    /** Invite on a draft with the given program fields and return [rendered html, text part, subject]. */
+    private function sentFor(array $courseFields): array
+    {
+        static $n = 0;
+        $c = $this->draft($courseFields);
+        $this->invite($c, 'trainer'.(++$n).'@example.test')->assertCreated();
+        $mail = Queue::pushed(SendLoggedEmailJob::class)->last()->mailable;
+        $text = view($mail->content()->text, $mail->viewData() + [
+            'courseTitle' => $mail->courseTitle, 'inviteUrl' => $mail->inviteUrl, 'expiresText' => $mail->expiresText,
+        ])->render();
+
+        return [$mail->render(), $text, $mail->envelope()->subject, $c];
+    }
+
+    public function test_the_subject_and_title_follow_the_kind_of_program(): void
+    {
+        $cases = [
+            ['one_session', 'ورشة'], ['workshop', 'ورشة'], ['course', 'دورة'], ['full_program', 'برنامج'], [null, 'دورة'], ['something_new', 'دورة'],
+        ];
+        foreach ($cases as $i => [$type, $label]) {
+            $title = 'برنامج رقم '.$i;
+            [$html, $text, $subject] = $this->sentFor(['title' => $title, 'program_type' => $type]);
+
+            $this->assertSame("دعوة من مركز EMC لتقديم {$label} «{$title}»", $subject, (string) $type);
+            $this->assertStringContainsString("دعوة لتقديم {$label} «{$title}»", $html, (string) $type);
+            $this->assertStringContainsString("دعوة لتقديم {$label} «{$title}»", $text, (string) $type);
+            $this->assertStringContainsString('فريق البرامج في مركز EMC', $html);
+        }
+
+        // the workshop is also recognised by its session format alone (the form's «ورشة / لقاء واحد»)
+        [, , $subject] = $this->sentFor(['title' => 'لقاء واحد', 'program_type' => null, 'session_format' => 'workshop_single_session']);
+        $this->assertSame('دعوة من مركز EMC لتقديم ورشة «لقاء واحد»', $subject);
+    }
+
+    public function test_the_header_carries_the_official_logo_with_an_alt_and_the_centre_name_as_text(): void
+    {
+        config(['app.frontend_url' => 'https://app.emc.test']);
+        [$html] = $this->sentFor(['title' => 'ورشة الشعار', 'program_type' => 'one_session']);
+
+        $this->assertStringContainsString('src="https://app.emc.test/brand/logos/logo_full_white.png"', $html);
+        $this->assertStringContainsString('alt="مركز EMC"', $html);
+        $this->assertStringContainsString('bgcolor="#22334A"', $html, 'the dark band survives images (and gradients) being off');
+        $this->assertMatchesRegularExpression('#>\s*مركز EMC\s*</div>#u', $html, 'the name is also plain text');
+        $this->assertStringNotContainsString('منصة التعلم الرقمي', $html, 'this message replaces the generic header');
+    }
+
+    public function test_other_messages_keep_the_shared_header_exactly(): void
+    {
+        $html = (new \App\Mail\AccountCreatedMail('منى', 'mona@example.test', null, 'https://app.test/login'))->render();
+
+        $this->assertStringContainsString('letter-spacing:3px', $html);
+        $this->assertStringContainsString('>EMC</div>', $html);
+        $this->assertStringContainsString('منصة التعلم الرقمي', $html);
+        $this->assertStringNotContainsString('logo_full_white.png', $html);
+    }
+
+    public function test_a_cover_stored_on_the_public_disk_is_shown_as_a_public_url_with_an_alt(): void
+    {
+        Storage::disk('public')->put('courses/cover-a.jpg', 'fake-bytes');
+        URL::forceRootUrl('https://api.emc-center.org');   // an address the outside world can reach
+        [$html] = $this->sentFor(['title' => 'ورشة بغلاف', 'program_type' => 'one_session', 'course_image' => 'courses/cover-a.jpg']);
+
+        $this->assertStringContainsString(asset('storage/courses/cover-a.jpg'), $html);
+        $this->assertStringContainsString('alt="ورشة بغلاف"', $html);
+        $this->assertSame(2, substr_count($html, '<img '), 'the logo and the cover');
+
+        // on a local-only address nobody outside can fetch the picture, so it travels inside the message instead
+        URL::forceRootUrl('http://localhost:8000');
+        [$local] = $this->sentFor(['title' => 'غلاف محلي', 'program_type' => 'one_session', 'course_image' => 'courses/cover-a.jpg']);
+        $this->assertStringNotContainsString('localhost:8000/storage', $local);
+        $this->assertStringContainsString('alt="غلاف محلي"', $local);
+        $this->assertMatchesRegularExpression('#<img src="(data:image/jpeg;base64,|cid:)#', $local);
+        URL::forceRootUrl('https://api.emc-center.org');
+
+        // an already-absolute cover is used as it is
+        [$html2] = $this->sentFor(['title' => 'غلاف خارجي', 'program_type' => 'one_session', 'course_image' => 'https://cdn.example.test/c.png']);
+        $this->assertStringContainsString('src="https://cdn.example.test/c.png"', $html2);
+    }
+
+    public function test_no_cover_or_a_missing_file_leaves_no_picture_and_no_empty_space(): void
+    {
+        [$none] = $this->sentFor(['title' => 'بلا غلاف', 'program_type' => 'one_session', 'course_image' => null]);
+        [$missing] = $this->sentFor(['title' => 'غلاف مفقود', 'program_type' => 'one_session', 'course_image' => 'courses/gone.jpg']);
+
+        foreach ([$none, $missing] as $html) {
+            $this->assertSame(1, substr_count($html, '<img '), 'only the logo');
+            $this->assertStringNotContainsString('courses/gone.jpg', $html);
+        }
+    }
+
+    public function test_a_workshop_card_shows_the_date_once_with_the_times_the_duration_the_place_and_the_timezone(): void
+    {
+        [$html, $text] = $this->sentFor([
+            'title' => 'ورشة بموعد', 'program_type' => 'one_session', 'session_format' => 'workshop_single_session',
+            'start_date' => '2026-12-17', 'end_date' => '2026-12-17', 'start_time' => '18:00:00', 'end_time' => '20:00:00',
+            'location_type' => 'offline', 'location' => 'قاعة أمستردام', 'meeting_link' => 'https://meet.example.test/secret-room',
+        ]);
+
+        foreach ([$html, $text] as $body) {
+            $this->assertSame(1, substr_count($body, 'الخميس، 17 ديسمبر 2026'), 'the date appears once');
+            $this->assertStringContainsString('من 18:00 إلى 20:00', $body);
+            $this->assertStringContainsString('ساعتان', $body);
+            $this->assertStringContainsString('حضوري', $body);
+            $this->assertStringContainsString('قاعة أمستردام', $body);
+            $this->assertStringContainsString('توقيت أمستردام (CET)', $body);
+            $this->assertStringNotContainsString('secret-room', $body, 'the meeting link is never exposed');
+        }
+        $this->assertStringContainsString('تفاصيل الورشة', $html);
+        $this->assertStringContainsString('وموعدها لمراجعتها', $html);
+    }
+
+    public function test_an_online_workshop_shows_no_place_and_a_summer_date_shows_the_summer_timezone_name(): void
+    {
+        [$html] = $this->sentFor([
+            'title' => 'ورشة عن بعد', 'program_type' => 'one_session', 'start_date' => '2027-07-08', 'start_time' => '10:00', 'end_time' => '11:30',
+            'location_type' => 'online', 'location' => 'يجب ألا يظهر', 'meeting_link' => 'https://meet.example.test/x',
+        ]);
+
+        $this->assertStringContainsString('عن بُعد', $html);
+        $this->assertStringContainsString('ساعة ونصف', $html);
+        $this->assertStringContainsString('(CEST)', $html);
+        $this->assertStringNotContainsString('يجب ألا يظهر', $html);
+        $this->assertStringNotContainsString('meet.example.test', $html);
+    }
+
+    public function test_a_multi_day_course_shows_from_to_dates_and_no_duration(): void
+    {
+        [$html, $text] = $this->sentFor([
+            'title' => 'دورة أسابيع', 'program_type' => 'course', 'start_date' => '2026-12-17', 'end_date' => '2027-01-14', 'start_time' => '18:00', 'end_time' => '20:00',
+        ]);
+
+        foreach ([$html, $text] as $body) {
+            $this->assertStringContainsString('من الخميس، 17 ديسمبر 2026 إلى الخميس، 14 يناير 2027', $body);
+            $this->assertStringContainsString('تفاصيل الدورة', $body);
+            $this->assertStringNotContainsString('المدة', $body);
+        }
+    }
+
+    public function test_only_the_facts_that_exist_are_shown(): void
+    {
+        // a date but no times: no time, duration or timezone rows
+        [$html] = $this->sentFor(['title' => 'تاريخ فقط', 'program_type' => 'one_session', 'start_date' => '2026-12-17']);
+        $this->assertStringContainsString('الخميس، 17 ديسمبر 2026', $html);
+        foreach (['>الوقت<', '>المدة<', '>التوقيت<', 'توقيت أمستردام'] as $absent) {
+            $this->assertStringNotContainsString($absent, $html);
+        }
+
+        // nothing scheduled: no card at all, and the text does not promise one
+        [$bare, $bareText] = $this->sentFor(['title' => 'بلا موعد', 'program_type' => 'one_session']);
+        $this->assertStringNotContainsString('تفاصيل الورشة', $bare);
+        $this->assertStringContainsString('لم يُحدَّد موعد الورشة بعد', $bare);
+        $this->assertStringNotContainsString('تجد أدناه', $bareText);
+    }
+
+    public function test_a_long_description_is_cut_to_a_short_plain_excerpt(): void
+    {
+        $words = implode(' ', array_fill(0, 120, 'كلمة'));
+        [$html] = $this->sentFor(['title' => 'وصف طويل', 'program_type' => 'one_session', 'description' => '<p>مقدمة <strong>مهمة</strong></p><script>alert(1)</script>'.$words]);
+
+        $this->assertStringContainsString('مقدمة مهمة', $html);
+        $this->assertStringNotContainsString('<strong>مهمة', $html);
+        $this->assertStringNotContainsString('<script>', $html);
+        $this->assertStringContainsString('…', $html);
+        $this->assertLessThanOrEqual(\App\Support\InstructorInvitationMailData::EXCERPT_LENGTH + 2, mb_strlen((string) \App\Support\InstructorInvitationMailData::excerpt($words)));
+        $this->assertNull(\App\Support\InstructorInvitationMailData::excerpt('  <p> </p> '));
+    }
+
+    public function test_the_duration_is_worded_in_arabic(): void
+    {
+        $this->assertSame('ساعة واحدة', \App\Support\InstructorInvitationMailData::humanDuration(60));
+        $this->assertSame('ساعتان', \App\Support\InstructorInvitationMailData::humanDuration(120));
+        $this->assertSame('3 ساعات', \App\Support\InstructorInvitationMailData::humanDuration(180));
+        $this->assertSame('ساعة ونصف', \App\Support\InstructorInvitationMailData::humanDuration(90));
+        $this->assertSame('ساعتان و15 دقيقة', \App\Support\InstructorInvitationMailData::humanDuration(135));
+        $this->assertSame('45 دقيقة', \App\Support\InstructorInvitationMailData::humanDuration(45));
+    }
+
+    public function test_the_completion_sentence_matches_what_accepting_really_does(): void
+    {
+        // the words the message promises …
+        [$html, $text, , $course] = $this->sentFor(['title' => 'ورشة الوعد', 'program_type' => 'one_session']);
+        foreach ([$html, $text] as $body) {
+            $this->assertStringContainsString('يُنشأ لك حساب مدرّب ويُعيَّن اسمك على هذه الورشة تلقائيًا', $body);
+            $this->assertStringContainsString('وتبقى الورشة في وضع المسودة', $body);
+        }
+
+        // … are exactly what the accept flow does: an instructor account, assigned to THAT program, which stays a draft
+        $this->accept($this->tokenInLastMail())->assertSuccessful();
+        $fresh = $course->fresh();
+        $user = User::query()->where('email', InstructorCourseInvitation::query()->where('course_id', $course->id)->value('email'))->firstOrFail();
+        $this->assertSame('instructor', $user->role);
+        $this->assertNotNull($fresh->instructor_id);
+        $this->assertSame($user->id, (int) Instructor::query()->findOrFail($fresh->instructor_id)->user_id);
+        $this->assertSame('draft', $fresh->status, 'completing the invitation never publishes');
+    }
+
+    public function test_the_link_is_the_only_secret_and_never_reaches_the_log_or_the_response(): void
+    {
+        $c = $this->draft(['program_type' => 'one_session', 'start_date' => '2026-12-17', 'start_time' => '18:00', 'end_time' => '20:00']);
+        $r = $this->invite($c)->assertCreated();
+        $token = $this->tokenInLastMail();
+
+        $this->assertStringNotContainsString($token, $r->getContent());
+        $this->assertStringNotContainsString($token, NotificationLog::query()->get()->toJson());
+        $this->assertStringNotContainsString($token, InstructorCourseInvitation::query()->get()->toJson());
+
+        $mail = Queue::pushed(SendLoggedEmailJob::class)->last()->mailable;
+        $this->assertSame(3, substr_count($mail->render(), $token), 'the button, the copy-paste line and its text: the same link, nothing else carries it');
+        $this->assertStringNotContainsString('Str0ng', $mail->render());
+    }
+
+    public function test_the_preview_command_writes_html_and_text_for_a_workshop_with_and_without_a_cover_and_for_a_course(): void
+    {
+        $dir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'emc-ti-previews-'.Str::random(6);
+        $cover = $dir.DIRECTORY_SEPARATOR.'cover.png';
+        @mkdir($dir, 0775, true);
+        file_put_contents($cover, base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='));
+
+        $this->artisan('instructor-invitation:preview-mail', ['--kind' => 'workshop', '--course' => 'ورشة المعاينة', '--cover' => $cover, '--date' => '2026-12-17', '--start' => '18:00', '--end' => '20:00', '--out' => $dir.'/w1'])->assertSuccessful();
+        $this->artisan('instructor-invitation:preview-mail', ['--kind' => 'workshop', '--no-cover' => true, '--out' => $dir.'/w2'])->assertSuccessful();
+        $this->artisan('instructor-invitation:preview-mail', ['--kind' => 'course', '--date' => '2026-12-17', '--end-date' => '2027-01-14', '--out' => $dir.'/c1'])->assertSuccessful();
+        $this->artisan('instructor-invitation:preview-mail', ['--kind' => 'banana', '--out' => $dir.'/x'])->assertFailed();
+
+        $withCover = (string) file_get_contents($dir.'/w1.html');
+        $this->assertStringContainsString('data:image/png;base64,', $withCover, 'a local cover is inlined, so the preview works offline');
+        $this->assertStringContainsString('الخميس، 17 ديسمبر 2026', $withCover);
+        $this->assertStringContainsString('ساعتان', (string) file_get_contents($dir.'/w1.txt'));
+        $this->assertStringNotContainsString('alt="ورشة المعاينة" width="520"', (string) file_get_contents($dir.'/w2.html'));
+        $this->assertStringContainsString('من الخميس، 17 ديسمبر 2026 إلى الخميس، 14 يناير 2027', (string) file_get_contents($dir.'/c1.html'));
+        $this->assertFileDoesNotExist($dir.'/x.html');
+        $this->assertSame(0, InstructorCourseInvitation::query()->count());
+        $this->assertSame(0, $this->mails());
+
+        foreach (glob($dir.'/*') ?: [] as $f) {
+            @unlink($f);
+        }
+        @rmdir($dir);
+    }
+
+    public function test_program_text_is_escaped_in_the_html_message(): void
+    {
+        $title = '<script>alert(1)</script> "x" & y';
+        [$html, , $subject] = $this->sentFor([
+            'title' => $title, 'program_type' => 'one_session', 'course_image' => 'https://cdn.example.test/c.png',
+            'description' => '<img src=x onerror=alert(2)> وصف "مقتبس" & <b onclick="z()">نص</b>', 'location_type' => 'offline', 'location' => '<i>قاعة</i> & "ب"', 'start_date' => '2026-12-17',
+        ]);
+
+        $this->assertStringNotContainsString('<script>', $html);
+        $this->assertStringNotContainsString('<img src=x', $html);
+        $this->assertStringNotContainsString('<i>قاعة', $html);
+        $this->assertStringNotContainsString('<b onclick', $html);
+        $this->assertStringContainsString('&lt;script&gt;alert(1)&lt;/script&gt; &quot;x&quot; &amp; y', $html);
+        $this->assertStringContainsString('alt="&lt;script&gt;alert(1)&lt;/script&gt; &quot;x&quot; &amp; y"', $html, 'the cover alt is attribute-safe');
+        $this->assertStringContainsString('&lt;i&gt;قاعة&lt;/i&gt; &amp; &quot;ب&quot;', $html);
+        $this->assertStringContainsString('وصف &quot;مقتبس&quot; &amp; نص', $html, 'the description is cut to plain text, then escaped');
+        $this->assertStringContainsString($title, $subject, 'the subject is plain text, not HTML');
     }
 }

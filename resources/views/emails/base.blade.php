@@ -12,13 +12,18 @@
       <td align="center">
         <table width="600" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:16px;overflow:hidden;max-width:600px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,0.08);">
 
-          {{-- Header --}}
+          {{-- Header: a template may replace it with @section('header'); everything else keeps this one --}}
+          @hasSection('header')
+          @yield('header')
+          @else
           <tr>
             <td style="background:linear-gradient(135deg,#22334A 0%,#2691C2 100%);padding:32px 40px;text-align:center;">
               <div style="color:#ffffff;font-size:32px;font-weight:900;letter-spacing:3px;text-shadow:0 2px 8px rgba(0,0,0,0.15);">EMC</div>
               <div style="color:rgba(255,255,255,0.75);font-size:13px;margin-top:6px;letter-spacing:1px;">منصة التعلم الرقمي</div>
             </td>
           </tr>
+
+          @endif
 
           {{-- Body --}}
           <tr>
