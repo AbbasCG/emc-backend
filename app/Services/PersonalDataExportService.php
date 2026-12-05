@@ -33,7 +33,7 @@ final class PersonalDataExportService
 
             'account' => $this->row('users', ['id' => $id], [
                 'id', 'name', 'email', 'email_verified_at', 'role', 'phone', 'phone_country_code', 'country', 'country_code', 'city',
-                'gender', 'how_did_you_hear_about_us', 'created_at', 'last_login_at', 'terms_accepted_at', 'terms_version', 'age_confirmed_at',
+                'gender', 'how_did_you_hear_about_us', 'timezone', 'timezone_confirmed_at', 'created_at', 'last_login_at', 'terms_accepted_at', 'terms_version', 'age_confirmed_at',
             ]),
 
             'registrations' => $this->rows('registrations', ['user_id' => $id], [
@@ -74,6 +74,14 @@ final class PersonalDataExportService
             ]),
 
             'notification_preferences' => $this->rows('notification_preferences', ['user_id' => $id], ['channel', 'type', 'enabled']),
+
+            // the programme journey (workshops and courses): what was sent to this person, which meetings they tried to join, the attendance
+            // staff confirmed for them and the evaluation they were invited to / answered
+            'program_notifications' => $this->rows('program_notifications', ['recipient_user_id' => $id], ['id', 'course_id', 'type', 'recipient_email', 'status', 'sent_at', 'created_at']),
+            'program_join_attempts' => $this->rows('program_join_attempts', ['user_id' => $id], ['id', 'occurrence_id', 'first_attempt_at', 'last_attempt_at', 'attempts_count']),
+            'program_attendances' => $this->rows('program_attendances', ['user_id' => $id], ['id', 'occurrence_id', 'status', 'source', 'confirmed_at', 'notes']),
+            'program_evaluation_invitations' => $this->rows('program_evaluation_invitations', ['user_id' => $id], ['id', 'course_id', 'sent_at', 'expires_at', 'answered_at']),
+            'program_evaluation_responses' => $this->programEvaluationResponses($id),
 
             // «بيانات نشاطك»: what the platform recorded about what this account did (most recent first)
             'activity' => $this->activity($id),
@@ -130,6 +138,26 @@ final class PersonalDataExportService
                 $q->whereIn('order_id', $orderIds)->orWhereIn('registration_id', $registrationIds);
             })
             ->select($columns)->orderBy('id')->get()->map(fn ($r) => (array) $r)->all();
+    }
+
+    /** @return list<array<string, mixed>> the answers this person submitted (through their own invitations) */
+    private function programEvaluationResponses(int $userId): array
+    {
+        if (! Schema::hasTable('program_evaluation_responses') || ! Schema::hasTable('program_evaluation_invitations')) {
+            return [];
+        }
+
+        return DB::table('program_evaluation_responses as r')
+            ->join('program_evaluation_invitations as i', 'i.id', '=', 'r.invitation_id')
+            ->where('i.user_id', $userId)
+            ->select(['r.id', 'i.course_id', 'r.answers', 'r.submitted_at'])
+            ->orderBy('r.id')->get()
+            ->map(function ($row) {
+                $row = (array) $row;
+                $row['answers'] = is_string($row['answers']) ? json_decode($row['answers'], true) : $row['answers'];
+
+                return $row;
+            })->all();
     }
 
     /** @return list<array<string, mixed>> */
