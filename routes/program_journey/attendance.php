@@ -28,3 +28,9 @@ Route::middleware(['auth:sanctum'])
         Route::put('attendance',          [ProgramAttendanceController::class, 'update']);
         Route::post('attendance/approve', [ProgramAttendanceController::class, 'approve'])->middleware('throttle:30,1');
     });
+
+
+// The meetings picker of the instructor page (a course the caller teaches; a workshop is refused with WORKSHOP_ATTENDANCE_RESTRICTED).
+Route::middleware(['auth:sanctum'])
+    ->get('instructor/programs/{course}/occurrences', [ProgramAttendanceController::class, 'occurrences'])
+    ->where('course', '[0-9]+');

@@ -151,12 +151,14 @@ class StudentSessionController extends Controller
      * POST /api/student/sessions/{session}/open-link
      *
      * Records that the student opened the meeting link, then returns the URL.
-     * The {session} route-model-binding resolves CourseSession by default.
+     *
+     * The global {session} binder resolves an LmsSession first (then a CourseSession) and hands that MODEL to the action, so the id is
+     * read from the ORIGINAL route value instead: this endpoint is about CourseSession rows only, whatever the binder resolved.
      */
-    public function openLink(Request $request, LmsEnrollmentService $enrollment, int $session): JsonResponse
+    public function openLink(Request $request, LmsEnrollmentService $enrollment): JsonResponse
     {
-        $user        = $request->user();
-        $courseSession = CourseSession::findOrFail($session);
+        $user          = $request->user();
+        $courseSession = CourseSession::findOrFail((int) $request->route()->originalParameter('session'));
 
         // Verify enrollment
         $enrolledIds = $enrollment->enrolledCourseIds($user);

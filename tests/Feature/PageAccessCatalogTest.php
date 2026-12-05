@@ -137,6 +137,16 @@ class PageAccessCatalogTest extends TestCase
         $this->assertNotContains('/dashboard/super-admin/crud/programs/:courseId', PageAccessCatalog::find('lms.programs')->routePatterns);
     }
 
+    public function test_the_instructor_program_attendance_page_belongs_to_the_instructor_workspace(): void
+    {
+        // The meetings + attendance page of a COURSE the instructor teaches shares the instructor workspace capability (the server decides
+        // who may read a given program; a one-session workshop is refused there).
+        $entry = PageAccessCatalog::findByRoute('/dashboard/instructor/programs/:courseId/attendance');
+
+        $this->assertNotNull($entry);
+        $this->assertSame('personal.instructor_workspace', $entry->key);
+    }
+
     public function test_find_by_route_resolves_an_alternate_mount_point_to_its_capability(): void
     {
         // /dashboard/admin/finance/payments is an alternate mount point of the

@@ -29,6 +29,41 @@ class ProgramAttendanceController extends Controller
     {
     }
 
+    /**
+     * The meetings of a course the caller teaches (the picker of the instructor attendance page): each meeting with its three counts and the
+     * sheet status, plus the number of different participants confirmed in at least one meeting. Instructor of THAT course only: a one-session
+     * workshop is refused even for its own instructor, and managers use the admin overview instead.
+     */
+    public function occurrences(Request $request, Course $course): JsonResponse
+    {
+        $user = $request->user();
+
+        if (! ProgramAccess::teachesProgram($user, $course)) {
+            throw new ProgramJourneyException(ProgramOccurrencePolicy::FORBIDDEN, 'غير مصرّح لك بحضور هذه الدورة.', 403);
+        }
+        if (ProgramAccess::isOneSession($course)) {
+            throw new ProgramJourneyException(ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED, ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED_AR, 403);
+        }
+
+        $stats = $this->attendance->statsForCourse($course);
+
+        $occurrences = ProgramOccurrence::query()->where('course_id', $course->id)->orderBy('starts_at')->orderBy('id')->get()
+            ->map(function (ProgramOccurrence $o) use ($stats) {
+                $row = $stats['occurrences'][(int) $o->id] ?? ['registered' => 0, 'tried_join' => 0, 'confirmed' => 0, 'sheet_status' => 'draft'];
+
+                return $o->toApi() + [
+                    'counts'       => ['registered' => $row['registered'], 'tried_join' => $row['tried_join'], 'confirmed' => $row['confirmed']],
+                    'sheet_status' => $row['sheet_status'],
+                ];
+            })->values();
+
+        return response()->json([
+            'course'          => ['id' => $course->id, 'title' => $course->title],
+            'occurrences'     => $occurrences,
+            'unique_attended' => $stats['unique_attended'],
+        ]);
+    }
+
     public function show(Request $request, Course $course, ProgramOccurrence $occurrence): JsonResponse
     {
         $this->authorizeFor($request, 'viewAttendance', $course, $occurrence);
