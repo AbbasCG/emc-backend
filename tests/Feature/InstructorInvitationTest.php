@@ -1706,7 +1706,7 @@ class InstructorInvitationTest extends TestCase
         }
     }
 
-    public function test_a_workshop_card_shows_the_date_once_with_the_times_the_duration_the_place_and_the_timezone(): void
+    public function test_the_first_invitation_carries_no_date_time_timezone_or_venue_and_says_the_schedule_comes_later(): void
     {
         [$html, $text] = $this->sentFor([
             'title' => 'ورشة بموعد', 'program_type' => 'one_session', 'session_format' => 'workshop_single_session',
@@ -1715,59 +1715,40 @@ class InstructorInvitationTest extends TestCase
         ]);
 
         foreach ([$html, $text] as $body) {
-            $this->assertSame(1, substr_count($body, 'الخميس، 17 ديسمبر 2026'), 'the date appears once');
-            $this->assertStringContainsString('من 18:00 إلى 20:00', $body);
-            $this->assertStringContainsString('ساعتان', $body);
-            $this->assertStringContainsString('حضوري', $body);
-            $this->assertStringContainsString('قاعة أمستردام', $body);
-            $this->assertStringContainsString('توقيت أمستردام (CET)', $body);
+            foreach (['17 ديسمبر', '18:00', '20:00', 'ساعتان', 'قاعة أمستردام', 'توقيت أمستردام', 'CET', '>التاريخ<', '>الوقت<', '>المكان<', '>التوقيت<', '>المدة<'] as $absent) {
+                $this->assertStringNotContainsString($absent, $body, $absent);
+            }
             $this->assertStringNotContainsString('secret-room', $body, 'the meeting link is never exposed');
+            $this->assertStringContainsString('لا يتضمن هذا البريد موعد الورشة ولا مكانها', $body);
+            $this->assertStringContainsString('رسالة «تأكيد الجدول» بعد اعتمادها ونشرها', $body);
+            $this->assertStringContainsString('فتح الدعوة وإكمال الملف التدريبي', $body);
+            $this->assertStringContainsString('72 ساعة', $body);
         }
+        // what stays: the kind of program and how it is attended
         $this->assertStringContainsString('تفاصيل الورشة', $html);
-        $this->assertStringContainsString('وموعدها لمراجعتها', $html);
+        $this->assertStringContainsString('حضوري', $html);
     }
 
-    public function test_an_online_workshop_shows_no_place_and_a_summer_date_shows_the_summer_timezone_name(): void
+    public function test_the_card_has_no_schedule_rows_for_any_kind_of_program_and_no_card_when_nothing_is_known(): void
     {
-        [$html] = $this->sentFor([
-            'title' => 'ورشة عن بعد', 'program_type' => 'one_session', 'start_date' => '2027-07-08', 'start_time' => '10:00', 'end_time' => '11:30',
-            'location_type' => 'online', 'location' => 'يجب ألا يظهر', 'meeting_link' => 'https://meet.example.test/x',
-        ]);
-
-        $this->assertStringContainsString('عن بُعد', $html);
-        $this->assertStringContainsString('ساعة ونصف', $html);
-        $this->assertStringContainsString('(CEST)', $html);
-        $this->assertStringNotContainsString('يجب ألا يظهر', $html);
-        $this->assertStringNotContainsString('meet.example.test', $html);
-    }
-
-    public function test_a_multi_day_course_shows_from_to_dates_and_no_duration(): void
-    {
-        [$html, $text] = $this->sentFor([
-            'title' => 'دورة أسابيع', 'program_type' => 'course', 'start_date' => '2026-12-17', 'end_date' => '2027-01-14', 'start_time' => '18:00', 'end_time' => '20:00',
-        ]);
-
-        foreach ([$html, $text] as $body) {
-            $this->assertStringContainsString('من الخميس، 17 ديسمبر 2026 إلى الخميس، 14 يناير 2027', $body);
-            $this->assertStringContainsString('تفاصيل الدورة', $body);
-            $this->assertStringNotContainsString('المدة', $body);
-        }
-    }
-
-    public function test_only_the_facts_that_exist_are_shown(): void
-    {
-        // a date but no times: no time, duration or timezone rows
-        [$html] = $this->sentFor(['title' => 'تاريخ فقط', 'program_type' => 'one_session', 'start_date' => '2026-12-17']);
-        $this->assertStringContainsString('الخميس، 17 ديسمبر 2026', $html);
-        foreach (['>الوقت<', '>المدة<', '>التوقيت<', 'توقيت أمستردام'] as $absent) {
-            $this->assertStringNotContainsString($absent, $html);
+        foreach ([
+            ['one_session', 'عن بُعد', ['location_type' => 'online', 'location' => 'يجب ألا يظهر', 'start_date' => '2027-07-08', 'start_time' => '10:00', 'end_time' => '11:30']],
+            ['course', 'حضوري', ['location_type' => 'offline', 'location' => 'قاعة', 'start_date' => '2026-12-17', 'end_date' => '2027-01-14', 'start_time' => '18:00', 'end_time' => '20:00']],
+        ] as $i => [$type, $mode, $fields]) {
+            [$html, $text] = $this->sentFor($fields + ['title' => 'برنامج '.$i, 'program_type' => $type]);
+            foreach ([$html, $text] as $body) {
+                $this->assertStringContainsString($mode, $body);
+                foreach (['يجب ألا يظهر', 'CEST', 'CET', '8 يوليو', '14 يناير', '10:00', '11:30', '18:00', 'المدة'] as $absent) {
+                    $this->assertStringNotContainsString($absent, $body, $absent);
+                }
+            }
         }
 
-        // nothing scheduled: no card at all, and the text does not promise one
-        [$bare, $bareText] = $this->sentFor(['title' => 'بلا موعد', 'program_type' => 'one_session']);
+        // nothing known about how it is attended: no card at all, the note still says the schedule comes later
+        [$bare, $bareText] = $this->sentFor(['title' => 'بلا تفاصيل', 'program_type' => 'one_session', 'start_date' => '2026-12-17']);
         $this->assertStringNotContainsString('تفاصيل الورشة', $bare);
-        $this->assertStringContainsString('لم يُحدَّد موعد الورشة بعد', $bare);
         $this->assertStringNotContainsString('تجد أدناه', $bareText);
+        $this->assertStringContainsString('لا يتضمن هذا البريد موعد الورشة', $bareText);
     }
 
     public function test_a_long_description_is_cut_to_a_short_plain_excerpt(): void
@@ -1841,10 +1822,11 @@ class InstructorInvitationTest extends TestCase
 
         $withCover = (string) file_get_contents($dir.'/w1.html');
         $this->assertStringContainsString('data:image/png;base64,', $withCover, 'a local cover is inlined, so the preview works offline');
-        $this->assertStringContainsString('الخميس، 17 ديسمبر 2026', $withCover);
-        $this->assertStringContainsString('ساعتان', (string) file_get_contents($dir.'/w1.txt'));
+        $this->assertStringNotContainsString('17 ديسمبر', $withCover, 'the first invitation shows no date');
+        $this->assertStringContainsString('رسالة «تأكيد الجدول»', (string) file_get_contents($dir.'/w1.txt'));
         $this->assertStringNotContainsString('alt="ورشة المعاينة" width="520"', (string) file_get_contents($dir.'/w2.html'));
-        $this->assertStringContainsString('من الخميس، 17 ديسمبر 2026 إلى الخميس، 14 يناير 2027', (string) file_get_contents($dir.'/c1.html'));
+        $this->assertStringContainsString('تفاصيل الدورة', (string) file_get_contents($dir.'/c1.html'));
+        $this->assertStringNotContainsString('14 يناير', (string) file_get_contents($dir.'/c1.html'));
         $this->assertFileDoesNotExist($dir.'/x.html');
         $this->assertSame(0, InstructorCourseInvitation::query()->count());
         $this->assertSame(0, $this->mails());
@@ -1869,7 +1851,7 @@ class InstructorInvitationTest extends TestCase
         $this->assertStringNotContainsString('<b onclick', $html);
         $this->assertStringContainsString('&lt;script&gt;alert(1)&lt;/script&gt; &quot;x&quot; &amp; y', $html);
         $this->assertStringContainsString('alt="&lt;script&gt;alert(1)&lt;/script&gt; &quot;x&quot; &amp; y"', $html, 'the cover alt is attribute-safe');
-        $this->assertStringContainsString('&lt;i&gt;قاعة&lt;/i&gt; &amp; &quot;ب&quot;', $html);
+        $this->assertStringNotContainsString('قاعة', $html, 'the venue is not part of the first invitation');
         $this->assertStringContainsString('وصف &quot;مقتبس&quot; &amp; نص', $html, 'the description is cut to plain text, then escaped');
         $this->assertStringContainsString($title, $subject, 'the subject is plain text, not HTML');
     }

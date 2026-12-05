@@ -84,8 +84,16 @@
 </table>
 @endif
 
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 22px;">
+  <tr>
+    <td bgcolor="#F8FAFC" style="background:#F8FAFC;border:1px solid #E2E8F0;border-right:4px solid #0077B6;border-radius:12px;padding:14px 18px;">
+      <p style="margin:0;color:#27384B;font-size:14px;line-height:1.9;font-family:{!! $font !!};">{{ $program['schedule_note'] }}</p>
+    </td>
+  </tr>
+</table>
+
 <p style="color:#475569;line-height:1.9;font-size:15px;margin:0 0 22px;font-family:{!! $font !!};">
-  إذا كان الموعد مناسبًا لك، افتح الدعوة وأكمل ملفك التدريبي بإضافة تخصصك ونبذة عن خبرتك وصورتك الشخصية، ثم عيّن كلمة مرورك.
+  افتح الدعوة وأكمل ملفك التدريبي بإضافة تخصصك ونبذة عن خبرتك وصورتك الشخصية، ثم عيّن كلمة مرورك.
   {{ $program['completion_note'] }}
 </p>
 
@@ -106,7 +114,7 @@
     <td bgcolor="#FBFAF7" style="background:#FBFAF7;border:1px solid #E7E3DA;border-right:4px solid #F28C00;border-radius:12px;padding:14px 18px;">
       <p style="margin:0;color:#27384B;font-size:13px;line-height:1.9;font-family:{!! $font !!};">
         رابط الدعوة صالح لمدة <strong>{{ $expiresText }}</strong> ويُستخدم <strong>مرة واحدة</strong>.
-        إذا احتجت إلى تعديل الموعد أو طلب رابط جديد، تواصل مع فريق البرامج في مركز EMC.
+        إذا احتجت إلى طلب رابط جديد، تواصل مع فريق البرامج في مركز EMC.
         لن نرسل إليك كلمة مرور بالبريد أبدًا؛ أنت من يختارها في صفحة الدعوة.
       </p>
     </td>

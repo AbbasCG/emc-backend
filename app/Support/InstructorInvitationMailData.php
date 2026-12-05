@@ -9,8 +9,12 @@ use Throwable;
 
 /**
  * What the instructor-invitation message says about the program it invites to: its kind (workshop / course / program / track), the
- * cover, a short excerpt and the schedule rows of the «تفاصيل الورشة» card. Built in ONE place from the Course, for the real send AND for
+ * cover, a short excerpt and the rows of the «تفاصيل الورشة» card. Built in ONE place from the Course, for the real send AND for
  * the preview command, so what staff preview is exactly what is mailed.
+ *
+ * The FIRST invitation carries NO date, time, timezone or venue: the schedule is not final until the program is approved and published,
+ * and then the instructor receives it in the schedule-confirmation message (ProgramMailBuilder), in their own timezone. The invitation
+ * says so instead of promising a time that may still move.
  *
  * Only plain strings and arrays come out (the mailable is queued). The meeting link and the instructor's own details never appear here.
  */
@@ -30,7 +34,6 @@ class InstructorInvitationMailData
     public static function fromCourse(Course $course): array
     {
         $kind = self::kindOf($course->program_type, $course->session_format);
-        $oneSession = $kind === 'workshop';
 
         [$coverUrl, $coverEmbed] = self::cover($course->course_image);
 
@@ -40,7 +43,7 @@ class InstructorInvitationMailData
             coverUrl: $coverUrl,
             coverEmbedPath: $coverEmbed,
             description: (string) ($course->description ?: $course->short_description),
-            rows: self::scheduleRows($course, $oneSession),
+            rows: self::detailRows($course),
         );
     }
 
@@ -55,17 +58,15 @@ class InstructorInvitationMailData
 
         $def = 'ال'.$label;           // الورشة
         $it  = $feminine ? 'ها' : 'ه';   // «موعدها» / «موعده»
-        $has = static fn (string $key): bool => collect($rows)->contains(fn (array $r) => ($r['key'] ?? '') === $key);
 
         // the welcome: who invites, to what, and what is below (only what is really below)
         $intro = 'يسرّ فريق البرامج في مركز EMC دعوتك لتقديم '.$label.' «'.$title.'» ضمن برامج المركز التدريبية. نتطلع إلى مشاركتك خبرتك مع المشاركين.';
-        if ($has('date')) {
-            $intro .= ' تجد أدناه تفاصيل '.$def.' وموعد'.$it.' لمراجعت'.$it.' قبل إكمال الدعوة.';
-        } elseif ($rows !== []) {
+        if ($rows !== []) {
             $intro .= ' تجد أدناه تفاصيل '.$def.' لمراجعت'.$it.' قبل إكمال الدعوة.';
-        } else {
-            $intro .= ' لم يُحدَّد موعد '.$def.' بعد.';
         }
+
+        // the date, time and place are deliberately NOT in this message
+        $scheduleNote = 'لا يتضمن هذا البريد موعد '.$def.' ولا مكان'.$it.'؛ سيصلك الموعد الدقيق وتوقيته بحسب منطقتك الزمنية في رسالة «تأكيد الجدول» بعد اعتماد'.$it.' ونشر'.$it.'.';
 
         // What REALLY happens when the invitation is completed (InstructorInvitationService::accept): in one transaction an active,
         // email-verified instructor account + profile are created and the person is assigned to this program; the program itself stays
@@ -85,7 +86,7 @@ class InstructorInvitationMailData
             'cover_embed'     => $coverEmbedPath,
             'excerpt'         => self::excerpt($description),
             'rows'            => $rows,
-            'has_times'       => $has('time'),
+            'schedule_note'   => $scheduleNote,
             'intro'           => $intro,
             'completion_note' => $completion,
         ];
@@ -138,7 +139,7 @@ class InstructorInvitationMailData
      *
      * @return array{0: ?string, 1: ?string}  [url, local file to embed]
      */
-    private static function cover(?string $stored): array
+    public static function cover(?string $stored): array
     {
         $stored = trim((string) $stored);
         if ($stored === '') {
@@ -170,56 +171,23 @@ class InstructorInvitationMailData
             || str_ends_with($host, '.localhost') || str_ends_with($host, '.test') || str_ends_with($host, '.local');
     }
 
-    // ── schedule ──────────────────────────────────────────────────────────────
+    // ── details ───────────────────────────────────────────────────────────────
 
-    /** @return list<array{key: string, label: string, value: string}> */
-    private static function scheduleRows(Course $course, bool $oneSession): array
+    /**
+     * The facts the card shows. NO date, time, timezone or venue (see the class notes): only how the program is attended.
+     *
+     * @return list<array{key: string, label: string, value: string}>
+     */
+    private static function detailRows(Course $course): array
     {
         $rows = [];
-        $start = $course->start_date ? Carbon::parse($course->start_date)->format('Y-m-d') : null;
-        $end = $course->end_date ? Carbon::parse($course->end_date)->format('Y-m-d') : null;
-        $from = self::hm($course->start_time);
-        $to = self::hm($course->end_time);
-        $showTimes = $from !== null;
-
-        if ($start !== null) {
-            if ($oneSession || $end === null || $end === $start) {
-                $rows[] = ['key' => 'date', 'label' => 'التاريخ', 'value' => self::longDate($start)];
-            } else {
-                $rows[] = ['key' => 'date', 'label' => 'التاريخ', 'value' => 'من '.self::longDate($start).' إلى '.self::longDate($end)];
-            }
-        }
-
-        if ($showTimes) {
-            $rows[] = ['key' => 'time', 'label' => 'الوقت', 'value' => $to !== null && $to > $from ? 'من '.$from.' إلى '.$to : 'يبدأ الساعة '.$from];
-
-            if ($oneSession && $to !== null && $to > $from) {
-                $minutes = ((int) substr($to, 0, 2) * 60 + (int) substr($to, 3, 2)) - ((int) substr($from, 0, 2) * 60 + (int) substr($from, 3, 2));
-                $rows[] = ['key' => 'duration', 'label' => 'المدة', 'value' => self::humanDuration($minutes)];
-            }
-        }
 
         $mode = self::mode($course);
         if ($mode !== null) {
             $rows[] = ['key' => 'mode', 'label' => 'طريقة الحضور', 'value' => $mode];
-            $location = trim((string) $course->location);
-            if ($location !== '' && in_array($mode, ['حضوري', 'هجين'], true)) {
-                $rows[] = ['key' => 'location', 'label' => 'المكان', 'value' => $location];
-            }
-        }
-
-        if ($showTimes) {
-            $rows[] = ['key' => 'timezone', 'label' => 'التوقيت', 'value' => self::timezoneLabel($start)];
         }
 
         return $rows;
-    }
-
-    private static function hm(mixed $value): ?string
-    {
-        $value = trim((string) $value);
-
-        return $value === '' ? null : substr($value, 0, 5);
     }
 
     private static function mode(Course $course): ?string
@@ -244,15 +212,6 @@ class InstructorInvitationMailData
     public static function longDate(string $ymd): string
     {
         return Carbon::createFromFormat('Y-m-d', $ymd)->locale('ar')->translatedFormat('l، j F Y');
-    }
-
-    /** «توقيت أمستردام (CET)»: the abbreviation follows the date (CET in winter, CEST in summer). */
-    private static function timezoneLabel(?string $ymd): string
-    {
-        $tz = (string) config('app.booking_timezone', 'Europe/Amsterdam');
-        $abbr = Carbon::parse($ymd ?? 'now', $tz)->format('T');
-
-        return ($tz === 'Europe/Amsterdam' ? 'توقيت أمستردام' : 'توقيت '.str_replace('_', ' ', (string) last(explode('/', $tz)))).' ('.$abbr.')';
     }
 
     /** 120 → «ساعتان», 90 → «ساعة ونصف», 45 → «45 دقيقة». */

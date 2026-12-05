@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Models\CalendarEvent;
+use App\Models\Course;
+use App\Models\ProgramOccurrence;
 
 /**
  * Calendar event management and ICS generation.
@@ -84,6 +86,135 @@ class CalendarService
     {
         // TODO: integrate google/apiclient when GOOGLE_CALENDAR_CREDENTIALS is set.
         $event->update(['sync_status' => 'pending', 'external_provider' => 'google']);
+    }
+
+    // ── Program journey (workshops + courses) ───────────────────────────────
+
+    /** The calendar identity of a program meeting. NEVER changes (not when the meeting moves, not when it is cancelled). */
+    public static function programUid(ProgramOccurrence $occurrence): string
+    {
+        return 'emc-program-'.$occurrence->id.'@emc.sa';
+    }
+
+    /**
+     * One RFC 5545 calendar for the given meetings of a program (one meeting, or every meeting of a course).
+     *
+     * - UID is stable (`emc-program-{occurrence.id}@emc.sa`) and SEQUENCE is the meeting's revision, so a moved or cancelled meeting
+     *   REPLACES the one a calendar already holds instead of being added twice (a calendar ignores a same-SEQUENCE change).
+     * - Times are UTC instants. A cancelled meeting is STATUS:CANCELLED.
+     * - URL is the program's page in EMC. The external meeting link never appears in the file; LOCATION is only the venue of an
+     *   in-person / hybrid program.
+     *
+     * @param  iterable<ProgramOccurrence>  $occurrences
+     */
+    public function programIcs(Course $course, iterable $occurrences, ?string $instructorName = null): string
+    {
+        $now     = $this->formatIcsDate(now());
+        $lines   = $this->vcalendarHeader();
+        $lines[] = 'X-WR-CALNAME:'.$this->escapeText((string) $course->title);
+
+        foreach ($occurrences as $occurrence) {
+            array_push($lines, ...$this->programEventLines($course, $occurrence, $now, $instructorName));
+        }
+
+        $lines[] = 'END:VCALENDAR';
+
+        return implode("\r\n", array_map(fn (string $l) => $this->foldLine($l), $lines))."\r\n";
+    }
+
+    /** «Add to Google Calendar»: a prefilled event (no meeting link; the EMC page is in the details). */
+    public function programGoogleLink(Course $course, ProgramOccurrence $occurrence, ?string $instructorName = null): string
+    {
+        $query = [
+            'action'  => 'TEMPLATE',
+            'text'    => $this->programSummary($course, $occurrence),
+            'dates'   => $this->formatIcsDate($occurrence->starts_at).'/'.$this->formatIcsDate($occurrence->ends_at),
+            'details' => $this->programDescription($course, $occurrence, $instructorName, false),
+        ];
+        $venue = ProgramMailBuilder::venue($course);
+        if ($venue !== null) {
+            $query['location'] = $venue;
+        }
+
+        return 'https://calendar.google.com/calendar/render?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /** @return list<string> */
+    private function programEventLines(Course $course, ProgramOccurrence $occurrence, string $now, ?string $instructorName): array
+    {
+        $cancelled = $occurrence->isCancelled();
+        $lines = [
+            'BEGIN:VEVENT',
+            'UID:'.self::programUid($occurrence),
+            'DTSTAMP:'.$now,
+            'SEQUENCE:'.(int) $occurrence->revision,
+            'DTSTART:'.$this->formatIcsDate($occurrence->starts_at),
+            'DTEND:'.$this->formatIcsDate($occurrence->ends_at),
+            'SUMMARY:'.$this->escapeText(($cancelled ? 'ملغى: ' : '').$this->programSummary($course, $occurrence)),
+            'DESCRIPTION:'.$this->programDescription($course, $occurrence, $instructorName, true),
+            'URL:'.ProgramMailBuilder::linkFor($course, $occurrence),
+            'STATUS:'.($cancelled ? 'CANCELLED' : 'CONFIRMED'),
+            'TRANSP:'.($cancelled ? 'TRANSPARENT' : 'OPAQUE'),
+        ];
+        $venue = ProgramMailBuilder::venue($course);
+        if ($venue !== null) {
+            $lines[] = 'LOCATION:'.$this->escapeText($venue);
+        }
+        $lines[] = 'END:VEVENT';
+
+        return $lines;
+    }
+
+    private function programSummary(Course $course, ProgramOccurrence $occurrence): string
+    {
+        $title = (string) $course->title;
+        if (ProgramMailBuilder::kind($course) === 'workshop') {
+            return $title;
+        }
+
+        return $title.' — '.(trim((string) $occurrence->title) !== '' ? $occurrence->title : 'اللقاء '.$occurrence->sequence);
+    }
+
+    /** The DESCRIPTION value. `$escaped` = ready for an ICS line (escaped line breaks), otherwise plain text with real newlines. */
+    private function programDescription(Course $course, ProgramOccurrence $occurrence, ?string $instructorName, bool $escaped): string
+    {
+        $parts = ['البرنامج: '.$course->title];
+        if ($instructorName !== null && trim($instructorName) !== '') {
+            $parts[] = 'المدرّب: '.$instructorName;
+        }
+        $parts[] = 'صفحة البرنامج في EMC: '.ProgramMailBuilder::linkFor($course, $occurrence);
+
+        $text = implode("\n", $parts);
+
+        return $escaped ? $this->escapeText($text) : $text;
+    }
+
+    /** RFC 5545 TEXT escaping (backslash first, then semicolon, comma and line breaks). */
+    private function escapeText(string $text): string
+    {
+        return str_replace(['\\', ';', ',', "\r\n", "\n", "\r"], ['\\\\', '\\;', '\\,', '\\n', '\\n', '\\n'], $text);
+    }
+
+    /** Fold a content line at 75 octets (never inside a UTF-8 character): continuation lines start with one space. */
+    private function foldLine(string $line): string
+    {
+        if (strlen($line) <= 75) {
+            return $line;
+        }
+
+        $out     = '';
+        $current = '';
+        $limit   = 75;
+        foreach (preg_split('//u', $line, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $char) {
+            if (strlen($current) + strlen($char) > $limit) {
+                $out    .= $current."\r\n ";
+                $current = '';
+                $limit   = 74;   // the leading space counts
+            }
+            $current .= $char;
+        }
+
+        return $out.$current;
     }
 
     // -----------------------------------------------------------------------
