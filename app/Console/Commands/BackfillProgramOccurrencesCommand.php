@@ -23,11 +23,16 @@ use Illuminate\Console\Command;
  *
  * Idempotent: a second run changes nothing. Rows whose schedule is empty or invalid are SKIPPED and listed with the reason, never
  * rewritten.
+ *
+ * It then runs `programs:seed-schedule-states` (unless --without-states): every already-published, finance-approved, instructor-assigned
+ * program with a valid schedule is recorded as confirmed AND announced, silently, so the first edit after deploy sends a correct
+ * UPDATE instead of a fresh confirmation. Nothing is mailed by either command.
  */
 class BackfillProgramOccurrencesCommand extends Command
 {
     protected $signature = 'programs:backfill-occurrences
                             {--convention=wall : How course sessions were stored: wall (Amsterdam wall clock stored as UTC) or utc (real UTC instants)}
+                            {--without-states : Do not seed the confirmed-schedule state of running programs afterwards}
                             {--dry-run : Show what would happen and write nothing}';
 
     protected $description = 'Create / refresh the program occurrences (the schedule truth) of existing workshops and course sessions.';
@@ -97,6 +102,13 @@ class BackfillProgramOccurrencesCommand extends Command
         foreach (['workshop' => 'Workshops (one-session programs)', 'session' => 'Course sessions'] as $key => $label) {
             $s = $stats[$key];
             $this->line(sprintf('%s: created %d, updated %d, unchanged %d, skipped %d', $label, $s['created'], $s['updated'], $s['unchanged'], $s['skipped']));
+        }
+
+        if (! $this->option('without-states')) {
+            if ($dryRun) {
+                $this->line('[dry-run] schedule states below only cover programs whose meetings already exist.');
+            }
+            $this->call('programs:seed-schedule-states', ['--dry-run' => $dryRun]);
         }
 
         return self::SUCCESS;

@@ -65,6 +65,9 @@ Schedule::call(function () {
 // Post-program evaluation invitations — every five minutes, so an attendance approval that arrives late is picked up promptly
 Schedule::command('programs:send-evaluations')->everyFiveMinutes()->withoutOverlapping()->runInBackground()->appendOutputTo(storage_path('logs/scheduler.log'));
 
+// Program mail safety net — every ten minutes: announcements that never happened, and ledger rows left pending / failed that never reached the mail queue
+Schedule::command('programs:reconcile-notifications')->everyTenMinutes()->withoutOverlapping()->runInBackground()->appendOutputTo(storage_path('logs/scheduler.log'));
+
 // Session reminders — 24h and 1h before upcoming sessions (CourseSession + LmsSession)
 Schedule::command('emc:send-session-reminders')
     ->everyFifteenMinutes()
