@@ -792,10 +792,70 @@ class AdminCourseController extends Controller
             $data['registration_code'] = trim((string) $data['registration_code']) ?: null;
         }
 
+        $data = $this->applyOneSessionSchedule($data, $course);
+
         return CourseDisplay::applyOneSessionDefaults($data);
     }
 
     // ─── Image upload helper ──────────────────────────────────────────────────
+
+    /**
+     * A one-session program (workshop / «ورشة / لقاء واحد») happens on ONE day: the end date IS the start date, and the end time comes after
+     * the start time on that same day. Decided on the EFFECTIVE values (what the request says, else what the saved program already has), so
+     * an update that sends only the start date still moves the end date with it. Every save goes through here (create, update, and the draft
+     * saved together with an instructor invitation, which is the same update call); multi-day programs are not touched at all.
+     *
+     * @param  array<string, mixed>  $data  the validated request data
+     * @return array<string, mixed>
+     *
+     * @throws ValidationException
+     */
+    private function applyOneSessionSchedule(array $data, ?Course $course): array
+    {
+        // Same view of the request as CourseDisplay::applyOneSessionDefaults (request data only) when the request classifies the program
+        // (program_type / content_type): a saved workshop explicitly re-sent as «course» is multi-day, whatever its saved format.
+        // Only when the request says nothing about the classification do the saved values decide.
+        $classified    = array_key_exists('program_type', $data);
+        $programType   = $classified ? $data['program_type'] : $course?->program_type;
+        $sessionFormat = array_key_exists('session_format', $data) ? $data['session_format'] : ($classified ? null : $course?->session_format);
+        if (! CourseDisplay::isOneSession($programType, $sessionFormat)) {
+            return $data;
+        }
+
+        $ymd = static fn (mixed $v): ?string => ($v === null || $v === '') ? null : \Carbon\Carbon::parse($v)->format('Y-m-d');
+        $hm  = static fn (mixed $v): ?string => ($v === null || $v === '') ? null : substr((string) $v, 0, 5);
+
+        // ── dates ────────────────────────────────────────────────────────────────
+        $startInRequest = array_key_exists('start_date', $data);
+        $endInRequest   = array_key_exists('end_date', $data);
+        $start          = $startInRequest ? $ymd($data['start_date']) : $this->dateStr($course?->start_date);
+
+        if ($start !== null && ($startInRequest || $endInRequest)) {
+            $end = $endInRequest ? $ymd($data['end_date']) : null;
+
+            if ($end !== null && $end !== $start) {
+                throw ValidationException::withMessages(['end_date' => ['تاريخ انتهاء الورشة يجب أن يكون نفس تاريخ البداية']]);
+            }
+            if ($end === null) {
+                // omitted or blank: the end follows the start (the same raw value, stored the same way)
+                $data['end_date'] = $startInRequest ? $data['start_date'] : $start;
+            }
+        }
+
+        // ── times (wall-clock HH:mm of the program's own timezone: compared as written, never converted) ──
+        $startTimeInRequest = array_key_exists('start_time', $data);
+        $endTimeInRequest   = array_key_exists('end_time', $data);
+        if ($startTimeInRequest || $endTimeInRequest) {
+            $startTime = $startTimeInRequest ? $hm($data['start_time']) : $hm($course?->start_time);
+            $endTime   = $endTimeInRequest ? $hm($data['end_time']) : $hm($course?->end_time);
+
+            if ($endTime !== null && ($startTime === null || $endTime <= $startTime)) {
+                throw ValidationException::withMessages(['end_time' => ['وقت انتهاء الورشة يجب أن يكون بعد وقت البداية وفي نفس يوم البداية']]);
+            }
+        }
+
+        return $data;
+    }
 
     private function handleImageUpload(Request $request, ?string $existing): ?string
     {
