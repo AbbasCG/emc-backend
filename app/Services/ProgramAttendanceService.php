@@ -246,7 +246,22 @@ class ProgramAttendanceService
      * `present`, source `emc`, confirmed_by null, confirmed_at = that first accepted join. Once and finally:
      *   - no row yet          -> inserted (INSERT IGNORE on the unique key occurrence + user: two simultaneous joins write one row);
      *   - present / late row  -> left exactly as it is (a later join changes nothing, nothing is ever downgraded or overwritten);
-     *   - absent / excused row (set by hand before the join was automatic) -> becomes present: the server saw this person join.
+     *   - absent / excused row (set by hand before the join was automatic, any source) -> becomes present / emc: the server saw this
+     *     person join (product decision, r5). The row it replaces is NOT lost: its previous status, source, confirmed_by, confirmed_at
+     *     and notes go to the audit log (audit_logs via AuditLogService: action UPDATE, entity ProgramAttendance + id, old_values /
+     *     new_values, metadata reason `emc_join_upgrade` + occurrence / user / first join time; the actor is the participant whose own
+     *     join changed it: a join is refused while an administrator is impersonating, 403 IMPERSONATION_READ_ONLY). The row's own notes
+     *     are kept as they were.
+     *   - no program row but a hand-set absent / excused LEGACY row (`attendances` of this curriculum session, the meeting still read
+     *     through the legacy fallback) -> the program row is inserted present / emc and the same audit entry is written, its old_values
+     *     taken from that legacy row (source `legacy`, confirmed_by null, confirmed_at = its checked_in_at or created_at).
+     *   The history entry is written INSIDE the join's transaction, deliberately: the upgrade and its history are stored together or not
+     *   at all (the product owner asked for the history to be kept, so a failing audit write fails the join rather than lose it).
+     *   The legacy `attendances` mirror changes only that user's row of this curriculum session: status present, checked_in_at = the
+     *   first accepted join, its notes left exactly as they were; nothing else in the legacy table is deleted or rewritten, and the
+     *   legacy row's previous value is in the same audit entry (`legacy_before`).
+     *   An upgrade can only come from an ACCEPTED join, i.e. inside the meeting window: the workshop is live, so its evaluation is not
+     *   due yet and this is never retroactive (an ended workshop with old absent rows gets no new presence and no invitation).
      */
     public function recordJoinPresence(ProgramOccurrence $occurrence, User $user, \DateTimeInterface $firstJoinAt): void
     {
@@ -262,16 +277,49 @@ class ProgramAttendanceService
             'notes'         => null,
         ];
 
+        // the participant's legacy row of this curriculum session, read BEFORE anything is written (the mirror changes it below)
+        $legacy = $occurrence->course_session_id !== null
+            ? Attendance::query()->where('course_session_id', $occurrence->course_session_id)->where('user_id', $user->id)->lockForUpdate()->first()
+            : null;
+
         $written = ProgramAttendance::query()->insertOrIgnore([$row + ['created_at' => $now, 'updated_at' => $now]]);
-        if ($written === 0) {
-            $written = ProgramAttendance::query()
+        if ($written > 0) {
+            // a new program row over a hand-set absent / excused LEGACY row: that legacy state is the history of this upgrade
+            if ($legacy !== null && ! in_array((string) $legacy->status, ProgramAttendance::ATTENDED, true)) {
+                $id = (int) ProgramAttendance::query()->where('occurrence_id', $occurrence->id)->where('user_id', $user->id)->value('id');
+                $at = $legacy->checked_in_at ?? $legacy->created_at;
+                $this->auditJoinUpgrade($occurrence, $user, $id, [
+                    'status'       => (string) $legacy->status,
+                    'source'       => self::SOURCE_LEGACY,
+                    'confirmed_by' => null,
+                    'confirmed_at' => $at !== null ? \Carbon\Carbon::parse($at)->utc()->format('Y-m-d H:i:s') : null,
+                    'notes'        => $legacy->notes,
+                ], $stamp, $legacy);
+            }
+        } else {
+            $previous = ProgramAttendance::query()
                 ->where('occurrence_id', $occurrence->id)->where('user_id', $user->id)
                 ->whereNotIn('status', ProgramAttendance::ATTENDED)
-                ->update(['status' => ProgramAttendance::PRESENT, 'source' => ProgramAttendance::SOURCE_EMC, 'confirmed_by' => null, 'confirmed_at' => $stamp, 'updated_at' => $now]);
+                ->lockForUpdate()->first();
+            if ($previous !== null) {
+                $written = ProgramAttendance::query()->whereKey($previous->id)
+                    ->whereNotIn('status', ProgramAttendance::ATTENDED)
+                    ->update(['status' => ProgramAttendance::PRESENT, 'source' => ProgramAttendance::SOURCE_EMC, 'confirmed_by' => null, 'confirmed_at' => $stamp, 'updated_at' => $now]);
+                if ($written > 0) {
+                    $this->auditJoinUpgrade($occurrence, $user, (int) $previous->id, [
+                        'status'       => (string) $previous->status,
+                        'source'       => (string) $previous->source,
+                        'confirmed_by' => $previous->confirmed_by !== null ? (int) $previous->confirmed_by : null,
+                        'confirmed_at' => $previous->confirmed_at?->clone()->utc()->format('Y-m-d H:i:s'),
+                        'notes'        => $previous->notes,
+                    ], $stamp, $legacy);
+                }
+            }
         }
 
         if ($written > 0) {
-            $this->mirrorToLegacy($occurrence, [$row], now());
+            // the legacy mirror keeps that row's notes, and its checked_in_at is the first accepted join (not the time of this write)
+            $this->mirrorToLegacy($occurrence, [$row], now(), keepNotes: true, checkedInAt: $firstJoinAt);
         }
     }
 
@@ -285,6 +333,12 @@ class ProgramAttendanceService
      * start stays a draft. The legacy instructor screen passes false (it approves on its own first save after the start).
      *
      * A workshop sheet is never written by hand (409 WORKSHOP_ATTENDANCE_AUTOMATIC): its attendance is recorded by the accepted join.
+     *
+     * A correction AFTER the sheet was confirmed (a manager changing present -> absent, say) changes the attendance and nothing else
+     * about the past: the evaluation eligibility follows the corrected rows (ProgramEvaluationService::stillQualifies, so the form
+     * reads `not_eligible` and a submit is 403 NOT_ELIGIBLE), while the «تم تسجيل حضورك» notice already sent at the confirmation stays
+     * on record exactly as it was sent (its platform_notifications / program_notifications rows are neither deleted nor rewritten) and
+     * no new notice is sent for the correction (approve() announces once per meeting).
      *
      * @param  list<array{user_id: int, status: string, source?: string|null, notes?: string|null}>  $rows
      *
@@ -505,6 +559,39 @@ class ProgramAttendanceService
         }
 
         ProgramAttendance::query()->insertOrIgnore($payload);
+    }
+
+    /** The history of an absent / excused row an accepted EMC join turned into present (see recordJoinPresence). */
+    /** @param array{status: string, source: string, confirmed_by: ?int, confirmed_at: ?string, notes: ?string} $old */
+    private function auditJoinUpgrade(ProgramOccurrence $occurrence, User $user, int $attendanceId, array $old, string $stamp, ?Attendance $legacy): void
+    {
+        \App\Services\AuditLogService::log(
+            action: 'UPDATE',
+            entityType: 'ProgramAttendance',
+            entityId: $attendanceId,
+            entityName: 'حضور اللقاء #'.$occurrence->id.' للمشارك #'.$user->id,
+            oldValues: $old,
+            newValues: [
+                'status'       => ProgramAttendance::PRESENT,
+                'source'       => ProgramAttendance::SOURCE_EMC,
+                'confirmed_by' => null,
+                'confirmed_at' => $stamp,
+            ],
+            extra: [
+                'reason'         => 'emc_join_upgrade',
+                'occurrence_id'  => (int) $occurrence->id,
+                'course_id'      => (int) $occurrence->course_id,
+                'user_id'        => (int) $user->id,
+                'first_join_at'  => $stamp,
+                'legacy_before'  => $legacy === null ? null : [
+                    'status'        => (string) $legacy->status,
+                    'checked_in_at' => $legacy->checked_in_at !== null ? \Carbon\Carbon::parse($legacy->checked_in_at)->utc()->format('Y-m-d H:i:s') : null,
+                    'notes'         => $legacy->notes,
+                ],
+            ],
+            description: 'تحويل الحضور إلى «حاضر» تلقائيًا بعد انضمام مقبول عبر EMC (كان: '.$old['status'].' / '.$old['source'].').',
+            changedFields: ['status', 'source', 'confirmed_by', 'confirmed_at'],
+        );
     }
 
     /** @throws ProgramJourneyException */
@@ -772,7 +859,11 @@ class ProgramAttendanceService
      *
      * @param  list<array<string, mixed>>  $payload  the program_attendances rows just written (user_id, status, notes)
      */
-    private function mirrorToLegacy(ProgramOccurrence $occurrence, array $payload, \DateTimeInterface $at): void
+    /**
+     * `$keepNotes`: the legacy row's notes are left as they are (the EMC join carries no notes of its own); `$checkedInAt`: the time
+     * recorded as the check-in of an attended row (default `$at`, the time of the write).
+     */
+    private function mirrorToLegacy(ProgramOccurrence $occurrence, array $payload, \DateTimeInterface $at, bool $keepNotes = false, ?\DateTimeInterface $checkedInAt = null): void
     {
         if ($occurrence->course_session_id === null || $payload === []) {
             return;
@@ -780,6 +871,7 @@ class ProgramAttendanceService
 
         $classGroupId = CourseSession::withTrashed()->whereKey($occurrence->course_session_id)->value('class_group_id');
         $stamp        = $at->format('Y-m-d H:i:s');
+        $checkedIn    = ($checkedInAt ?? $at)->format('Y-m-d H:i:s');
 
         $userIds  = array_map(fn (array $r) => (int) $r['user_id'], $payload);
         $existing = Attendance::query()->where('course_session_id', $occurrence->course_session_id)->whereIn('user_id', $userIds)->pluck('id', 'user_id');
@@ -792,9 +884,12 @@ class ProgramAttendanceService
                 'class_group_id' => $classGroupId,
                 'status'         => $status,
                 'notes'          => $row['notes'],
-                'checked_in_at'  => in_array($status, ProgramAttendance::ATTENDED, true) ? $stamp : null,
+                'checked_in_at'  => in_array($status, ProgramAttendance::ATTENDED, true) ? $checkedIn : null,
                 'updated_at'     => $stamp,
             ];
+            if ($keepNotes && $existing->has((int) $row['user_id'])) {
+                unset($values['notes']);
+            }
 
             if ($existing->has((int) $row['user_id'])) {
                 Attendance::query()->whereKey($existing[(int) $row['user_id']])->update($values);

@@ -343,7 +343,8 @@ class ProgramAttendanceRound4Test extends TestCase
 
     // ── 4. evaluation eligibility, re-checked on the form ────────────────────
 
-    public function test_an_invitee_who_no_longer_qualifies_sees_not_eligible_and_cannot_submit(): void
+    /** r5 (4): a correction after the notice flips the eligibility, and the notice already sent stays exactly as it was, with no new one. */
+    public function test_an_invitee_who_no_longer_qualifies_sees_not_eligible_and_cannot_submit_and_the_earlier_notice_stays_as_sent(): void
     {
         Mail::fake();
         $course = $this->program('course');
@@ -365,6 +366,14 @@ class ProgramAttendanceRound4Test extends TestCase
         $token = $m[1];
         $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertOk()->assertJsonPath('state', 'open');
 
+        // the «تم تسجيل حضورك» notice went out once, at the confirmation: snapshot every notice row of this person
+        $notices = fn () => [
+            \Illuminate\Support\Facades\DB::table('platform_notifications')->where('user_id', $person->id)->orderBy('id')->get()->map(fn ($r) => (array) $r)->all(),
+            \Illuminate\Support\Facades\DB::table('program_notifications')->where('recipient_user_id', $person->id)->orderBy('id')->get()->map(fn ($r) => (array) $r)->all(),
+        ];
+        $before = $notices();
+        $this->assertCount(1, collect($before[0])->where('type', 'attendance_marked'), 'one attendance notice was sent');
+
         // a manager corrects the confirmed sheet: the person was absent after all
         Sanctum::actingAs($manager);
         $this->putJson($this->sheet('admin', $course, $occ), ['rows' => [['user_id' => $person->id, 'status' => 'absent']]])->assertOk();
@@ -376,6 +385,109 @@ class ProgramAttendanceRound4Test extends TestCase
             ->assertStatus(403)->assertJsonPath('code', 'NOT_ELIGIBLE')->assertJsonPath('state', 'not_eligible');
         $this->assertSame(0, ProgramEvaluationResponse::query()->count());
         $this->assertNull(ProgramEvaluationInvitation::query()->value('answered_at'));
+
+        // the earlier notice is history: still there, unchanged, and the correction sent nothing new
+        $this->assertSame($before, $notices());
+    }
+
+    /**
+     * r5 (1): an accepted EMC join upgrades an earlier absent row to present / emc and the previous state is kept in the audit log (the
+     * row's notes untouched); the upgraded participant of the LIVE workshop is invited once after end + 30; an ended old workshop with
+     * absent rows and no new join is never evaluated.
+     */
+    public function test_a_join_upgrade_keeps_the_previous_state_and_only_the_live_workshop_is_evaluated_once(): void
+    {
+        Mail::fake();
+        $manager = $this->person('programs_manager');
+
+        // an old workshop that ended live yesterday, its participant marked absent by hand, nobody joined through EMC
+        $this->at('2026-12-09 07:00:00');
+        $old = $this->program('workshop');
+        $oldOcc = $this->meeting($old, '2026-12-09 08:00:00', '2026-12-09 09:00:00');
+        $oldPerson = $this->person();
+        $this->enroll($oldPerson, $old);
+        ProgramAttendance::query()->create(['occurrence_id' => $oldOcc->id, 'user_id' => $oldPerson->id, 'status' => 'absent', 'source' => 'sheet', 'confirmed_by' => $manager->id, 'confirmed_at' => now()]);
+        $this->at('2026-12-09 09:30:00');
+        $this->sendEvaluations();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+
+        // today's workshop: the participant was marked absent (with a note) before his accepted join
+        $this->at('2026-12-10 09:00:00');
+        $workshop = $this->program('workshop');
+        $occ = $this->meeting($workshop, '2026-12-10 10:00:00', '2026-12-10 12:00:00');
+        $person = $this->person();
+        $this->enroll($person, $workshop);
+        $row = ProgramAttendance::query()->create([
+            'occurrence_id' => $occ->id, 'user_id' => $person->id, 'status' => 'absent', 'source' => 'sheet',
+            'confirmed_by' => $manager->id, 'confirmed_at' => '2026-12-10 08:30:00', 'notes' => 'ملاحظة سابقة',
+        ]);
+
+        $this->at('2026-12-10 10:05:00');
+        $this->join($person, $workshop)->assertOk();
+        $row->refresh();
+        $this->assertSame(['present', 'emc', null, '2026-12-10 10:05:00', 'ملاحظة سابقة'],
+            [$row->status, $row->source, $row->confirmed_by, $row->confirmed_at->clone()->utc()->format('Y-m-d H:i:s'), $row->notes]);
+
+        $audit = \App\Models\AuditLog::query()->where('entity_type', 'ProgramAttendance')->where('entity_id', $row->id)->get();
+        $this->assertCount(1, $audit, 'one history entry for the upgrade');
+        $entry = $audit->first();
+        $this->assertSame('UPDATE', $entry->action);
+        $this->assertSame($person->id, (int) $entry->user_id, 'changed by the participant\'s own join');
+        $old_values = $entry->old_values;
+        $this->assertSame(['absent', 'sheet', $manager->id, '2026-12-10 08:30:00', 'ملاحظة سابقة'],
+            [$old_values['status'], $old_values['source'], $old_values['confirmed_by'], $old_values['confirmed_at'], $old_values['notes']]);
+        $this->assertSame(['present', 'emc'], [$entry->new_values['status'], $entry->new_values['source']]);
+        $this->assertSame('emc_join_upgrade', $entry->metadata['reason']);
+        $this->assertSame($occ->id, $entry->metadata['occurrence_id']);
+
+        // a second join changes nothing and writes no second history entry
+        $this->join($person, $workshop)->assertOk();
+        $this->assertSame(1, \App\Models\AuditLog::query()->where('entity_type', 'ProgramAttendance')->count());
+
+        // the evaluation: nothing before end + 30, then the upgraded participant once; never the old workshop
+        $this->at('2026-12-10 12:29:00');
+        $this->sendEvaluations();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+        $this->at('2026-12-10 12:30:00');
+        $this->sendEvaluations();
+        $this->sendEvaluations();
+        $this->assertSame([[$workshop->id, $person->id]], ProgramEvaluationInvitation::query()->get(['course_id', 'user_id'])->map(fn ($i) => [(int) $i->course_id, (int) $i->user_id])->all());
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->where('course_id', $old->id)->count(), 'the ended old workshop is never evaluated');
+    }
+
+    /** r5 review: a hand-set absent row only in the LEGACY table: the join's history entry carries it, and the legacy notes stay. */
+    public function test_a_join_over_a_legacy_only_absent_row_audits_the_legacy_state_and_keeps_the_legacy_notes(): void
+    {
+        $workshop = $this->program('workshop');
+        [$session, $occ] = $this->linkedMeeting($workshop, '2026-12-10 10:00:00', '2026-12-10 12:00:00');
+        $person = $this->person();
+        $this->enroll($person, $workshop);
+        $legacy = Attendance::query()->create(['course_session_id' => $session->id, 'user_id' => $person->id, 'status' => 'excused', 'notes' => 'ملاحظة المدرب']);
+        $this->assertSame(0, ProgramAttendance::query()->count());
+
+        $this->at('2026-12-10 10:05:00');
+        $this->join($person, $workshop)->assertOk();
+        $this->at('2026-12-10 10:07:00');
+        $this->join($person, $workshop)->assertOk();   // a second join changes nothing
+
+        $row = ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('user_id', $person->id)->firstOrFail();
+        $this->assertSame(['present', 'emc'], [$row->status, $row->source]);
+
+        $audit = \App\Models\AuditLog::query()->where('entity_type', 'ProgramAttendance')->get();
+        $this->assertCount(1, $audit);
+        $entry = $audit->first();
+        $this->assertSame($row->id, (int) $entry->entity_id);
+        $this->assertSame(['excused', 'legacy', null, 'ملاحظة المدرب'],
+            [$entry->old_values['status'], $entry->old_values['source'], $entry->old_values['confirmed_by'], $entry->old_values['notes']]);
+        $this->assertSame('emc_join_upgrade', $entry->metadata['reason']);
+        $this->assertSame(['excused', 'ملاحظة المدرب'], [$entry->metadata['legacy_before']['status'], $entry->metadata['legacy_before']['notes']]);
+
+        // the legacy row: present, its notes untouched, checked in at the FIRST accepted join
+        $legacy->refresh();
+        $this->assertSame('present', $legacy->status);
+        $this->assertSame('ملاحظة المدرب', $legacy->notes);
+        $this->assertSame('2026-12-10 10:05:00', \Carbon\Carbon::parse($legacy->checked_in_at)->utc()->format('Y-m-d H:i:s'));
+        $this->assertSame(1, Attendance::query()->where('course_session_id', $session->id)->count());
     }
 
     public function test_a_backfilled_past_workshop_sends_no_invitation(): void

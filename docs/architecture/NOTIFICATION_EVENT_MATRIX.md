@@ -205,6 +205,14 @@ listed here and not in the table above. Delivery goes through the same `SendPlat
 Both payment types are recoverable: if the first webhook delivery committed the case but died before the notifications were stored, a later Stripe
 retry re-sends them (only for a case at least one minute old with a missing row, so deliveries arriving together never race).
 
+## Program journey: attendance corrected after its notice
+
+A program-journey meeting announces `attendance_marked` («تم تسجيل حضورك») once, when its sheet is confirmed
+(`ProgramAttendanceService::approve`). A later correction by programs management (present -> absent, for example) changes the
+attendance only: the evaluation eligibility follows the corrected rows (`ProgramEvaluationService::stillQualifies`: the form reads
+`not_eligible`, a submit is 403 `NOT_ELIGIBLE`), the notice already sent stays in `platform_notifications` / `program_notifications`
+exactly as it was sent (never deleted or rewritten), and no new notice is sent for the correction.
+
 ## Quiet-hours interaction
 
 Unchanged from Pass C: in-app is written immediately regardless of quiet hours; only push/SMS are delayed (never discarded) to the user's configured end time, unless `urgent` (always `false` in this policy — see table above).

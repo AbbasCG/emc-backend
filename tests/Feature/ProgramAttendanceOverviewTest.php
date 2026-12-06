@@ -243,7 +243,8 @@ class ProgramAttendanceOverviewTest extends TestCase
         $this->assertSame([$inside->id], $ids(['instructor_id' => $a->id, 'to' => '2026-12-15']));
 
         $filtered = $this->getJson(self::URL.'?program_type=course&from=2026-12-01')->assertOk();
-        $filtered->assertJsonPath('filters', ['from' => '2026-12-01', 'to' => null, 'program_type' => 'course', 'instructor_id' => null]);
+        $filtered->assertJsonPath('filters', ['from' => '2026-12-01', 'to' => null, 'program_type' => 'course', 'instructor_id' => null, 'focus' => null]);
+        $this->getJson(self::URL.'?focus=everything')->assertUnprocessable()->assertJsonValidationErrors('focus');
         $filtered->assertJsonPath('totals.programs', 1);
         $this->assertCount(2, $filtered->json('instructors'), 'the instructor list does not shrink with the filters');
 
@@ -280,6 +281,93 @@ class ProgramAttendanceOverviewTest extends TestCase
         $row = $this->find($this->getJson(self::URL)->assertOk()->json(), $course->id);
         $this->assertSame([2, 2, 0], [$row['registered'], $row['present'], $row['not_joined']]);
         $this->assertEquals(100.0, $row['attendance_rate']);
+    }
+
+    /** r5: the totals cover every match whatever the page or focus; `focus` narrows the list on the server, before pagination. */
+    public function test_totals_ignore_page_and_focus_and_the_focus_narrows_the_list_before_pagination(): void
+    {
+        $expected = ['pending' => [], 'not_joined' => [], 'absences' => [], 'evaluations' => []];
+        $all = [];
+        for ($i = 0; $i < 45; $i++) {
+            $at = now()->subDays(1)->subHours($i)->startOfHour();
+            if ($i % 3 === 0) {                                  // 15 workshops: 5 registered, 4 joined → not_joined 1
+                [$w, , $students] = $this->workshop(null, $at);
+                $this->invite($w, $students[0], true, false);
+                $expected['not_joined'][] = $w->id;
+                $expected['evaluations'][] = $w->id;
+                $all[] = $w->id;
+                continue;
+            }
+            $course = $this->program('course');                  // 30 courses
+            $occ    = $this->meeting($course, 1, $at);
+            [$s1, $s2] = $this->enroll($course, 2);
+            $this->mark($occ, $s1, 'present');
+            if ($i % 2 === 0) {
+                $this->mark($occ, $s2, 'absent');
+                $expected['absences'][] = $course->id;
+            }
+            if ($i % 4 === 0) {
+                ProgramAttendanceSheet::query()->create(['occurrence_id' => $occ->id, 'status' => 'approved', 'approved_at' => now()]);
+            } else {
+                $expected['pending'][] = $course->id;
+            }
+            if ($i % 5 === 0) {
+                $this->invite($course, $s1, true, true);
+                $expected['evaluations'][] = $course->id;
+            }
+            $all[] = $course->id;
+        }
+
+        Sanctum::actingAs($this->user('programs_manager'));
+        $queries = function (string $query) {
+            DB::flushQueryLog();
+            DB::enableQueryLog();
+            $json = $this->getJson(self::URL.'?'.$query)->assertOk()->json();
+            $n = count(DB::getQueryLog());
+            DB::disableQueryLog();
+
+            return [$json, $n];
+        };
+        $walk = function (?string $focus) use ($queries) {
+            $ids = [];
+            $pages = [];
+            $page = 1;
+            do {
+                [$json, $n] = $queries(http_build_query(array_filter(['focus' => $focus, 'page' => $page])));
+                $pages[] = [$json, $n];
+                $ids = array_merge($ids, array_column($json['programs'], 'course_id'));
+                $last = $json['pagination']['last_page'];
+            } while (++$page <= $last);
+
+            return [$ids, $pages];
+        };
+        $sorted = fn (array $v) => collect($v)->map(fn ($id) => (int) $id)->sort()->values()->all();
+
+        [$ids, $pages] = $walk(null);
+        $this->assertCount(3, $pages);
+        $totals = $pages[0][0]['totals'];
+        $this->assertSame(45, $totals['programs']);
+        $this->assertSame($sorted($all), $sorted($ids), 'every program once across the pages');
+        $this->assertSame(count($ids), count(array_unique($ids)));
+        foreach ($pages as [$json, $n]) {
+            $this->assertSame($totals, $json['totals'], 'the totals do not change with the page');
+            $this->assertSame($pages[0][1], $n, 'the query count does not change with the page');
+        }
+
+        foreach ($expected as $focus => $want) {
+            [$ids, $focusPages] = $walk($focus);
+            $this->assertSame($sorted($want), $sorted($ids), "focus={$focus}: exactly the matching programs");
+            $this->assertSame(count($ids), count(array_unique($ids)), "focus={$focus}: no duplicates");
+            foreach ($focusPages as [$json, $n]) {
+                $this->assertSame($totals, $json['totals'], "focus={$focus}: the totals do not change");
+                $this->assertSame($focus, $json['filters']['focus']);
+                $this->assertSame(count($want), $json['pagination']['total']);
+                $this->assertSame((int) max(1, ceil(count($want) / 20)), $json['pagination']['last_page']);
+                $this->assertLessThanOrEqual($pages[0][1], $n, "focus={$focus}: no extra queries");
+            }
+        }
+        $this->assertGreaterThan(20, count($expected['pending']), 'the pending focus spans more than one page');
+        $this->assertGreaterThan(20, count($expected['evaluations']));
     }
 
     public function test_the_query_count_does_not_grow_with_the_number_of_programs(): void

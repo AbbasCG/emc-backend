@@ -21,6 +21,8 @@ class ProgramAttendanceOverviewController extends Controller
             'program_type'  => 'nullable|in:'.implode(',', ProgramAttendanceOverviewService::TYPES),
             'instructor_id' => 'nullable|integer|min:1',
             'page'          => 'nullable|integer|min:1',
+            // narrows the program LIST (before pagination); the totals never change with it
+            'focus'         => 'nullable|in:'.implode(',', ProgramAttendanceOverviewService::FOCUSES),
         ]);
 
         // rates keep their decimal (80.0, not 80) as in the contract

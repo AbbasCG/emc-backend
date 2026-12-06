@@ -205,6 +205,10 @@ class SessionAttendanceController extends Controller
             'can_approve'   => $canApprove,
             // where the approval happens: programs management approves from the program page, the assigned instructor from his own
             'approver'      => $canApprove ? ($manager ? 'manager' : 'instructor') : null,
+            // r5: a journey COURSE meeting accepts present | absent only on this screen (the save answers 422 INVALID_STATUS otherwise), so
+            // the screen hides «متأخر» / «معذور». null = not applicable: a workshop's sheet is read-only on this screen (its attendance is
+            // recorded by the accepted EMC join, every write is 409 WORKSHOP_ATTENDANCE_AUTOMATIC)
+            'allowed_statuses' => $kind === ProgramAttendanceSignal::KIND_COURSE ? ProgramAttendance::SHEET_STATUSES : null,
         ];
     }
 

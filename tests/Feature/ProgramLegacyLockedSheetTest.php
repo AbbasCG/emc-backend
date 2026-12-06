@@ -105,6 +105,7 @@ class ProgramLegacyLockedSheetTest extends TestCase
             ->assertJsonPath('data.program_sheet.occurrence_id', $occurrence->id)
             ->assertJsonPath('data.program_sheet.course_id', $course->id)
             ->assertJsonPath('data.program_sheet.kind', 'course')
+            ->assertJsonPath('data.program_sheet.allowed_statuses', ['present', 'absent'])   // r5: the old screen hides late / excused
             ->assertJsonPath('data.program_sheet.legacy_locked', true)
             ->assertJsonPath('data.program_sheet.can_approve', true)
             ->assertJsonPath('data.program_sheet.approver', 'instructor');

@@ -39,7 +39,17 @@ final class ProgramAttendanceOverviewService
     public const TYPES = ['workshop', 'course'];
 
     /**
-     * @param  array{from?: ?string, to?: ?string, program_type?: ?string, instructor_id?: int|string|null, page?: int|string|null}  $filters
+     * `focus` narrows the program LIST over every match, before pagination (the same definitions the page used on the client):
+     *   pending     = sheets_pending > 0
+     *   not_joined  = a workshop with not_joined > 0
+     *   absences    = a course with at least one absent row in a non-cancelled meeting (= a meeting with absent > 0)
+     *   evaluations = evaluations.sent > 0
+     * The totals are computed from ALL programs matching from / to / program_type / instructor_id: never from the focus or the page.
+     */
+    public const FOCUSES = ['pending', 'not_joined', 'absences', 'evaluations'];
+
+    /**
+     * @param  array{from?: ?string, to?: ?string, program_type?: ?string, instructor_id?: int|string|null, page?: int|string|null, focus?: ?string}  $filters
      */
     public function overview(array $filters): array
     {
@@ -48,6 +58,7 @@ final class ProgramAttendanceOverviewService
         $type         = $filters['program_type'] ?? null;
         $instructorId = isset($filters['instructor_id']) && $filters['instructor_id'] !== null ? (int) $filters['instructor_id'] : null;
         $page         = max(1, (int) ($filters['page'] ?? 1));
+        $focus        = isset($filters['focus']) && in_array($filters['focus'], self::FOCUSES, true) ? $filters['focus'] : null;
         $now          = CarbonImmutable::now('UTC');
 
         $candidates = $this->candidates($from, $to, $instructorId);
@@ -68,9 +79,21 @@ final class ProgramAttendanceOverviewService
         $evaluation = $this->evaluations($ids);
         $instructors = $this->instructors();
 
-        $total    = count($ids);
+        // the focus narrows the LIST only (the totals below stay those of every match); pure PHP over the grouped results above
+        $listed = $focus === null ? $candidates : $candidates->filter(function (Course $c) use ($focus, $workshops, $pending, $notJoined, $attendance, $evaluation) {
+            $id = (int) $c->id;
+
+            return match ($focus) {
+                'pending'     => ! isset($workshops[$id]) && (int) ($pending[$id] ?? 0) > 0,
+                'not_joined'  => isset($workshops[$id]) && (int) ($notJoined[$id] ?? 0) > 0,
+                'absences'    => ! isset($workshops[$id]) && (int) ($attendance[$id]['absences'] ?? 0) > 0,
+                'evaluations' => (int) ($evaluation[$id]['sent'] ?? 0) > 0,
+            };
+        });
+
+        $total    = $listed->count();
         $lastPage = max(1, (int) ceil($total / self::PER_PAGE));
-        $pageRows = $candidates->values()->slice(($page - 1) * self::PER_PAGE, self::PER_PAGE)->values();
+        $pageRows = $listed->values()->slice(($page - 1) * self::PER_PAGE, self::PER_PAGE)->values();
 
         $pageCourseIds = $pageRows->map(fn (Course $c) => (int) $c->id)->filter(fn ($id) => ! isset($workshops[$id]))->values()->all();
         $meetings      = $this->meetings($pageCourseIds, $registered, $now);
@@ -121,10 +144,11 @@ final class ProgramAttendanceOverviewService
                 'to'            => $to,
                 'program_type'  => $type,
                 'instructor_id' => $instructorId,
+                'focus'         => $focus,
             ],
             'instructors' => collect($instructors)->map(fn ($name, $id) => ['id' => (int) $id, 'name' => $name])->values()->all(),
             'totals'      => [
-                'programs'             => $total,
+                'programs'             => count($ids),
                 'registered'           => $totRegistered,
                 'present'              => $totPresent,
                 'attendance_rate'      => $this->rate($totPresent, $totRegistered),

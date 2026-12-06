@@ -1387,7 +1387,10 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->assertStringNotContainsString($token, json_encode(\Illuminate\Support\Facades\DB::table('program_evaluation_invitations')->get()));
         $this->assertStringNotContainsString($token, json_encode(\Illuminate\Support\Facades\DB::table('program_notifications')->get()));
         $this->assertStringNotContainsString($token, json_encode(\Illuminate\Support\Facades\DB::table('notification_logs')->get()));
-        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => substr($token, 0, 47).'x'])->assertOk()->assertJsonPath('state', 'invalid');
+        // a wrong token GUARANTEED to differ from the real one (its last character replaced by a different one)
+        $wrong = substr($token, 0, -1).(substr($token, -1) === 'x' ? 'y' : 'x');
+        $this->assertNotSame($token, $wrong);
+        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $wrong])->assertOk()->assertJsonPath('state', 'invalid');
         $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $inv->token_hash])->assertOk()->assertJsonPath('state', 'invalid');   // the hash is not a credential
         $this->pub(null, 'POST', '/api/program-evaluations/submit', ['token' => $inv->token_hash, 'answers' => $this->validAnswers()])->assertStatus(404);
         $this->assertSame(0, ProgramEvaluationResponse::query()->count());

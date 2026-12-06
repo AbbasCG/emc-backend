@@ -192,6 +192,10 @@ class ProgramEvaluationService
      * Does this person still qualify? Confirmed present / late in at least one non-cancelled meeting (the sheet rows, or the legacy
      * attendance of a meeting that has no sheet rows at all), AND not holding only registrations that ended (a person with no
      * registration row at all, like a walk-in the instructor confirmed, still qualifies).
+     *
+     * It reads the attendance as it is NOW: a confirmed course sheet corrected after its «تم تسجيل حضورك» notice (present -> absent)
+     * makes the person stop qualifying (inspect `not_eligible`, submit 403 NOT_ELIGIBLE). The earlier notice is history: it stays in
+     * the record as it was sent, is never deleted or rewritten, and the correction sends no new notice.
      */
     public function stillQualifies(Course $course, User $user): bool
     {
