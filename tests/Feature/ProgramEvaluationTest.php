@@ -23,6 +23,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Middleware\ThrottleRequests;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -430,7 +431,12 @@ class ProgramEvaluationTest extends TestCase
     public function test_the_mail_renders_in_arabic_with_one_button_and_no_meeting_link(): void
     {
         $url  = 'https://emc.test/evaluate#t='.str_repeat('a', 48);
-        $html = (new ProgramEvaluationInviteMail('ورشة التقييم', 'workshop', $url, 30, 'سارة', null, null, 'نبذة قصيرة'))->render();
+        // round 6: the validity line is the program's real end in Amsterdam time (13:30 in January = 12:30 UTC), or «no end»
+        $html = (new ProgramEvaluationInviteMail('ورشة التقييم', 'workshop', $url, Carbon::parse('2027-01-10 12:30:00', 'UTC'), 'سارة', null, null, 'نبذة قصيرة'))->render();
+        $this->assertStringContainsString('10/01/2027 13:30', $html);
+        $this->assertStringContainsString('بتوقيت هولندا', $html);
+        $this->assertStringNotContainsString('يومًا', $html);
+        $this->assertStringContainsString('بدون موعد انتهاء', (new ProgramEvaluationInviteMail('ورشة', 'workshop', $url, null))->render());
 
         $this->assertStringContainsString('dir="rtl"', $html);
         $this->assertStringContainsString('تقييم الورشة', $html);
@@ -439,12 +445,16 @@ class ProgramEvaluationTest extends TestCase
         $this->assertStringContainsString($url, $html);
         $this->assertStringNotContainsString('meet.', $html);
         $this->assertSame('قيّم الدورة «س» — مركز EMC', ProgramEvaluationInviteMail::subjectFor('س', 'course'));
-        $this->assertStringContainsString('تقييم الدورة', (new ProgramEvaluationInviteMail('دورة', 'course', $url, 30))->render());
+        $this->assertStringContainsString('تقييم الدورة', (new ProgramEvaluationInviteMail('دورة', 'course', $url, now()->addDays(30)))->render());
     }
 
     // ── public API ───────────────────────────────────────────────────────────
 
-    /** @return array{0: string, 1: ProgramEvaluationInvitation} */
+    /**
+     * Round 6 (on purpose): inspect / submit require the INVITEE's sign-in, so the issued invitation's own user is signed in here.
+     *
+     * @return array{0: string, 1: ProgramEvaluationInvitation}
+     */
     private function issued(string $kind = 'workshop'): array
     {
         Mail::fake();
@@ -452,7 +462,23 @@ class ProgramEvaluationTest extends TestCase
         $mail = Mail::sent(ProgramEvaluationInviteMail::class)->first();
         preg_match('#\#t=([A-Za-z0-9]{48})$#', $mail->evaluateUrl, $m);
 
-        return [$m[1], ProgramEvaluationInvitation::query()->latest('id')->firstOrFail()];
+        $invitation = ProgramEvaluationInvitation::query()->latest('id')->firstOrFail();
+        Sanctum::actingAs(User::query()->findOrFail($invitation->user_id));
+
+        return [$m[1], $invitation];
+    }
+
+    /** Round 6: expiry is the PROGRAM's (its evaluation control), not the invitation's own expires_at column. */
+    private function expireProgram(int $courseId, ?Carbon $at = null): void
+    {
+        \App\Models\ProgramEvaluationControl::query()->where('course_id', $courseId)
+            ->update(['validity_mode' => 'custom', 'custom_expires_at' => $at ?? now()->subMinute(), 'expires_at' => $at ?? now()->subMinute()]);
+    }
+
+    private function unexpireProgram(int $courseId): void
+    {
+        \App\Models\ProgramEvaluationControl::query()->where('course_id', $courseId)
+            ->update(['validity_mode' => 'none', 'custom_expires_at' => null, 'expires_at' => null]);
     }
 
     private function runReady(string $kind): void
@@ -505,10 +531,11 @@ class ProgramEvaluationTest extends TestCase
             ->assertJsonPath('state', 'invalid')->assertJsonPath('code', 'INVALID')->assertJsonPath('questions', []);
         $this->postJson('/api/program-evaluations/inspect', [])->assertStatus(422);
 
-        $inv->forceFill(['expires_at' => now()->subMinute()])->save();
+        $this->expireProgram($inv->course_id);
         $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertOk()->assertJsonPath('state', 'expired')->assertJsonPath('questions', []);
 
-        $inv->forceFill(['expires_at' => now()->addDay(), 'answered_at' => now()])->save();
+        $this->unexpireProgram($inv->course_id);
+        $inv->forceFill(['answered_at' => now()])->save();
         $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertOk()->assertJsonPath('state', 'answered')->assertJsonPath('questions', []);
     }
 
@@ -542,9 +569,11 @@ class ProgramEvaluationTest extends TestCase
             ->assertStatus(404)->assertJsonPath('code', 'INVALID');
 
         // an expired, still unanswered link
-        $inv->refresh()->forceFill(['answered_at' => null, 'expires_at' => now()->subSecond()])->save();
+        $inv->refresh()->forceFill(['answered_at' => null])->save();
+        $this->expireProgram($inv->course_id, now()->subSecond());
         ProgramEvaluationResponse::query()->delete();
-        $this->postJson('/api/program-evaluations/submit', $payload)->assertStatus(410)->assertJsonPath('code', 'EXPIRED')->assertJsonPath('state', 'expired');
+        // round 6: the code is EVALUATION_EXPIRED (the program's evaluation ended), still 410
+        $this->postJson('/api/program-evaluations/submit', $payload)->assertStatus(410)->assertJsonPath('code', 'EVALUATION_EXPIRED')->assertJsonPath('state', 'expired');
         $this->assertSame(0, ProgramEvaluationResponse::query()->count());
     }
 

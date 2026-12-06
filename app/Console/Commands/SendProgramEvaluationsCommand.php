@@ -13,6 +13,10 @@ use Illuminate\Console\Command;
  * Never retroactive: a program whose last meeting was recorded only AFTER it ended (a backfilled past program) is not evaluated; the
  * command says how many programs were left out because of that. The central email pause DELAYS the invitations (they go out on a later
  * run once it is lifted); a person who switched the mail off is recorded as skipped and not asked again.
+ *
+ * Round 6: a program whose own evaluation is paused, cancelled or expired is listed as «skipped course #N: evaluation_paused |
+ * evaluation_cancelled | evaluation_expired» (in a dry run too) and gets nothing. A mail withheld at send time because its program was
+ * paused is sent again, once, on the first run after the program is reopened.
  */
 class SendProgramEvaluationsCommand extends Command
 {
@@ -39,9 +43,16 @@ class SendProgramEvaluationsCommand extends Command
         }
         $this->info(($dryRun ? '[dry-run] ' : '')."programs checked: {$stats['courses']}, ready: {$stats['eligible']}, "
             .($dryRun
-                ? "would invite: {$stats['recipients']}"
+                ? "would invite: {$stats['recipients']}, would re-send (withheld while paused): {$stats['would_resend']}"
                 : "invited: {$stats['sent']}, already invited: {$stats['duplicates']}, failed: {$stats['failed']}, "
-                    ."delayed (email paused): {$stats['delayed']}, opted out: {$stats['opted_out']}, no longer qualifying: {$stats['dropped']}"));
+                    ."delayed (email paused): {$stats['delayed']}, opted out: {$stats['opted_out']}, no longer qualifying: {$stats['dropped']}, "
+                    ."re-sent after reopening: {$stats['resent']}"));
+        if ($stats['withheld_waiting'] > 0) {
+            $this->line("withheld invitations waiting for their program to be reopened: {$stats['withheld_waiting']}");
+        }
+        if ($stats['withheld_final'] > 0) {
+            $this->line(($dryRun ? '[dry-run] would close' : 'closed')." withheld invitations whose program was cancelled, expired or unpublished: {$stats['withheld_final']}");
+        }
         $this->line("programs skipped because their meetings were recorded after they ended (no retroactive invitations): {$stats['retroactive']}");
 
         return $stats['failed'] > 0 ? self::FAILURE : self::SUCCESS;

@@ -48,6 +48,7 @@ class ProgramNotificationSender
         string $subject,
         array $payload = [],
         ?string $scheduleHash = null,
+        array $logPayload = [],   // extra keys for the notification_logs payload (e.g. the evaluation's invitation_id + mail_round)
     ): ?ProgramNotification {
         $dedupeKey = mb_substr($dedupeKey, 0, 190);
 
@@ -78,7 +79,7 @@ class ProgramNotificationSender
             $row = $existing->fresh();
         }
 
-        return self::dispatchRow($row, $email, $name, $user?->id, $mailable, $subject, $course->id, $occurrence?->id) === ProgramNotification::FAILED
+        return self::dispatchRow($row, $email, $name, $user?->id, $mailable, $subject, $course->id, $occurrence?->id, $logPayload) === ProgramNotification::FAILED
             ? null
             : $row->fresh();
     }
@@ -124,6 +125,7 @@ class ProgramNotificationSender
         string $subject,
         int $courseId,
         ?int $occurrenceId = null,
+        array $logPayload = [],
     ): string {
         // an address that can never receive mail is a final SKIP (EmailService would return null for it too, which is how a FAILURE
         // looks as well, so the two are told apart here, before dispatching)
@@ -140,7 +142,7 @@ class ProgramNotificationSender
             $userId,
             $mailable,
             $subject,
-            ['program_notification_id' => $row->id, 'course_id' => $courseId, 'occurrence_id' => $occurrenceId],
+            ['program_notification_id' => $row->id, 'course_id' => $courseId, 'occurrence_id' => $occurrenceId] + $logPayload,
             ['related_course_id' => $courseId],
         );
 
@@ -157,7 +159,10 @@ class ProgramNotificationSender
         // is skipped now (with the log id, so nothing ever dispatches it again) instead of waiting for refresh() to notice.
         $log = NotificationLog::query()->find($logId);
         if ($log !== null && str_starts_with((string) $log->status, 'skipped')) {
-            $row->update(['status' => ProgramNotification::SKIPPED, 'notification_log_id' => $logId, 'error' => (string) $log->status]);
+            // a mail the queued job itself withheld (a sync queue runs it before we get here) keeps the precise reason it recorded
+            // (only an evaluation mail ProgramEvaluationControlService::withhold() stopped; every other type keeps the log status)
+            $atSend = ProgramEvaluationControlService::withheldReason($log->payload);
+            $row->update(['status' => ProgramNotification::SKIPPED, 'notification_log_id' => $logId, 'error' => $atSend ?? (string) $log->status]);
 
             return ProgramNotification::SKIPPED;
         }
@@ -211,10 +216,14 @@ class ProgramNotificationSender
         ];
 
         $status = $map[$log->status] ?? $row->status;
+        // a skip whose precise reason was recorded at send time (payload.skip_reason, e.g. evaluation_paused) keeps the ledger's own error
+        $keepReason = $status === ProgramNotification::SKIPPED && ProgramEvaluationControlService::withheldReason($log->payload) !== null
+            && trim((string) $row->error) !== '';
         $row->forceFill([
             'status'  => $status,
             'sent_at' => $log->sent_at ?? $row->sent_at,
-            'error'   => $status === ProgramNotification::FAILED ? ($log->error_message ?: 'failed') : ($status === ProgramNotification::SKIPPED ? $log->status : null),
+            'error'   => $status === ProgramNotification::FAILED ? ($log->error_message ?: 'failed')
+                : ($status === ProgramNotification::SKIPPED ? ($keepReason ? $row->error : $log->status) : null),
         ])->save();
 
         return $row;

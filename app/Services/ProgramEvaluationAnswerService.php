@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Course;
+use App\Models\ProgramEvaluationControl;
 use App\Models\ProgramEvaluationInvitation;
 use App\Models\ProgramEvaluationResponse;
 use App\Models\User;
@@ -23,6 +24,13 @@ use Illuminate\Support\Facades\DB;
  * NOT_ELIGIBLE (round 4): the invitee no longer qualifies RIGHT NOW (ProgramEvaluationService::stillQualifies: no present / late row left,
  * or only ended registrations), e.g. a manager corrected the attendance after the invitation went out. Judged after unavailable, before
  * open: inspect shows no questions, submit writes nothing (403 NOT_ELIGIBLE).
+ *
+ * ROUND 6. The link is bound to its invitee: inspect / submit require sign-in (auth:sanctum, 401) and the signed-in account must be the
+ * invitation's user (else NOT_INVITEE, 403, nothing about the program). The PROGRAM's evaluation control is the authority for expiry
+ * (ProgramEvaluationControlService, not the invitation's own expires_at column, which is a record only). Full order:
+ *   invalid -> not_invitee -> answered -> cancelled -> expired -> paused -> unavailable -> not_eligible -> open
+ * PAUSED: the same link works again once the program is reopened (unless it expired meanwhile). CANCELLED is final. Nothing is ever
+ * deleted: answers stay in the results whatever happens to the evaluation afterwards.
  */
 class ProgramEvaluationAnswerService
 {
@@ -32,6 +40,14 @@ class ProgramEvaluationAnswerService
     public const INVALID  = 'invalid';
     public const UNAVAILABLE = 'unavailable';
     public const NOT_ELIGIBLE = 'not_eligible';
+    public const NOT_INVITEE  = 'not_invitee';
+    public const PAUSED       = 'paused';
+    public const CANCELLED    = 'cancelled';
+
+    public const NOT_INVITEE_MESSAGE_AR = 'هذا الرابط مرسل إلى حساب آخر. سجّل الدخول بالحساب الذي وصلته الدعوة.';
+    public const PAUSED_MESSAGE_AR      = 'التقييم متوقف مؤقتًا. سيعمل الرابط نفسه عند إعادة فتحه.';
+    public const CANCELLED_MESSAGE_AR   = 'أُلغي هذا التقييم ولم يعد يقبل إجابات.';
+    public const EXPIRED_MESSAGE_AR     = 'انتهت صلاحية رابط التقييم.';
 
     public const NOT_ELIGIBLE_MESSAGE_AR = 'هذا التقييم متاح لمن سُجّل حضوره في البرنامج فقط.';
 
@@ -49,17 +65,33 @@ class ProgramEvaluationAnswerService
         return ProgramEvaluationInvitation::query()->where('token_hash', ProgramEvaluationInvitation::hashToken($token))->first();
     }
 
-    public function stateOf(?ProgramEvaluationInvitation $invitation): string
+    /**
+     * @param  User|null  $viewer  the signed-in account (the controllers always pass it); null only for internal callers
+     */
+    public function stateOf(?ProgramEvaluationInvitation $invitation, ?User $viewer = null): string
     {
         if ($invitation === null) {
             return self::INVALID;
         }
+        if ($viewer !== null && (int) $viewer->id !== (int) $invitation->user_id) {
+            return self::NOT_INVITEE;
+        }
         if ($invitation->answered_at !== null) {
             return self::ANSWERED;
         }
-        if ($invitation->expires_at !== null && $invitation->expires_at->lessThanOrEqualTo(now())) {
+
+        $controls = app(ProgramEvaluationControlService::class);
+        $block    = $controls->blockReason($controls->find((int) $invitation->course_id));
+        if ($block === ProgramEvaluationControlService::BLOCK_CANCELLED) {
+            return self::CANCELLED;
+        }
+        if ($block === ProgramEvaluationControlService::BLOCK_EXPIRED) {
             return self::EXPIRED;
         }
+        if ($block === ProgramEvaluationControlService::BLOCK_PAUSED) {
+            return self::PAUSED;
+        }
+
         $course = Course::withTrashed()->find($invitation->course_id);
         if (ProgramEvaluationService::unavailableReason($course) !== null) {
             return self::UNAVAILABLE;
@@ -78,36 +110,50 @@ class ProgramEvaluationAnswerService
      *
      * @return array<string, mixed>
      */
-    public function inspect(string $token): array
+    public function inspect(string $token, ?User $viewer = null): array
     {
         $invitation = $this->find($token);
-        $state      = $this->stateOf($invitation);
+        $state      = $this->stateOf($invitation, $viewer);
 
         if ($invitation === null) {
             return ['state' => $state, 'code' => strtoupper($state), 'program' => null, 'questions' => []];
         }
+        if ($state === self::NOT_INVITEE) {
+            // nothing about the program, its invitee or its state
+            return ['state' => $state, 'code' => 'NOT_INVITEE', 'program' => null, 'questions' => [], 'message_ar' => self::NOT_INVITEE_MESSAGE_AR];
+        }
 
         $course = Course::withTrashed()->find($invitation->course_id);
+
+        $extra = match ($state) {
+            self::UNAVAILABLE  => ['message_ar' => self::UNAVAILABLE_MESSAGE_AR],
+            self::NOT_ELIGIBLE => ['message_ar' => self::NOT_ELIGIBLE_MESSAGE_AR],
+            self::PAUSED       => ['message_ar' => self::PAUSED_MESSAGE_AR],
+            self::CANCELLED    => ['message_ar' => self::CANCELLED_MESSAGE_AR],
+            self::EXPIRED      => ['message_ar' => self::EXPIRED_MESSAGE_AR, 'expired_at' => ProgramEvaluationControlService::iso(
+                app(ProgramEvaluationControlService::class)->expiresOf(app(ProgramEvaluationControlService::class)->find((int) $invitation->course_id)),
+            )],
+            default            => [],
+        };
 
         return [
             'state'     => $state,
             'code'      => $state === self::OPEN ? null : strtoupper($state),
             'program'   => $course ? ['title' => (string) $course->title, 'kind' => ProgramEvaluationService::kindOf($course)] : null,
             'questions' => $state === self::OPEN ? $this->publicQuestions($invitation) : [],
-        ] + ($state === self::UNAVAILABLE ? ['message_ar' => self::UNAVAILABLE_MESSAGE_AR] : [])
-          + ($state === self::NOT_ELIGIBLE ? ['message_ar' => self::NOT_ELIGIBLE_MESSAGE_AR] : []);
+        ] + $extra;
     }
 
     /**
      * Validate and store the single response.
      *
      * @param  array<string, mixed>  $answers
-     * @return array{status: 'created'|'invalid'|'answered'|'expired'|'unavailable'|'not_eligible'|'rejected', errors?: array<string, list<string>>}
+     * @return array{status: 'created'|'invalid'|'not_invitee'|'answered'|'cancelled'|'expired'|'paused'|'unavailable'|'not_eligible'|'rejected', errors?: array<string, list<string>>}
      */
-    public function submit(string $token, array $answers): array
+    public function submit(string $token, array $answers, ?User $viewer = null): array
     {
         $invitation = $this->find($token);
-        $state      = $this->stateOf($invitation);
+        $state      = $this->stateOf($invitation, $viewer);
         if ($state !== self::OPEN) {
             return ['status' => $state];
         }
@@ -118,10 +164,12 @@ class ProgramEvaluationAnswerService
         }
 
         try {
-            return DB::transaction(function () use ($invitation, $validated) {
+            return DB::transaction(function () use ($invitation, $validated, $viewer) {
                 // the row is locked and re-read: two submits racing each other cannot both pass the «not answered» check
                 $locked = ProgramEvaluationInvitation::query()->whereKey($invitation->id)->lockForUpdate()->first();
-                $state  = $this->stateOf($locked);
+                // and the program's control row: a pause / cancel committing right now is seen before anything is written
+                ProgramEvaluationControl::query()->where('course_id', $invitation->course_id)->lockForUpdate()->first();
+                $state  = $this->stateOf($locked, $viewer);
                 if ($state !== self::OPEN) {
                     return ['status' => $state];
                 }

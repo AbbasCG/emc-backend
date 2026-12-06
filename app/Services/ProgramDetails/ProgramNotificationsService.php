@@ -6,6 +6,7 @@ use App\Http\Controllers\Admin\EmailSettingsController;
 use App\Models\Course;
 use App\Models\NotificationLog;
 use App\Models\ProgramNotification;
+use App\Services\ProgramEvaluationControlService;
 use App\Support\AmsterdamWallClock;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
@@ -33,6 +34,13 @@ final class ProgramNotificationsService
         'skipped_user_preference' => 'أوقف المستلم هذا النوع من الرسائل في تفضيلاته.',
         'skipped_disabled'        => 'هذا النوع من الرسائل موقوف من إعدادات البريد في المنصة.',
         'no_valid_recipient'      => 'لا يوجد بريد إلكتروني صالح لهذا المستلم.',
+        // round 6: an evaluation invitation stopped right before sending (payload.skip_reason of the log / the ledger error)
+        'evaluation_paused'       => 'لم تُرسل لأن تقييم البرنامج كان موقوفًا مؤقتًا؛ تُرسل دعوة جديدة مرة واحدة بعد إعادة فتحه.',
+        'evaluation_cancelled'    => 'لم تُرسل لأن تقييم البرنامج أُلغي.',
+        'evaluation_expired'      => 'لم تُرسل لأن صلاحية تقييم البرنامج انتهت.',
+        'not_eligible'            => 'لم تُرسل لأن المستلم لم يعد مؤهلًا للتقييم (تغيّر حضوره أو تسجيله).',
+        'program_unavailable'     => 'لم تُرسل لأن البرنامج أُلغي أو لم يعد منشورًا.',
+        'superseded'              => 'لم تُرسل لأنها نسخة قديمة من الدعوة حلّت محلها دعوة أحدث.',
     ];
 
     private const DETAIL_LIMIT = 300;
@@ -57,7 +65,7 @@ final class ProgramNotificationsService
 
         $logs = NotificationLog::query()
             ->whereIn('id', $page->getCollection()->pluck('notification_log_id')->filter()->all())
-            ->get(['id', 'status', 'sent_at', 'error_message', 'recipient_name'])
+            ->get(['id', 'status', 'sent_at', 'error_message', 'recipient_name', 'payload'])
             ->keyBy('id');
 
         // the course's own meeting link, kept only to be sure it can never be echoed back from a stored payload
@@ -134,7 +142,11 @@ final class ProgramNotificationsService
             return [ProgramNotification::FAILED, null];
         }
         if (str_starts_with($s, 'skipped')) {
-            return [ProgramNotification::SKIPPED, $s];
+            // the precise reason the evaluation control recorded at send time wins when it has words (e.g. evaluation_paused), else the
+            // log status; payload.skip_reason written by EmailDeliveryPolicy (e.g. not_eligible on a schedule mail) is NOT used here
+            $reason = ProgramEvaluationControlService::withheldReason($log->payload);
+
+            return [ProgramNotification::SKIPPED, is_string($reason) && isset(self::SKIP_REASONS_AR[$reason]) ? $reason : $s];
         }
 
         return [ProgramNotification::QUEUED, null];

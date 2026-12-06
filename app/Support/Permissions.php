@@ -44,6 +44,13 @@ final class Permissions
     // ── Education / Programs ─────────────────────────────────────────────────
     const VIEW_PROGRAMS    = 'view_programs';
     const MANAGE_PROGRAMS  = 'manage_programs';
+    /**
+     * Manage the post-program EVALUATION of one program: open / pause / reopen / change validity / cancel (final)
+     * (POST|PUT /api/admin/programs/{course}/evaluation-control/*). The writes need the program pages' READ gate (a programs role of
+     * ProgramAccess::MANAGER_ROLES or manage_programs) AND this permission; nothing passes by role alone. Default holders: super_admin /
+     * tech_admin (all()), admin and programs_manager (forRole + their role rows); NOT department_manager. Revocable per person (deny).
+     */
+    const PROGRAM_EVALUATIONS_MANAGE = 'program_evaluations.manage';
     const VIEW_COURSES     = 'view_courses';
     const MANAGE_COURSES   = 'manage_courses';
     const VIEW_WORKSHOPS   = 'view_workshops';
@@ -304,7 +311,7 @@ final class Permissions
             self::VIEW_USERS, self::CREATE_USERS, self::UPDATE_USERS, self::DELETE_USERS, self::MANAGE_ROLES,
             self::USERS_ANALYTICS_VIEW, self::USERS_ACTIVITY_VIEW, self::USERS_ACQUISITION_VIEW,
             // Education
-            self::VIEW_PROGRAMS, self::MANAGE_PROGRAMS, self::VIEW_COURSES, self::MANAGE_COURSES,
+            self::VIEW_PROGRAMS, self::MANAGE_PROGRAMS, self::PROGRAM_EVALUATIONS_MANAGE, self::VIEW_COURSES, self::MANAGE_COURSES,
             self::VIEW_WORKSHOPS, self::MANAGE_WORKSHOPS, self::VIEW_TRACKS, self::MANAGE_TRACKS,
             self::VIEW_REGISTRATIONS, self::MANAGE_REGISTRATIONS,
             // LMS
@@ -392,7 +399,7 @@ final class Permissions
 
             'admin' => [
                 self::VIEW_USERS, self::CREATE_USERS, self::UPDATE_USERS, self::DELETE_USERS,
-                self::MANAGE_PROGRAMS, self::MANAGE_COURSES, self::MANAGE_WORKSHOPS, self::MANAGE_TRACKS,
+                self::MANAGE_PROGRAMS, self::PROGRAM_EVALUATIONS_MANAGE, self::MANAGE_COURSES, self::MANAGE_WORKSHOPS, self::MANAGE_TRACKS,
                 self::VIEW_REGISTRATIONS, self::MANAGE_REGISTRATIONS,
                 self::VIEW_SESSIONS, self::MANAGE_SESSIONS, self::VIEW_ATTENDANCE, self::MANAGE_ATTENDANCE,
                 self::VIEW_ASSIGNMENTS, self::MANAGE_ASSIGNMENTS, self::REVIEW_SUBMISSIONS,
@@ -465,7 +472,7 @@ final class Permissions
             ],
 
             'programs_manager' => [
-                self::VIEW_PROGRAMS, self::MANAGE_PROGRAMS,
+                self::VIEW_PROGRAMS, self::MANAGE_PROGRAMS, self::PROGRAM_EVALUATIONS_MANAGE,
                 self::VIEW_COURSES, self::MANAGE_COURSES,
                 self::VIEW_WORKSHOPS, self::VIEW_TRACKS, self::MANAGE_TRACKS,
                 self::VIEW_REGISTRATIONS,
@@ -590,7 +597,7 @@ final class Permissions
     {
         return [
             'users'        => [self::VIEW_USERS, self::CREATE_USERS, self::UPDATE_USERS, self::DELETE_USERS, self::MANAGE_ROLES, self::IMPERSONATE_USERS, self::USERS_ANALYTICS_VIEW, self::USERS_ACTIVITY_VIEW, self::USERS_ACQUISITION_VIEW],
-            'education'    => [self::VIEW_PROGRAMS, self::MANAGE_PROGRAMS, self::VIEW_COURSES, self::MANAGE_COURSES, self::VIEW_WORKSHOPS, self::MANAGE_WORKSHOPS, self::VIEW_TRACKS, self::MANAGE_TRACKS, self::VIEW_REGISTRATIONS, self::MANAGE_REGISTRATIONS],
+            'education'    => [self::VIEW_PROGRAMS, self::MANAGE_PROGRAMS, self::PROGRAM_EVALUATIONS_MANAGE, self::VIEW_COURSES, self::MANAGE_COURSES, self::VIEW_WORKSHOPS, self::MANAGE_WORKSHOPS, self::VIEW_TRACKS, self::MANAGE_TRACKS, self::VIEW_REGISTRATIONS, self::MANAGE_REGISTRATIONS],
             'lms'          => [self::VIEW_SESSIONS, self::MANAGE_SESSIONS, self::VIEW_ATTENDANCE, self::MANAGE_ATTENDANCE, self::VIEW_ASSIGNMENTS, self::MANAGE_ASSIGNMENTS, self::REVIEW_SUBMISSIONS, self::VIEW_MATERIALS, self::MANAGE_MATERIALS],
             'finance'      => [self::VIEW_PAYMENTS, self::MANAGE_PAYMENTS, self::VIEW_REVENUE, self::MANAGE_COUPONS, self::MANAGE_SCHOLARSHIPS, self::VIEW_FINANCIAL_REPORTS],
             'certificates' => [self::VIEW_CERTIFICATES, self::MANAGE_CERTIFICATES, self::ISSUE_CERTIFICATES, self::REVOKE_CERTIFICATES],

@@ -7,6 +7,7 @@ use App\Mail\ProgramEvaluationInviteMail;
 use App\Models\Course;
 use App\Models\ProgramAttendance;
 use App\Models\ProgramAttendanceSheet;
+use App\Models\ProgramEvaluationControl;
 use App\Models\ProgramEvaluationInvitation;
 use App\Models\ProgramEvaluationTemplate;
 use App\Models\ProgramNotification;
@@ -56,6 +57,12 @@ use Throwable;
  * The recipient's email choice is respected without consuming the invitation wrongly: the central pause (or a central default of off)
  * only DELAYS (nothing is written, every later run tries again once it is lifted); a personal opt-out is recorded once as a `skipped`
  * ledger row and that person is never tried again.
+ *
+ * ROUND 6: each program has its own evaluation control (ProgramEvaluationControlService): a program whose evaluation is paused, cancelled
+ * or expired gets no new invitation (checked by candidateCourseIds(), issuability() and again inside the locked issue transaction, and by
+ * SendLoggedEmailJob right before the mail leaves). The agreed schedule above is unchanged: an admin «open» never sends earlier. The
+ * first issued invitation stamps the program's first opening (the start of the 7 / 30 day validity). A mail withheld at send time
+ * because the program was PAUSED is sent again, once, after it is reopened (resendWithheld()).
  */
 class ProgramEvaluationService
 {
@@ -174,12 +181,21 @@ class ProgramEvaluationService
     }
 
     /**
-     * eligibility() plus the no-retroactive rule. Extra reason: `retroactive`. This is what the command and issue() obey.
+     * eligibility() plus the no-retroactive rule and (round 6) the program's evaluation control. Extra reasons: `retroactive`,
+     * `evaluation_paused` | `evaluation_cancelled` | `evaluation_expired` (judged first). This is what the command and issue() obey.
      *
      * @return array{eligible: bool, reason: ?string, last_end: ?CarbonInterface}
      */
-    public function issuability(Course $course, ?CarbonInterface $now = null): array
+    public function issuability(Course $course, ?CarbonInterface $now = null, ?ProgramEvaluationControl $control = null): array
     {
+        $now ??= now();
+
+        // round 6: the program's own evaluation control comes first (paused / cancelled / expired: nothing is issued)
+        $block = $this->controls()->blockReason($control ?? $this->controls()->find((int) $course->id), $now);
+        if ($block !== null) {
+            return $this->verdict(false, $block);
+        }
+
         $verdict = $this->eligibility($course, $now);
         if ($verdict['eligible'] && ! $this->endedLive($course)) {
             return $this->verdict(false, 'retroactive', $verdict['last_end']);
@@ -325,14 +341,21 @@ class ProgramEvaluationService
 
     /**
      * Programs whose last (non-cancelled) meeting ended long enough ago, was known to the journey BEFORE it ended (no retroactive
-     * invitations), AND that still have a confirmed participant without an invitation. A cheap pre-filter only: issuability() is
-     * re-checked per program from the current data.
+     * invitations), that still have a confirmed participant without an invitation, AND whose evaluation control does not block them
+     * (paused / cancelled / expired). A diagnostic view of «what would be invited now»: run() itself walks pendingCourseIds() so it can
+     * REPORT the blocked programs with their reason, and re-checks issuability() per program from the current data.
      *
      * @return list<int>
      */
     public function candidateCourseIds(?int $onlyCourse = null, ?CarbonInterface $now = null): array
     {
-        return $this->pendingCourseIds($onlyCourse, $now ?? now(), live: true);
+        $now ??= now();
+
+        // round 6: a program whose evaluation is paused, cancelled or expired is not a candidate (run() reports it as skipped)
+        return array_values(array_filter(
+            $this->pendingCourseIds($onlyCourse, $now, live: true),
+            fn (int $id) => $this->controls()->blockReason($this->controls()->find($id), $now) === null,
+        ));
     }
 
     /**
@@ -405,15 +428,18 @@ class ProgramEvaluationService
     /**
      * One pass of the command.
      *
-     * @return array{courses: int, eligible: int, skipped: array<int, string>, sent: int, duplicates: int, failed: int, recipients: int, delayed: int, opted_out: int, dropped: int, retroactive: int}
+     * @return array{courses: int, eligible: int, skipped: array<int, string>, sent: int, duplicates: int, failed: int, recipients: int, delayed: int, opted_out: int, dropped: int, retroactive: int, resent: int, would_resend: int, withheld_waiting: int, withheld_final: int}
      */
     public function run(?int $onlyCourse = null, bool $dryRun = false, ?CarbonInterface $now = null): array
     {
         $now ??= now();
         $stats = ['courses' => 0, 'eligible' => 0, 'skipped' => [], 'sent' => 0, 'duplicates' => 0, 'failed' => 0, 'recipients' => 0,
-            'delayed' => 0, 'opted_out' => 0, 'dropped' => 0, 'retroactive' => $this->retroactiveCourseCount($onlyCourse, $now)];
+            'delayed' => 0, 'opted_out' => 0, 'dropped' => 0, 'retroactive' => $this->retroactiveCourseCount($onlyCourse, $now),
+            'resent' => 0, 'would_resend' => 0, 'withheld_waiting' => 0, 'withheld_final' => 0];
 
-        foreach ($this->candidateCourseIds($onlyCourse, $now) as $courseId) {
+        // every program with someone still to invite; one whose evaluation control blocks it is skipped by issuability() with the
+        // reason (evaluation_paused | evaluation_cancelled | evaluation_expired), in a dry run too, and gets nothing
+        foreach ($this->pendingCourseIds($onlyCourse, $now, live: true) as $courseId) {
             $course = Course::withTrashed()->find($courseId);
             if (! $course) {
                 continue;
@@ -452,7 +478,143 @@ class ProgramEvaluationService
             }
         }
 
+        $this->resendWithheld($onlyCourse, $dryRun, $now, $stats);
+
         return $stats;
+    }
+
+    /**
+     * Mails withheld at SEND time because the program was PAUSED (SendLoggedEmailJob → ProgramEvaluationControlService::withhold) are
+     * sent again once the program is no longer blocked: exactly ONE new working mail per withheld invitation (reissueOutcome()). A mail
+     * withheld because the program was cancelled / expired or the person stopped qualifying is final and is never re-sent.
+     *
+     * @param  array<string, mixed>  $stats
+     */
+    private function resendWithheld(?int $onlyCourse, bool $dryRun, CarbonInterface $now, array &$stats): void
+    {
+        $withheld = ProgramEvaluationInvitation::query()
+            ->where('mail_withheld_reason', ProgramEvaluationControlService::BLOCK_PAUSED)
+            ->whereNull('answered_at')
+            ->when($onlyCourse, fn ($q) => $q->where('course_id', $onlyCourse))
+            ->orderBy('id')
+            ->get(['id', 'course_id']);
+
+        foreach ($withheld->groupBy('course_id') as $courseId => $rows) {
+            $block = $this->controls()->blockReason($this->controls()->find((int) $courseId), $now);
+            if ($block === ProgramEvaluationControlService::BLOCK_PAUSED) {
+                $stats['withheld_waiting'] += $rows->count();   // still paused: waits for the reopen, nothing leaves
+
+                continue;
+            }
+            // cancelled / expired since, or the program is no longer published / was deleted: FINAL, never waits forever
+            $final = $block ?? (self::unavailableReason(Course::withTrashed()->find((int) $courseId)) !== null ? ProgramEvaluationControlService::PROGRAM_UNAVAILABLE : null);
+            if ($final !== null) {
+                $stats['withheld_final'] += $rows->count();
+                if (! $dryRun) {
+                    ProgramEvaluationInvitation::query()->whereIn('id', $rows->pluck('id'))->whereNull('answered_at')
+                        ->where('mail_withheld_reason', ProgramEvaluationControlService::BLOCK_PAUSED)
+                        ->update(['mail_withheld_reason' => $final]);
+                }
+
+                continue;
+            }
+            if ($dryRun) {
+                $stats['would_resend'] += $rows->count();
+
+                continue;
+            }
+
+            foreach ($rows as $row) {
+                try {
+                    match ($this->reissueOutcome((int) $row->id, $now)) {
+                        self::ISSUED    => $stats['resent']++,
+                        self::DELAYED   => $stats['delayed']++,
+                        self::OPTED_OUT => $stats['opted_out']++,
+                        self::NOT_ELIGIBLE, self::NOT_QUALIFIED => $stats['dropped']++,
+                        default         => $stats['duplicates']++,
+                    };
+                } catch (Throwable $e) {
+                    $stats['failed']++;
+                    Log::error('program.evaluation.resend_failed', ['invitation_id' => $row->id, 'error' => $e->getMessage()]);
+                }
+            }
+        }
+    }
+
+    /**
+     * ONE new working mail for an invitation whose mail was withheld because the program was paused. Inside one transaction that locks
+     * the invitation row (and the program's control row): only an unanswered invitation still marked `evaluation_paused` is taken, so of
+     * two concurrent runs exactly one re-sends; the token is ROTATED (the withheld link never reached anyone, and the old queued mail can
+     * never work), the invitation row stays the same (no second invitation, the frozen questions are kept), `mail_round` goes up, and the
+     * mail goes through the ledger under its own key `evaluation:{course}:{user}:r{round}` (a second attempt for the same round finds
+     * the ledger row and sends nothing; the transaction is rolled back). The central email pause only DELAYS (nothing written).
+     *
+     * @return 'issued'|'duplicate'|'delayed'|'opted_out'|'not_eligible'|'not_qualified'
+     */
+    public function reissueOutcome(int $invitationId, ?CarbonInterface $now = null): string
+    {
+        $now ??= now();
+        $token = Str::random(48);
+
+        try {
+            return (string) DB::transaction(function () use ($invitationId, $now, $token) {
+                $invitation = ProgramEvaluationInvitation::query()->whereKey($invitationId)->lockForUpdate()->first();
+                if ($invitation === null || $invitation->answered_at !== null
+                    || $invitation->mail_withheld_reason !== ProgramEvaluationControlService::BLOCK_PAUSED) {
+                    return self::DUPLICATE;   // answered, or another run re-sent it already
+                }
+
+                $course  = Course::withTrashed()->whereKey($invitation->course_id)->lockForUpdate()->first();
+                $control = $this->controls()->lockFor((int) $invitation->course_id);
+                $block   = $this->controls()->blockReason($control, $now);
+                if ($block === ProgramEvaluationControlService::BLOCK_PAUSED) {
+                    return self::NOT_ELIGIBLE;   // paused again: stays withheld for the next reopen
+                }
+                $final = $block ?? (self::unavailableReason($course) !== null ? ProgramEvaluationControlService::PROGRAM_UNAVAILABLE : null);
+                if ($final !== null) {
+                    // cancelled / expired since, or unpublished / deleted: final, recorded as such
+                    $invitation->forceFill(['mail_withheld_reason' => $final])->save();
+
+                    return self::NOT_ELIGIBLE;
+                }
+
+                $user = User::query()->find($invitation->user_id);
+                if ($user === null || ! $this->stillQualifies($course, $user)) {
+                    $invitation->forceFill(['mail_withheld_reason' => ProgramEvaluationControlService::NOT_ELIGIBLE])->save();
+
+                    return self::NOT_QUALIFIED;
+                }
+
+                $decision = EmailDeliveryPolicy::decide(self::TYPE, $user);
+                if (! $decision['send']) {
+                    if (in_array($decision['source'], [EmailDeliveryPolicy::SOURCE_PAUSED, EmailDeliveryPolicy::SOURCE_DEFAULT_OFF], true)) {
+                        return self::DELAYED;
+                    }
+                    $invitation->forceFill(['mail_withheld_reason' => mb_substr((string) $decision['source'], 0, 24)])->save();
+
+                    return self::OPTED_OUT;
+                }
+
+                $round     = max(1, (int) $invitation->mail_round) + 1;
+                $expiresAt = $this->controls()->expiresOf($control);
+                $invitation->forceFill([
+                    'token_hash'           => ProgramEvaluationInvitation::hashToken($token),
+                    'mail_round'           => $round,
+                    'mail_withheld_at'     => null,
+                    'mail_withheld_reason' => null,
+                    'expires_at'           => $expiresAt,
+                ])->save();
+
+                $row = $this->sendMail($course, $user, self::kindOf($course), $token, $expiresAt, $invitation, ':r'.$round);
+                if ($row === null) {
+                    throw new EvaluationLedgerDuplicate();
+                }
+
+                return self::ISSUED;
+            });
+        } catch (EvaluationLedgerDuplicate) {
+            return self::DUPLICATE;
+        }
     }
 
     /**
@@ -490,7 +652,12 @@ class ProgramEvaluationService
             return (string) DB::transaction(function () use ($course, $user, $template, $token, $now) {
                 // the program as it is NOW (the caller's copy may be minutes old), locked against a concurrent edit
                 $current = Course::withTrashed()->whereKey($course->id)->lockForUpdate()->first();
-                if ($current === null || ! $this->issuability($current, $now)['eligible']) {
+                if ($current === null) {
+                    return self::NOT_ELIGIBLE;
+                }
+                // round 6: the program's evaluation control, locked too (a pause / cancel committed meanwhile is seen here)
+                $control = $this->controls()->lockFor((int) $current->id);
+                if (! $this->issuability($current, $now, $control)['eligible']) {
                     return self::NOT_ELIGIBLE;
                 }
                 if (! $this->stillQualifies($current, $user)) {
@@ -511,18 +678,23 @@ class ProgramEvaluationService
                 $kind     = self::kindOf($current);
                 $template ??= ProgramEvaluationTemplate::current($kind);
 
+                // the FIRST ACTUAL OPENING is this issue (stamped once, rolled back with everything else if the mail cannot go); the
+                // program's end is therefore known before the mail is written, and the invitation records it
+                $this->controls()->stampFirstOpening($control, $now);
+                $expiresAt = $this->controls()->expiresOf($control);
+
                 // the questions of THIS program are frozen here: a later template version never changes what was asked
-                ProgramEvaluationInvitation::query()->create([
+                $invitation = ProgramEvaluationInvitation::query()->create([
                     'course_id'          => $current->id,
                     'user_id'            => $user->id,
                     'template_id'        => $template?->id,
                     'questions_snapshot' => $template?->questions ?? ProgramEvaluationQuestions::forKind($kind),
                     'token_hash'         => ProgramEvaluationInvitation::hashToken($token),
                     'sent_at'            => $now,
-                    'expires_at'         => $now->clone()->addDays(self::expiresDays()),
+                    'expires_at'         => $expiresAt,   // a record only: the program's control is the authority at inspect / submit
                 ]);
 
-                $row = $this->sendMail($current, $user, $kind, $token);
+                $row = $this->sendMail($current, $user, $kind, $token, $expiresAt, $invitation);
                 if ($row === null) {
                     // the ledger already holds this exact message: nobody may hold an invitation whose link was never mailed
                     throw new EvaluationLedgerDuplicate();
@@ -565,14 +737,18 @@ class ProgramEvaluationService
         return true;
     }
 
-    private function sendMail(Course $course, User $user, string $kind, string $token): ?ProgramNotification
+    /**
+     * $dedupeSuffix: '' for the first mail, ':r{round}' for a mail sent again after a pause withheld the earlier one. The log (and the
+     * ledger) payload carries invitation_id + mail_round, so the queued job can tell a stale round (its token rotated since) apart.
+     */
+    private function sendMail(Course $course, User $user, string $kind, string $token, ?CarbonInterface $expiresAt, ProgramEvaluationInvitation $invitation, string $dedupeSuffix = ''): ?ProgramNotification
     {
         $cover = InstructorInvitationMailData::fromCourse($course);
         $mail  = new ProgramEvaluationInviteMail(
             programTitle: (string) $course->title,
             kind: $kind,
             evaluateUrl: ProgramLinks::frontendUrl().'/evaluate#t='.$token,
-            expiresDays: self::expiresDays(),
+            validUntil: $expiresAt,
             recipientName: $user->name ? (string) $user->name : null,
             coverUrl: $cover['cover_url'] ?? null,
             coverEmbedPath: $cover['cover_embed'] ?? null,
@@ -581,7 +757,7 @@ class ProgramEvaluationService
 
         return ProgramNotificationSender::send(
             type: self::TYPE,
-            dedupeKey: 'evaluation:'.$course->id.':'.$user->id,
+            dedupeKey: 'evaluation:'.$course->id.':'.$user->id.$dedupeSuffix,
             course: $course,
             occurrence: null,
             user: $user,
@@ -589,7 +765,8 @@ class ProgramEvaluationService
             name: (string) $user->name,
             mailable: $mail,
             subject: ProgramEvaluationInviteMail::subjectFor((string) $course->title, $kind),
-            payload: ['kind' => $kind],   // never the token
+            payload: ['kind' => $kind, 'invitation_id' => (int) $invitation->id, 'mail_round' => (int) ($invitation->mail_round ?? 1)],   // never the token
+            logPayload: ['invitation_id' => (int) $invitation->id, 'mail_round' => (int) ($invitation->mail_round ?? 1)],
         );
     }
 
@@ -598,6 +775,11 @@ class ProgramEvaluationService
         return (string) $e->getCode() === '23000'
             || str_contains($e->getMessage(), 'UNIQUE')
             || str_contains($e->getMessage(), 'Duplicate entry');
+    }
+
+    private function controls(): ProgramEvaluationControlService
+    {
+        return app(ProgramEvaluationControlService::class);
     }
 
     /** @return array{eligible: bool, reason: ?string, last_end: ?CarbonInterface} */

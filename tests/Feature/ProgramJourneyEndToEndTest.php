@@ -505,13 +505,15 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->assertSame('workshop', $invite->kind);
         $this->assertStringNotContainsString('SECRET-LINK', $this->html($invite));
 
-        // ── the participant answers through the public API with the token from the mail ──
+        // ── the participant answers through the API with the token from the mail (round 6, on purpose: signed in as the invitee) ──
         $token = $this->tokenOf($invite);
-        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $token])->assertOk()
+        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $token])->assertStatus(401);
+        $this->pub($auckland, 'POST', '/api/program-evaluations/inspect', ['token' => $token])->assertStatus(403)->assertJsonPath('code', 'NOT_INVITEE')->assertJsonMissingPath('program');
+        $this->pub($riyadh, 'POST', '/api/program-evaluations/inspect', ['token' => $token])->assertOk()
             ->assertJsonPath('state', 'open')->assertJsonPath('program.kind', 'workshop')->assertJsonPath('program.title', 'E2E Free Workshop');
-        $this->pub(null, 'POST', '/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertCreated();
-        $this->pub(null, 'POST', '/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertStatus(409)->assertJsonPath('code', 'ANSWERED');
-        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $token])->assertOk()->assertJsonPath('state', 'answered');
+        $this->pub($riyadh, 'POST', '/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertCreated();
+        $this->pub($riyadh, 'POST', '/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertStatus(409)->assertJsonPath('code', 'ANSWERED');
+        $this->pub($riyadh, 'POST', '/api/program-evaluations/inspect', ['token' => $token])->assertOk()->assertJsonPath('state', 'answered');
         $this->assertSame(1, ProgramEvaluationResponse::query()->count());
 
         // ── the admin pages tell the same story ──
@@ -1133,7 +1135,7 @@ class ProgramJourneyEndToEndTest extends TestCase
 
         // each answers (one of the three)
         $token = $this->tokenOf($this->onlyMail(ProgramEvaluationInviteMail::class, $s['s3']));
-        $this->pub(null, 'POST', '/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertCreated();
+        $this->pub($s['s3'], 'POST', '/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertCreated();
         $eval = $this->api($manager, 'GET', "/api/admin/programs/{$id}/evaluations")->assertOk();
         $eval->assertJsonPath('invited', 3)->assertJsonPath('responses', 1)->assertJsonPath('completed', false);
         $this->assertEquals(33.3, $eval->json('response_rate'));
@@ -1390,9 +1392,9 @@ class ProgramJourneyEndToEndTest extends TestCase
         // a wrong token GUARANTEED to differ from the real one (its last character replaced by a different one)
         $wrong = substr($token, 0, -1).(substr($token, -1) === 'x' ? 'y' : 'x');
         $this->assertNotSame($token, $wrong);
-        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $wrong])->assertOk()->assertJsonPath('state', 'invalid');
-        $this->pub(null, 'POST', '/api/program-evaluations/inspect', ['token' => $inv->token_hash])->assertOk()->assertJsonPath('state', 'invalid');   // the hash is not a credential
-        $this->pub(null, 'POST', '/api/program-evaluations/submit', ['token' => $inv->token_hash, 'answers' => $this->validAnswers()])->assertStatus(404);
+        $this->pub($member, 'POST', '/api/program-evaluations/inspect', ['token' => $wrong])->assertOk()->assertJsonPath('state', 'invalid');
+        $this->pub($member, 'POST', '/api/program-evaluations/inspect', ['token' => $inv->token_hash])->assertOk()->assertJsonPath('state', 'invalid');   // the hash is not a credential
+        $this->pub($member, 'POST', '/api/program-evaluations/submit', ['token' => $inv->token_hash, 'answers' => $this->validAnswers()])->assertStatus(404);
         $this->assertSame(0, ProgramEvaluationResponse::query()->count());
 
         $this->assertMeetingLinkOnlyInJoins();

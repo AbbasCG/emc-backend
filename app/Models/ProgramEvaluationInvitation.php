@@ -14,7 +14,7 @@ class ProgramEvaluationInvitation extends Model
 {
     protected $table = 'program_evaluation_invitations';
 
-    protected $fillable = ['course_id', 'user_id', 'template_id', 'questions_snapshot', 'token_hash', 'sent_at', 'expires_at', 'answered_at'];
+    protected $fillable = ['course_id', 'user_id', 'template_id', 'questions_snapshot', 'token_hash', 'sent_at', 'expires_at', 'answered_at', 'mail_withheld_at', 'mail_withheld_reason', 'mail_round'];
 
     protected $hidden = ['token_hash'];
 
@@ -25,6 +25,8 @@ class ProgramEvaluationInvitation extends Model
             'sent_at'            => 'datetime',
             'expires_at'         => 'datetime',
             'answered_at'        => 'datetime',
+            'mail_withheld_at'   => 'datetime',
+            'mail_round'         => 'integer',
         ];
     }
 

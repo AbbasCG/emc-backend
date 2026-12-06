@@ -81,7 +81,11 @@
   <tr>
     <td bgcolor="#FBFAF7" style="background:#FBFAF7;border:1px solid #E7E3DA;border-right:4px solid #F28C00;border-radius:12px;padding:14px 18px;">
       <p style="margin:0;color:#27384B;font-size:13px;line-height:1.9;font-family:{!! $font !!};">
-        الرابط خاص بك وصالح لمدة <strong>{{ $expiresDays }} يومًا</strong> ويقبل تقييمًا <strong>واحدًا فقط</strong>. لا تشاركه مع غيرك.
+        @if ($validUntilText)
+        الرابط خاص بحسابك وصالح حتى <strong><span dir="ltr" style="unicode-bidi:embed;">{{ $validUntilText }}</span> بتوقيت هولندا</strong> ويقبل تقييمًا <strong>واحدًا فقط</strong>. سجّل الدخول بالحساب الذي وصلته عليه الدعوة، ولا تشاركه مع غيرك.
+        @else
+        الرابط خاص بحسابك و<strong>بدون موعد انتهاء</strong> ويقبل تقييمًا <strong>واحدًا فقط</strong>. سجّل الدخول بالحساب الذي وصلته عليه الدعوة، ولا تشاركه مع غيرك.
+        @endif
       </p>
     </td>
   </tr>

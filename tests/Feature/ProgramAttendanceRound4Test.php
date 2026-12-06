@@ -364,6 +364,9 @@ class ProgramAttendanceRound4Test extends TestCase
         $this->assertNotNull($mail);
         preg_match('#\#t=([A-Za-z0-9]{48})$#', $mail->evaluateUrl, $m);
         $token = $m[1];
+        // round 6 (on purpose): the evaluation link works only for its signed-in invitee
+        $this->app['auth']->forgetGuards();
+        Sanctum::actingAs($person);
         $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertOk()->assertJsonPath('state', 'open');
 
         // the «تم تسجيل حضورك» notice went out once, at the confirmation: snapshot every notice row of this person
@@ -378,6 +381,7 @@ class ProgramAttendanceRound4Test extends TestCase
         Sanctum::actingAs($manager);
         $this->putJson($this->sheet('admin', $course, $occ), ['rows' => [['user_id' => $person->id, 'status' => 'absent']]])->assertOk();
         $this->app['auth']->forgetGuards();
+        Sanctum::actingAs($person);
 
         $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertOk()
             ->assertJsonPath('state', 'not_eligible')->assertJsonPath('code', 'NOT_ELIGIBLE')->assertJsonPath('questions', []);

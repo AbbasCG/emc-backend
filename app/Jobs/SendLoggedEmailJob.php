@@ -4,6 +4,8 @@ namespace App\Jobs;
 
 use App\Models\NotificationLog;
 use App\Services\EmailDeliveryPolicy;
+use App\Services\ProgramEvaluationControlService;
+use App\Services\ProgramEvaluationService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -35,7 +37,9 @@ class SendLoggedEmailJob implements ShouldQueue
         // The settings are decided AGAIN here, not only when the mail was queued: a central pause, a changed personal choice or a
         // lost role that happened after the message was queued but before it ran must be honoured. A message stopped this way is
         // recorded as skipped (never as sent, never as failed) and is not retried.
-        if ($this->skippedBySettings()) {
+        // A post-program evaluation invitation is also re-checked against its PROGRAM (paused / cancelled / expired) and the person's
+        // eligibility first, so a pause withholds it (re-sent once after reopening) instead of the settings consuming it.
+        if ($this->withheldByProgramEvaluation() || $this->skippedBySettings()) {
             return;
         }
 
@@ -77,6 +81,28 @@ class SendLoggedEmailJob implements ShouldQueue
             'mail_driver'       => $mailerName,
             'smtp_response'     => $smtpResponse,
         ]);
+    }
+
+    /**
+     * Program evaluation invitations only: marks the log skipped with evaluation_paused | evaluation_cancelled | evaluation_expired |
+     * not_eligible and returns true when the program's evaluation control or the person's eligibility says it must not leave now.
+     */
+    private function withheldByProgramEvaluation(): bool
+    {
+        $log = NotificationLog::query()->find($this->logId);
+        if ($log === null || $log->channel !== 'email' || $log->type !== ProgramEvaluationService::TYPE) {
+            return false;
+        }
+
+        $controls = app(ProgramEvaluationControlService::class);
+        $reason   = $controls->sendTimeVerdict($log);
+        if ($reason === null) {
+            return false;
+        }
+
+        $controls->withhold($log, $reason);
+
+        return true;
     }
 
     /** Marks the log skipped and returns true when the current settings say this message must not leave. */
