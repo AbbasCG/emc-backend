@@ -62,8 +62,12 @@ Schedule::call(function () {
     }
 })->dailyAt('04:00')->name('rotate-log')->withoutOverlapping();
 
-// Post-program evaluation invitations — every five minutes, so an attendance approval that arrives late is picked up promptly
-Schedule::command('programs:send-evaluations')->everyFiveMinutes()->withoutOverlapping()->runInBackground()->appendOutputTo(storage_path('logs/scheduler.log'));
+// Post-program evaluation invitations — every five minutes, so an attendance approval that arrives late is picked up promptly.
+// Round 8: ONLY while program_journey.evaluations_auto_send (PROGRAM_EVALUATIONS_AUTO_SEND) is true — off by default until a dry-run
+// (`php artisan programs:send-evaluations --dry-run`) has been reviewed. The switch is read when the scheduler runs, not when this file loads.
+Schedule::command('programs:send-evaluations')->everyFiveMinutes()
+    ->when(fn () => (bool) config('program_journey.evaluations_auto_send', false))
+    ->withoutOverlapping()->runInBackground()->appendOutputTo(storage_path('logs/scheduler.log'));
 
 // Program mail safety net — every ten minutes: announcements that never happened, and ledger rows left pending / failed that never reached the mail queue
 Schedule::command('programs:reconcile-notifications')->everyTenMinutes()->withoutOverlapping()->runInBackground()->appendOutputTo(storage_path('logs/scheduler.log'));

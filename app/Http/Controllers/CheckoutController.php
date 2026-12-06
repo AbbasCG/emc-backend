@@ -140,9 +140,10 @@ class CheckoutController extends Controller
         try {
             $couponRaceLost = false;
 
-            // round 7: where the registration came from; written when the row is created, or on a reused row that has none yet
-            // (never overwritten: Registration::booted keeps the first value)
-            $source = \App\Support\RegistrationSource::normalize($request->input('source'), true);   // signed-in only (auth:sanctum)
+            // where the registration came from; written when the row is created, or on a reused row that has none yet (never
+            // overwritten: Registration::booted keeps the first value). Round 8: dashboard_suggestion only with a server-recorded
+            // suggestion click of this account (RegistrationSource::resolve), never on the client's word alone
+            $source = \App\Support\RegistrationSource::resolve($request->input('source'), (int) $user->id, (int) $course->id);
 
             $result = DB::transaction(function () use ($user, $course, $coupon, $pricing, $existingRegistration, $availability, $source, &$couponRaceLost) {
                 $locked = $availability->lockAndAssertOpen($course, $user->id);

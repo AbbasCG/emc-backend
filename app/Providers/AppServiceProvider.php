@@ -293,6 +293,13 @@ class AppServiceProvider extends ServiceProvider
                 ->response(\App\Support\ThrottleResponse::forLimit());
         });
 
+        // Round 8: a click on a workshop suggestion card (POST student/workshop-suggestions/{course}/engage): 30 per minute per user. A
+        // named limiter, so it does not share the generic per-user `throttle:N,1` counter with /seen and the other routes.
+        RateLimiter::for('program-suggestion-engage', function (Request $request) {
+            return Limit::perMinute(30)->by('program-suggestion-engage:' . ($request->user()?->id ?: $request->ip()))
+                ->response(\App\Support\ThrottleResponse::forLimit());
+        });
+
         // General API — 60 req/min per authenticated user or IP
         RateLimiter::for('api', function (Request $request) {
             return Limit::perMinute(60)

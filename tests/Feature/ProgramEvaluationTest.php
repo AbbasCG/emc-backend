@@ -41,6 +41,8 @@ class ProgramEvaluationTest extends TestCase
     {
         parent::setUp();
         $this->withoutMiddleware(ThrottleRequests::class);
+        // round 8: evaluation sending is off by default (program_journey.evaluations_auto_send); these tests run the real command on purpose
+        config(['program_journey.evaluations_auto_send' => true]);
         Carbon::setTestNow(Carbon::parse(self::END, 'UTC')->addHour());   // default: long after the meeting
     }
 
@@ -350,6 +352,59 @@ class ProgramEvaluationTest extends TestCase
         $this->assertFalse(app(ProgramEvaluationService::class)->issue($course, $u));
         $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'no invitation whose link was never mailed');
         $this->assertSame(0, NotificationLog::query()->where('type', 'program_evaluation_invite')->count());
+    }
+
+    // ── round 8: the sending switch ──────────────────────────────────────────
+
+    /** The scheduler entry of programs:send-evaluations (routes/console.php). */
+    private function evaluationScheduleEvent(): \Illuminate\Console\Scheduling\Event
+    {
+        $this->app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();   // loads routes/console.php (the schedule)
+        $events = array_values(array_filter(app(\Illuminate\Console\Scheduling\Schedule::class)->events(),
+            fn ($e) => str_contains((string) $e->command, 'programs:send-evaluations')));
+        $this->assertCount(1, $events);
+
+        return $events[0];
+    }
+
+    public function test_round8_with_the_switch_off_the_scheduler_skips_and_a_real_run_refuses_while_dry_run_and_force_still_work(): void
+    {
+        config(['program_journey.evaluations_auto_send' => false]);   // the default, set explicitly here
+        [$course] = $this->readyWorkshop();
+
+        // the scheduler entry exists, every five minutes, but its `when` gate is closed
+        $event = $this->evaluationScheduleEvent();
+        $this->assertSame('*/5 * * * *', $event->expression);
+        $this->assertFalse($event->filtersPass($this->app));
+
+        // a real run refuses: non-zero exit, nothing issued, nothing sent
+        $this->artisan('programs:send-evaluations')->expectsOutputToContain('switched off')->assertFailed();
+        $this->artisan('programs:send-evaluations', ['--course' => $course->id])->assertFailed();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+        $this->assertSame(0, $this->evalMails());
+        $this->assertSame(0, NotificationLog::query()->where('type', 'program_evaluation_invite')->count());
+
+        // the dry run always lists what would go out, and writes nothing
+        $this->artisan('programs:send-evaluations', ['--dry-run' => true])->expectsOutputToContain('[dry-run] programs checked: 1, ready: 1, would invite: 1')
+            ->assertSuccessful();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+
+        // a deliberate manual run after review
+        $this->artisan('programs:send-evaluations', ['--force' => true])->expectsOutputToContain('invited: 1')->assertSuccessful();
+        $this->assertSame(1, ProgramEvaluationInvitation::query()->count());
+        $this->assertSame(1, $this->evalMails());
+    }
+
+    public function test_round8_with_the_switch_on_the_scheduler_runs_the_command_and_it_sends_as_before(): void
+    {
+        config(['program_journey.evaluations_auto_send' => true]);
+        $this->readyWorkshop();
+
+        $this->assertTrue($this->evaluationScheduleEvent()->filtersPass($this->app));
+        $this->artisan('programs:send-evaluations')->expectsOutputToContain('invited: 1')->assertSuccessful();
+        $this->assertSame(1, ProgramEvaluationInvitation::query()->count());
+        $this->artisan('programs:send-evaluations')->expectsOutputToContain('invited: 0')->assertSuccessful();
+        $this->assertSame(1, $this->evalMails());
     }
 
     public function test_the_command_dry_run_writes_nothing_and_the_course_option_limits_it(): void

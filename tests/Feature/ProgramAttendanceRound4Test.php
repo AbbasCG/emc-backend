@@ -49,6 +49,8 @@ class ProgramAttendanceRound4Test extends TestCase
     {
         parent::setUp();
         $this->withoutMiddleware(ThrottleRequests::class);
+        // round 8: evaluation sending is off by default (program_journey.evaluations_auto_send); these tests run the real command on purpose
+        config(['program_journey.evaluations_auto_send' => true]);
         $this->seed([RoleSeeder::class, PermissionSeeder::class]);
         $this->at('2026-12-10 09:00:00');
     }

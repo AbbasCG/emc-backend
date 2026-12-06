@@ -143,8 +143,10 @@ class RegistrationController extends Controller
                     'notes'              => $validated['notes'] ?? null,
                     'status'             => $courseIsPaid ? RegistrationStatus::PENDING_PAYMENT->value : RegistrationStatus::REGISTERED->value,
                 ];
-                // round 7: where it came from (not fillable; a guest cannot claim the signed-in dashboard)
-                $source = RegistrationSource::normalize($validated['source'] ?? null, $authUser !== null);
+                // where it came from (not fillable). Round 8: dashboard_suggestion only with a server-recorded suggestion click of this
+                // account (RegistrationSource::resolve); a link source (whatsapp / share_link / other) is the last touch; a guest never
+                // gets the dashboard
+                $source = RegistrationSource::resolve($validated['source'] ?? null, $authUser?->id, (int) $course->id);
 
                 // `registrations` is UNIQUE on (user_id, course_id), soft-deleted rows included: an account whose earlier registration
                 // was CANCELLED, or SOFT-DELETED whatever its status (the duplicate check above does not see trashed rows), registers again

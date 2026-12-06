@@ -17,12 +17,19 @@ use Illuminate\Console\Command;
  * Round 6: a program whose own evaluation is paused, cancelled or expired is listed as «skipped course #N: evaluation_paused |
  * evaluation_cancelled | evaluation_expired» (in a dry run too) and gets nothing. A mail withheld at send time because its program was
  * paused is sent again, once, on the first run after the program is reopened.
+ *
+ * Round 8: automatic sending is OFF until program_journey.evaluations_auto_send (PROGRAM_EVALUATIONS_AUTO_SEND) is true. While it is
+ * false the scheduler skips this command (routes/console.php), and a real run refuses (exit 1, nothing written or sent) unless `--force`
+ * is given: a deliberate manual run by someone who reviewed `--dry-run`, which is always allowed. This command is the ONLY place that
+ * issues invitations (ProgramEvaluationService::run → issueOutcome / reissueOutcome); mails of invitations already issued and queued
+ * (SendLoggedEmailJob) are not affected, the per-program control still decides at send time.
  */
 class SendProgramEvaluationsCommand extends Command
 {
     protected $signature = 'programs:send-evaluations
                             {--dry-run : List what would be sent and write / send nothing}
-                            {--course= : Only this program (course id)}';
+                            {--course= : Only this program (course id)}
+                            {--force : Run for real even while automatic sending (PROGRAM_EVALUATIONS_AUTO_SEND) is off}';
 
     protected $description = 'Send the evaluation invitation to everyone confirmed present at a finished program whose attendance sheets are approved.';
 
@@ -36,6 +43,13 @@ class SendProgramEvaluationsCommand extends Command
         }
 
         $dryRun = (bool) $this->option('dry-run');
+        if (! $dryRun && ! config('program_journey.evaluations_auto_send', false) && ! $this->option('force')) {
+            $this->error('Evaluation sending is switched off (PROGRAM_EVALUATIONS_AUTO_SEND=false): nothing was issued or sent. '
+                .'Review `programs:send-evaluations --dry-run` first, then turn the switch on, or run once on purpose with --force.');
+
+            return self::FAILURE;
+        }
+
         $stats  = $service->run($course !== null ? (int) $course : null, $dryRun);
 
         foreach ($stats['skipped'] as $courseId => $reason) {

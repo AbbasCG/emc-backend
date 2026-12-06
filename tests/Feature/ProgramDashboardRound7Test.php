@@ -342,6 +342,8 @@ class ProgramDashboardRound7Test extends TestCase
 
         $a = $this->user();
         Sanctum::actingAs($a);
+        // round 8: dashboard_suggestion needs a server-recorded click on the suggestion card first (ProgramSuggestionAttributionTest)
+        $this->postJson("/api/student/workshop-suggestions/{$ws->id}/engage", ['cta' => 'details_and_register'])->assertNoContent();
         $this->postJson("/api/courses/{$ws->id}/register", ['source' => 'dashboard_suggestion'])->assertCreated();
         $this->assertSame('dashboard_suggestion', Registration::query()->where('user_id', $a->id)->value('acquisition_source'));
 
@@ -372,6 +374,9 @@ class ProgramDashboardRound7Test extends TestCase
         $paid = Course::factory()->paid(100.00)->create(['status' => 'published', 'finance_approval_status' => 'approved']);
 
         $fresh = $this->user();
+        // round 8: a recorded suggestion click of this account (this paid course has no meeting, so it is written directly)
+        ProgramSuggestionView::query()->create(['course_id' => $paid->id, 'user_id' => $fresh->id, 'first_seen_at' => now(), 'last_seen_at' => now(),
+            'times' => 0, 'engaged_at' => now(), 'engaged_cta' => 'pay', 'engagements' => 1]);
         Sanctum::actingAs($fresh);
         $this->postJson("/api/courses/{$paid->id}/checkout", ['coupon_code' => 'full', 'source' => 'dashboard_suggestion'])->assertOk();
         $this->assertSame('dashboard_suggestion', Registration::query()->where('user_id', $fresh->id)->value('acquisition_source'));
@@ -428,13 +433,17 @@ class ProgramDashboardRound7Test extends TestCase
         $occA = $this->occurrence($a, '2026-09-10 11:30:00', '2026-09-10 13:00:00');
         [$v1, $v2, $v3] = [$this->user(), $this->user(), $this->user()];
         foreach ([$v1, $v2, $v3] as $v) {
-            ProgramSuggestionView::query()->create(['course_id' => $a->id, 'user_id' => $v->id, 'first_seen_at' => now(), 'last_seen_at' => now(), 'times' => 3]);
+            // round 8: v1 and v2 also clicked the card (a dashboard_suggestion registration counts only with a recorded click)
+            ProgramSuggestionView::query()->create(['course_id' => $a->id, 'user_id' => $v->id, 'first_seen_at' => now(), 'last_seen_at' => now(), 'times' => 3]
+                + ($v === $v3 ? [] : ['engaged_at' => now(), 'engaged_cta' => 'register_and_join', 'engagements' => 1]));
         }
         $this->enroll($v1, $a, 'registered', 'dashboard_suggestion');
         $this->enroll($v2, $a, 'payment_confirmed', 'dashboard_suggestion');
         $paidA = $this->paidWorkshop(['title' => 'A-paid']);
         $this->occurrence($paidA, '2026-09-11 11:30:00', '2026-09-11 13:00:00');
         $this->enroll($v3, $paidA, 'pending_payment', 'dashboard_suggestion');
+        ProgramSuggestionView::query()->create(['course_id' => $paidA->id, 'user_id' => $v3->id, 'first_seen_at' => now(), 'last_seen_at' => now(),
+            'times' => 0, 'engaged_at' => now(), 'engaged_cta' => 'pay', 'engagements' => 1]);   // a click without a recorded view
         $this->enroll($this->user(), $a, 'registered', 'whatsapp');
         $this->enroll($this->user(), $a, 'registered');
         $this->enroll($this->user(), $a, 'cancelled', 'dashboard_suggestion');   // never counted
@@ -454,7 +463,7 @@ class ProgramDashboardRound7Test extends TestCase
         $res = $this->getJson(self::IMPACT.'?per_page=1')->assertOk();
         $res->assertJsonPath('pagination.total', 3)->assertJsonPath('pagination.last_page', 3)->assertJsonCount(1, 'workshops');
         $this->assertSame([
-            'workshops' => 3, 'viewers' => 4, 'registered_via_suggestion' => 2, 'pending_via_suggestion' => 1, 'joined_after' => 1,
+            'workshops' => 3, 'viewers' => 4, 'engaged' => 3, 'registered_via_suggestion' => 2, 'pending_via_suggestion' => 1, 'joined_after' => 1,
             'by_source' => ['dashboard_suggestion' => 2, 'whatsapp' => 1, 'share_link' => 0, 'other' => 0, 'unknown' => 1],
         ], $res->json('totals'));
 
@@ -462,7 +471,7 @@ class ProgramDashboardRound7Test extends TestCase
         $this->assertSame([$paidA->id, $a->id, $b->id], $rows->keys()->all());   // newest meeting first
         $this->assertSame([
             'course' => ['id' => $a->id, 'title' => 'A', 'slug' => $a->slug], 'starts_at' => '2026-09-10T11:30:00Z',
-            'viewers' => 3, 'registered_via_suggestion' => 2, 'pending_via_suggestion' => 0, 'joined_after' => 1,
+            'viewers' => 3, 'engaged' => 2, 'registered_via_suggestion' => 2, 'pending_via_suggestion' => 0, 'joined_after' => 1,
             'by_source' => ['dashboard_suggestion' => 2, 'whatsapp' => 1, 'share_link' => 0, 'other' => 0, 'unknown' => 1],
         ], $rows[$a->id]);
         $this->assertSame(1, $rows[$paidA->id]['pending_via_suggestion']);
@@ -523,6 +532,7 @@ class ProgramDashboardRound7Test extends TestCase
         Sanctum::actingAs($user);
         $this->getJson(self::SUGG)->assertJsonPath('items.0.course.id', $ws->id)->assertJsonPath('items.0.cta', 'register_and_join');
 
+        $this->postJson("/api/student/workshop-suggestions/{$ws->id}/engage", ['cta' => 'register_and_join'])->assertNoContent();   // round 8
         $this->postJson("/api/courses/{$ws->id}/register", ['source' => 'dashboard_suggestion'])->assertCreated();
         $row = Registration::query()->where('user_id', $user->id)->where('course_id', $ws->id)->sole();
         $this->assertSame($old->id, $row->id);
@@ -575,6 +585,8 @@ class ProgramDashboardRound7Test extends TestCase
         $export = app(\App\Services\PersonalDataExportService::class)->build($user);
         $this->assertCount(1, $export['program_suggestion_views']);
         $this->assertSame($ws->id, (int) $export['program_suggestion_views'][0]['course_id']);
+        // round 8: the suggestion clicks recorded on the same row are part of the export too
+        $this->assertSame(['engaged_at', 'engaged_cta', 'engagements'], array_values(array_intersect(array_keys($export['program_suggestion_views'][0]), ['engaged_at', 'engaged_cta', 'engagements'])));
 
         $this->assertNull(app(\App\Services\AccountErasureService::class)->erase($user));
         $this->assertSame(0, ProgramSuggestionView::query()->where('user_id', $user->id)->count());
@@ -612,6 +624,7 @@ class ProgramDashboardRound7Test extends TestCase
         $trashed = $this->enroll($a, $ws, 'registered');
         $trashed->delete();
         Sanctum::actingAs($a);
+        $this->postJson("/api/student/workshop-suggestions/{$ws->id}/engage", ['cta' => 'details_and_register'])->assertNoContent();   // round 8
         $this->postJson("/api/courses/{$ws->id}/register", ['source' => 'dashboard_suggestion'])->assertCreated();
         $row = Registration::query()->where('user_id', $a->id)->where('course_id', $ws->id)->sole();
         $this->assertSame([$trashed->id, 'registered', 'dashboard_suggestion', null], [$row->id, $row->status, $row->acquisition_source, $row->deleted_at]);

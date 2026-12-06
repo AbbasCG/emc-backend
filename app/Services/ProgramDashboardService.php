@@ -24,6 +24,8 @@ use Illuminate\Support\Collection;
  *                  e-mail, a window not open yet and a missing link: a card never offers what join refuses. No meeting URL here.
  *   suggestions()  GET /api/student/workshop-suggestions     0–2 one-session workshops the user could register for now.
  *   recordSeen()   POST /api/student/workshop-suggestions/{course}/seen   a view of a suggestion (only of a workshop suggestable now).
+ *   recordEngagement()  POST /api/student/workshop-suggestions/{course}/engage   round 8: a click on a suggestion card's action (same rule),
+ *                  the only evidence that makes a registration «اقتراح اللوحة» (App\Support\RegistrationSource::resolve).
  *
  * Viewing never registers anybody and never counts attendance.
  */
@@ -221,6 +223,43 @@ class ProgramDashboardService
         try {
             ProgramSuggestionView::query()->create([
                 'course_id' => $courseId, 'user_id' => $user->id, 'first_seen_at' => $now, 'last_seen_at' => $now, 'times' => 1,
+            ]);
+        } catch (UniqueConstraintViolationException) {
+            $bump();
+        }
+
+        return true;
+    }
+
+    // ── round 8: engagement ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Records a click on an action of a suggestion card, only for a workshop suggestable to this user now (the rule of recordSeen():
+     * a pending registration is still suggestable); otherwise nothing. Same (workshop, user) row as the views: engaged_at = now,
+     * engaged_cta, engagements + 1; a click without an earlier view creates the row with times = 0 (it was not a recorded view).
+     * Race-safe like recordSeen(): bump first, insert when there is no row, bump again if a concurrent request inserted it in between.
+     */
+    public function recordEngagement(User $user, int $courseId, string $cta, ?CarbonImmutable $now = null): bool
+    {
+        $now ??= CarbonImmutable::now('UTC');
+        if (! in_array($cta, ProgramSuggestionView::ENGAGE_CTAS, true) || ! $this->isSuggestable($user, $courseId, $now)) {
+            return false;
+        }
+
+        $bump = fn () => ProgramSuggestionView::query()->where('course_id', $courseId)->where('user_id', $user->id)
+            ->update([
+                'engaged_at' => $now, 'engaged_cta' => $cta, 'updated_at' => $now,
+                'engagements' => \Illuminate\Support\Facades\DB::raw('engagements + 1'),
+            ]);
+
+        if ($bump() > 0) {
+            return true;
+        }
+
+        try {
+            ProgramSuggestionView::query()->create([
+                'course_id' => $courseId, 'user_id' => $user->id, 'first_seen_at' => $now, 'last_seen_at' => $now, 'times' => 0,
+                'engaged_at' => $now, 'engaged_cta' => $cta, 'engagements' => 1,
             ]);
         } catch (UniqueConstraintViolationException) {
             $bump();
