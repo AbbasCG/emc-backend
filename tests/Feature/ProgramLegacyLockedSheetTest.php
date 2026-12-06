@@ -24,7 +24,8 @@ use Tests\TestCase;
 /**
  * A sheet the OLD instructor screen saved and locked before the meeting entered the journey (the meeting is created by the backfill
  * afterwards). The new attendance page says so (`sheet.legacy_locked`) and offers one action: review and approve it.
- *   - who: a course sheet = its assigned instructor (management may do it too); a workshop sheet = programs management only;
+ *   - who: a course sheet = its assigned instructor (management may do it too); a workshop sheet = nobody (round 4: a workshop's
+ *     attendance is recorded by the accepted join, its sheet has no approval; management reads it);
  *   - approving it records the decision and sends NOTHING again: the old screen already told the participants at the time, and the
  *     meeting ended before it entered the journey, so no evaluation invitation is sent retroactively.
  */
@@ -139,7 +140,7 @@ class ProgramLegacyLockedSheetTest extends TestCase
         $this->assertSame('present', Attendance::query()->where('course_session_id', $session->id)->value('status'), 'the old rows are untouched');
     }
 
-    public function test_an_old_locked_workshop_sheet_is_approved_by_programs_management_only(): void
+    public function test_an_old_workshop_sheet_has_no_approval_for_anybody_and_is_never_evaluated_retroactively(): void
     {
         [$teacher, $profile] = $this->instructor();
         $day = now()->subDays(3);
@@ -156,10 +157,12 @@ class ProgramLegacyLockedSheetTest extends TestCase
         $this->getJson($this->url('instructor', $workshop, $occurrence))->assertForbidden()->assertJsonPath('code', ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED);
         $this->postJson($this->url('instructor', $workshop, $occurrence, 'attendance/approve'))->assertForbidden();
 
+        // round 4 (decision 1): programs management reads it, but a workshop sheet is never approved by hand
         $manager = $this->user('programs_manager');
         Sanctum::actingAs($manager);
-        $this->postJson($this->url('admin', $workshop, $occurrence, 'attendance/approve'))->assertOk();
-        $this->assertSame(ProgramAttendanceSheet::APPROVED, ProgramAttendanceSheet::query()->where('occurrence_id', $occurrence->id)->value('status'));
+        $this->getJson($this->url('admin', $workshop, $occurrence))->assertOk()->assertJsonPath('mode', 'auto')->assertJsonPath('can_edit', false);
+        $this->postJson($this->url('admin', $workshop, $occurrence, 'attendance/approve'))->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+        $this->assertSame(0, ProgramAttendanceSheet::query()->where('occurrence_id', $occurrence->id)->where('status', ProgramAttendanceSheet::APPROVED)->count());
 
         $this->artisan('programs:send-evaluations')->assertSuccessful();
         $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'no retroactive evaluation');

@@ -430,7 +430,7 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->at('2026-12-14 16:50:00');
         $this->pub($riyadh, 'GET', "/api/programs/{$slug}/share")->assertJsonPath('action.type', 'join')->assertJsonPath('action.opens_at', null);
 
-        // ── join: the link comes back only here; many clicks = ONE unique attempt; never attendance ──
+        // ── join: the link comes back only here; many clicks = ONE unique attempt; round 4: for a workshop the accepted join IS the attendance ──
         $this->at('2026-12-14 16:55:00');
         $this->pub($riyadh, 'POST', "/api/programs/{$slug}/join")->assertOk()->assertJsonPath('url', self::LINK);
         $this->at('2026-12-14 17:10:00');
@@ -441,18 +441,20 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->assertSame(3, $attempt->attempts_count);
         $this->assertSame('2026-12-14 16:55:00', $attempt->first_attempt_at->clone()->utc()->format('Y-m-d H:i:s'));
         $this->assertSame('2026-12-14 17:10:00', $attempt->last_attempt_at->clone()->utc()->format('Y-m-d H:i:s'));
-        // the second participant opens the meeting too, but nobody confirms her
+        // the second participant opens the meeting too: round 4 (decision 1) records BOTH present, source emc, at their first accepted join
         $this->pub($auckland, 'POST', "/api/programs/{$slug}/join")->assertOk();
         $this->assertSame(2, ProgramJoinAttempt::query()->count());
-        $this->assertSame(0, ProgramAttendance::query()->count(), 'joining is not attendance');
+        $this->assertSame(2, ProgramAttendance::query()->where('status', 'present')->where('source', 'emc')->whereNull('confirmed_by')->count(), 'the accepted join is the attendance');
+        $this->assertSame('2026-12-14 16:55:00', ProgramAttendance::query()->where('user_id', $riyadh->id)->firstOrFail()->confirmed_at->clone()->utc()->format('Y-m-d H:i:s'), 'the FIRST accepted join, later ones change nothing');
         $this->assertSame(0, Attendance::query()->count());
 
-        // ── after the meeting: only the programs team confirms attendance; the workshop's own instructor is refused everywhere ──
+        // ── after the meeting: the programs team READS the automatic sheet; the workshop's own instructor is refused everywhere ──
         $this->at('2026-12-14 19:10:00');
         $roster = "/api/admin/programs/{$id}/occurrences/{$occ->id}/attendance";
         $this->api($manager, 'GET', $roster)->assertOk()
-            ->assertJsonPath('summary.registered', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 0)
-            ->assertJsonPath('sheet.status', 'draft');
+            ->assertJsonPath('summary.registered', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 2)
+            ->assertJsonPath('summary.not_joined', 0)->assertJsonPath('mode', 'auto')->assertJsonPath('can_edit', false)
+            ->assertJsonPath('meeting_state', 'ended')->assertJsonPath('sheet.status', 'draft');
 
         $instRoster = "/api/instructor/programs/{$id}/occurrences/{$occ->id}/attendance";
         $this->api($instUser, 'GET', $instRoster)->assertForbidden()->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_RESTRICTED');
@@ -468,23 +470,23 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->api($instUser, 'GET', "/api/instructor/attendance/{$legacy->id}")->assertForbidden()->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_RESTRICTED');
         $this->api($instUser, 'PUT', "/api/instructor/attendance/{$legacy->id}", ['attendances' => [['user_id' => $riyadh->id, 'status' => 'present']]])
             ->assertForbidden()->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_RESTRICTED');
-        $this->assertSame(0, ProgramAttendance::query()->count());
+        $this->assertSame(2, ProgramAttendance::query()->count(), 'only the two joins');
         $this->assertSame(0, Attendance::query()->count());
 
-        // the manager confirms ONLY the participant who was really there
-        $this->api($manager, 'PUT', $roster, ['rows' => [['user_id' => $riyadh->id, 'status' => 'present', 'source' => 'sheet']]])->assertOk()
-            ->assertJsonPath('summary.registered', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 1)
-            ->assertJsonPath('groups.confirmed.0.user_id', $riyadh->id);
+        // round 4: the manager can neither correct nor approve a workshop sheet
+        $this->api($manager, 'PUT', $roster, ['rows' => [['user_id' => $auckland->id, 'status' => 'absent']]])->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+        $this->api($manager, 'POST', $roster.'/approve')->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
         $body = $this->api($manager, 'GET', $roster)->assertOk()->json();
         $this->assertEqualsCanonicalizing([$riyadh->id, $auckland->id], collect($body['groups']['tried_join'])->pluck('user_id')->all());
-        $this->assertSame([$riyadh->id], collect($body['groups']['confirmed'])->pluck('user_id')->all(), 'the second participant who tried to join is NOT confirmed automatically');
+        $this->assertEqualsCanonicalizing([$riyadh->id, $auckland->id], collect($body['groups']['confirmed'])->pluck('user_id')->all());
         $row = collect($body['rows'])->firstWhere('user_id', $riyadh->id);
         $this->assertSame(3, $row['join_attempt']['count']);
         $this->assertSame('present', $row['attendance']['status']);
-        $this->assertNull(collect($body['rows'])->firstWhere('user_id', $auckland->id)['attendance']);
+        $this->assertSame('present', $row['state']);
+        $this->assertSame('emc', $row['source']);
+        $this->assertSame('2026-12-14T16:55:00Z', $row['joined_at']);
 
-        // ── approving the sheet; the evaluation waits for the 30-minute mark ──
-        $this->api($manager, 'POST', $roster.'/approve')->assertOk()->assertJsonPath('sheet.status', 'approved')->assertJsonPath('sheet.approved_by.id', $manager->id);
+        // ── no sheet approval: the evaluation waits for the 30-minute mark only ──
 
         $this->at('2026-12-14 19:29:00');   // 29 minutes after the end
         $this->evalRun();
@@ -493,12 +495,12 @@ class ProgramJourneyEndToEndTest extends TestCase
 
         $this->at('2026-12-14 19:30:00');   // 30 minutes after the end
         $this->evalRun();
-        $this->assertSame(1, ProgramEvaluationInvitation::query()->count());
+        $this->assertSame(2, ProgramEvaluationInvitation::query()->count());
         $this->evalRun();
         $this->evalRun();
-        $this->assertSame(1, ProgramEvaluationInvitation::query()->count(), 'running again changes nothing');
+        $this->assertSame(2, ProgramEvaluationInvitation::query()->count(), 'running again changes nothing');
         $invite = $this->onlyMail(ProgramEvaluationInviteMail::class, $riyadh);
-        $this->assertCount(0, $this->sent(ProgramEvaluationInviteMail::class, $auckland), 'only the confirmed participant is invited');
+        $this->onlyMail(ProgramEvaluationInviteMail::class, $auckland);   // round 4: both were recorded present by their join
         $this->assertCount(0, $this->sent(ProgramEvaluationInviteMail::class, $instUser));
         $this->assertSame('workshop', $invite->kind);
         $this->assertStringNotContainsString('SECRET-LINK', $this->html($invite));
@@ -516,34 +518,34 @@ class ProgramJourneyEndToEndTest extends TestCase
         $overview = $this->api($manager, 'GET', "/api/admin/programs/{$id}/overview")->assertOk();
         $overview->assertJsonPath('program.kind', 'workshop')->assertJsonPath('program.status', 'published')
             ->assertJsonPath('schedule.confirmed', true)->assertJsonPath('instructor.timezone', 'Asia/Riyadh')
-            ->assertJsonPath('counts.registered', 2)->assertJsonPath('counts.tried_join_unique', 2)->assertJsonPath('counts.confirmed_unique', 1)
-            ->assertJsonPath('counts.evaluation_invited', 1)->assertJsonPath('counts.evaluation_responses', 1)
-            ->assertJsonPath('schedule.occurrences.0.sheet_status', 'approved')
-            ->assertJsonPath('schedule.occurrences.0.counts.registered', 2)->assertJsonPath('schedule.occurrences.0.counts.tried_join', 2)->assertJsonPath('schedule.occurrences.0.counts.confirmed', 1);
-        $this->assertEquals(100, $overview->json('counts.response_rate'));
+            ->assertJsonPath('counts.registered', 2)->assertJsonPath('counts.tried_join_unique', 2)->assertJsonPath('counts.confirmed_unique', 2)
+            ->assertJsonPath('counts.evaluation_invited', 2)->assertJsonPath('counts.evaluation_responses', 1)
+            ->assertJsonPath('schedule.occurrences.0.sheet_status', 'none')   // a workshop has no sheet at all (round 4: no approval)
+            ->assertJsonPath('schedule.occurrences.0.counts.registered', 2)->assertJsonPath('schedule.occurrences.0.counts.tried_join', 2)->assertJsonPath('schedule.occurrences.0.counts.confirmed', 2);
+        $this->assertEquals(50, $overview->json('counts.response_rate'));
 
         $eval = $this->api($manager, 'GET', "/api/admin/programs/{$id}/evaluations")->assertOk();
-        $eval->assertJsonPath('invited', 1)->assertJsonPath('responses', 1)->assertJsonPath('completed', true);
-        $this->assertEquals(100, $eval->json('response_rate'));
+        $eval->assertJsonPath('invited', 2)->assertJsonPath('responses', 1)->assertJsonPath('completed', false);
+        $this->assertEquals(50, $eval->json('response_rate'));
         $perQuestion = collect($eval->json('per_question'))->keyBy('key');
         $this->assertEquals(5, $perQuestion['overall_rating']['avg']);
         $this->assertStringNotContainsString($riyadh->email, (string) $eval->getContent(), 'comments carry no identity');
         $this->assertStringNotContainsString($token, (string) $eval->getContent());
 
         $participants = $this->api($manager, 'GET', "/api/admin/programs/{$id}/participants")->assertOk();
-        $participants->assertJsonPath('summary.registered', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 1);
+        $participants->assertJsonPath('summary.registered', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 2);
         $this->assertCount(2, $participants->json('data'));
 
         $notifications = $this->api($manager, 'GET', "/api/admin/programs/{$id}/notifications")->assertOk();
         $rows = collect($notifications->json('data'));
-        $this->assertSame(4, $rows->count(), '1 confirmation + 2 registrations + 1 evaluation invitation');
-        $this->assertSame(['program_evaluation_invite' => 1, 'program_registration_confirmed' => 2, 'program_schedule_confirmed' => 1], $rows->countBy('type')->sortKeys()->all());
+        $this->assertSame(5, $rows->count(), '1 confirmation + 2 registrations + 2 evaluation invitations');
+        $this->assertSame(['program_evaluation_invite' => 2, 'program_registration_confirmed' => 2, 'program_schedule_confirmed' => 1], $rows->countBy('type')->sortKeys()->all());
         $this->assertSame(['sent'], $rows->pluck('status')->unique()->values()->all(), 'delivered through the real sync queue');
-        $this->assertEqualsCanonicalizing([$instUser->email, $riyadh->email, $auckland->email, $riyadh->email], $rows->pluck('recipient_email')->all());
+        $this->assertEqualsCanonicalizing([$instUser->email, $riyadh->email, $auckland->email, $riyadh->email, $auckland->email], $rows->pluck('recipient_email')->all());
         $this->assertStringNotContainsString($token, (string) $notifications->getContent());
 
         // ── token hygiene: only the hash is stored ──
-        $inv = ProgramEvaluationInvitation::query()->firstOrFail();
+        $inv = ProgramEvaluationInvitation::query()->where('user_id', $riyadh->id)->firstOrFail();
         $this->assertSame(hash('sha256', $token), $inv->token_hash);
         foreach ([json_encode($inv->getAttributes()), json_encode(ProgramNotification::query()->get()->toArray()), json_encode(NotificationLog::query()->get()->toArray())] as $stored) {
             $this->assertStringNotContainsString($token, (string) $stored);
@@ -798,11 +800,10 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->register($p, $id);
         $occ = $this->occurrenceOf($id);
 
-        // the meeting happened: attendance confirmed, sheet approved
-        $this->at('2026-12-14 19:05:00');
-        $roster = "/api/admin/programs/{$id}/occurrences/{$occ->id}/attendance";
-        $this->api($manager, 'PUT', $roster, ['rows' => [['user_id' => $p->id, 'status' => 'present']]])->assertOk();
-        $this->api($manager, 'POST', $roster.'/approve')->assertOk();
+        // the meeting happened: round 4, the participant's accepted join recorded her present (a workshop sheet has no approval)
+        $this->at('2026-12-14 17:05:00');
+        $this->pub($p, 'POST', "/api/programs/{$slug}/join")->assertOk();
+        $this->assertSame(1, \App\Models\ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('source', 'emc')->count());
 
         // five minutes later the team moves the program one week
         $this->at('2026-12-14 19:10:00');
@@ -830,14 +831,15 @@ class ProgramJourneyEndToEndTest extends TestCase
 
     public function test_an_unpublished_or_deleted_program_is_never_evaluated(): void
     {
-        [$id, , , , $manager] = $this->confirmedWorkshop('E2E Unpublished Workshop');
+        [$id, $slug, , , $manager] = $this->confirmedWorkshop('E2E Unpublished Workshop');
         $p = $this->student('مشاركة', 'Asia/Riyadh');
         $this->register($p, $id);
         $occ = $this->occurrenceOf($id);
+        // round 4: the accepted join is the workshop's attendance (no manual sheet, no approval)
+        $this->at('2026-12-14 17:05:00');
+        $this->pub($p, 'POST', "/api/programs/{$slug}/join")->assertOk();
+        $this->assertSame(1, \App\Models\ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('source', 'emc')->count());
         $this->at('2026-12-14 19:05:00');
-        $roster = "/api/admin/programs/{$id}/occurrences/{$occ->id}/attendance";
-        $this->api($manager, 'PUT', $roster, ['rows' => [['user_id' => $p->id, 'status' => 'present']]])->assertOk();
-        $this->api($manager, 'POST', $roster.'/approve')->assertOk();
 
         $this->api($manager, 'PUT', "/api/admin/courses/{$id}", ['status' => 'draft'])->assertOk();
         $this->at('2026-12-14 19:45:00');
@@ -1034,14 +1036,24 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->api($otherUser, 'GET', "/api/instructor/programs/{$id}/occurrences")->assertForbidden();
 
         // the assigned instructor reads, confirms (s1 joined and was there, s3 never pressed «انضمام» but was in the room: direct) and approves
+        // round 4: a course join is a reference only (no attendance); a save after the start is the complete, confirmed save
+        $this->assertSame(0, ProgramAttendance::query()->count(), 'a course join never records attendance');
         $this->at('2026-12-14 19:20:00');
         $this->api($instUser, 'GET', "/api{$m1}")->assertOk()
-            ->assertJsonPath('summary.registered', 4)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 0);
+            ->assertJsonPath('summary.registered', 4)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.confirmed', 0)
+            ->assertJsonPath('mode', 'manual')->assertJsonPath('can_edit', true)->assertJsonPath('summary.unmarked', 4)->assertJsonPath('sheet.awaiting_save', true);
         $this->api($instUser, 'PUT', "/api{$m1}", ['rows' => [
             ['user_id' => $s['s1']->id, 'status' => 'present'],
             ['user_id' => $s['s2']->id, 'status' => 'absent'],
             ['user_id' => $s['s3']->id, 'status' => 'present', 'source' => 'direct'],
-        ]])->assertOk()->assertJsonPath('summary.confirmed', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.registered', 4);
+        ]])->assertStatus(422)->assertJsonPath('code', 'INCOMPLETE_SHEET')->assertJsonPath('missing_user_ids', [$s['s4']->id]);
+        $this->api($instUser, 'PUT', "/api{$m1}", ['rows' => [
+            ['user_id' => $s['s1']->id, 'status' => 'present'],
+            ['user_id' => $s['s2']->id, 'status' => 'absent'],
+            ['user_id' => $s['s3']->id, 'status' => 'present', 'source' => 'direct'],
+            ['user_id' => $s['s4']->id, 'status' => 'absent'],
+        ]])->assertOk()->assertJsonPath('summary.confirmed', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('summary.registered', 4)
+            ->assertJsonPath('sheet.confirmed', true)->assertJsonPath('sheet.confirmed_by.id', $instUser->id);
         $body = $this->api($instUser, 'GET', "/api{$m1}")->json();
         $this->assertEqualsCanonicalizing([$s['s1']->id, $s['s3']->id], collect($body['groups']['confirmed'])->pluck('user_id')->all());
         $this->assertEqualsCanonicalizing([$s['s1']->id, $s['s2']->id], collect($body['groups']['tried_join'])->pluck('user_id')->all(), 'three different groups: s2 tried but was absent, s3 was there without trying');
@@ -1066,12 +1078,19 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->pub($s['s4'], 'POST', "/api/programs/{$slug}/sessions/{$codes[1]}/join")->assertOk()->assertJsonPath('url', self::SESSION_LINK);
         $this->assertSame(2, ProgramJoinAttempt::query()->where('occurrence_id', $occ[1]->id)->count());
         $this->assertSame(2, ProgramJoinAttempt::query()->where('occurrence_id', $occ[0]->id)->count(), 'meeting 1 keeps its own attempts');
+        // round 4: a save BEFORE the start is a draft (partial is fine), and `late` is no longer accepted on this path
+        $this->at('2026-12-21 16:58:00');
+        $m2 = "/api/instructor/programs/{$id}/occurrences/{$occ[1]->id}/attendance";
+        $this->api($instUser, 'PUT', $m2, ['rows' => [['user_id' => $s['s1']->id, 'status' => 'late']]])->assertStatus(422)->assertJsonPath('code', 'INVALID_STATUS');
+        $this->api($instUser, 'PUT', $m2, ['rows' => [
+            ['user_id' => $s['s1']->id, 'status' => 'present'], ['user_id' => $s['s4']->id, 'status' => 'present'],
+        ]])->assertOk()->assertJsonPath('summary.confirmed', 2)->assertJsonPath('summary.tried_join', 2)->assertJsonPath('sheet.status', 'draft');
+        // the manager confirms this one from the admin side: «confirm what is saved» needs every registered participant marked
         $this->at('2026-12-21 19:20:00');
-        $this->api($instUser, 'PUT', "/api/instructor/programs/{$id}/occurrences/{$occ[1]->id}/attendance", ['rows' => [
-            ['user_id' => $s['s1']->id, 'status' => 'late'], ['user_id' => $s['s4']->id, 'status' => 'present'],
-        ]])->assertOk()->assertJsonPath('summary.confirmed', 2)->assertJsonPath('summary.tried_join', 2);
-        // the manager approves this one from the admin side
-        $this->api($manager, 'POST', "/api/admin/programs/{$id}/occurrences/{$occ[1]->id}/attendance/approve")->assertOk()->assertJsonPath('sheet.approved_by.id', $manager->id);
+        $admin2 = "/api/admin/programs/{$id}/occurrences/{$occ[1]->id}/attendance";
+        $this->api($manager, 'POST', "{$admin2}/approve")->assertStatus(422)->assertJsonPath('code', 'INCOMPLETE_SHEET');
+        $this->api($manager, 'PUT', $admin2, ['rows' => [['user_id' => $s['s2']->id, 'status' => 'absent'], ['user_id' => $s['s3']->id, 'status' => 'absent']]])
+            ->assertOk()->assertJsonPath('sheet.status', 'approved')->assertJsonPath('sheet.approved_by.id', $manager->id);
         $this->at('2026-12-21 19:31:00');
         $this->evalRun();
         $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'the last meeting has not happened yet');
@@ -1079,8 +1098,9 @@ class ProgramJourneyEndToEndTest extends TestCase
         // ── MEETING 3: ended, but its sheet is still a draft ──
         $this->at('2026-12-28 16:55:00');
         $this->pub($s['s1'], 'POST', "/api/programs/{$slug}/sessions/{$codes[2]}/join")->assertOk()->assertJsonPath('url', self::LINK);
+        // (round 4: a partial save is a draft only before the start)
+        $this->api($instUser, 'PUT', "/api/instructor/programs/{$id}/occurrences/{$occ[2]->id}/attendance", ['rows' => [['user_id' => $s['s1']->id, 'status' => 'present']]])->assertOk()->assertJsonPath('sheet.status', 'draft');
         $this->at('2026-12-28 19:20:00');
-        $this->api($instUser, 'PUT', "/api/instructor/programs/{$id}/occurrences/{$occ[2]->id}/attendance", ['rows' => [['user_id' => $s['s1']->id, 'status' => 'present']]])->assertOk();
         $this->at('2026-12-29 12:00:00');
         $this->evalRun();
         $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'no evaluation until EVERY sheet is approved');
@@ -1089,13 +1109,17 @@ class ProgramJourneyEndToEndTest extends TestCase
         $stats = $this->api($instUser, 'GET', "/api/instructor/programs/{$id}/occurrences")->assertOk();
         $stats->assertJsonPath('unique_attended', 3);
         $this->assertSame([2, 2, 1], collect($stats->json('occurrences'))->pluck('counts.confirmed')->all());
-        $this->assertSame(6, ProgramAttendance::query()->count(), '3 + 2 + 1 rows (absent included)');
+        $this->assertSame(9, ProgramAttendance::query()->count(), '4 + 4 + 1 rows (absent included: round 4 sheets are complete)');
         $this->assertSame(['approved', 'approved', 'draft'], collect($stats->json('occurrences'))->pluck('sheet_status')->all());
         $overview = $this->api($manager, 'GET', "/api/admin/programs/{$id}/overview")->assertOk();
         $overview->assertJsonPath('counts.confirmed_unique', 3)->assertJsonPath('counts.registered', 4)->assertJsonPath('counts.tried_join_unique', 3)->assertJsonPath('program.kind', 'course');
 
-        // the instructor approves the last sheet: NOW the evaluation goes out, once, to the three who were there
-        $this->api($instUser, 'POST', "/api/instructor/programs/{$id}/occurrences/{$occ[2]->id}/attendance/approve")->assertOk();
+        // the instructor confirms the last sheet (complete): NOW the evaluation goes out, once, to the three who were there
+        $m3 = "/api/instructor/programs/{$id}/occurrences/{$occ[2]->id}/attendance";
+        $this->api($instUser, 'POST', "{$m3}/approve")->assertStatus(422)->assertJsonPath('code', 'INCOMPLETE_SHEET');
+        $this->api($instUser, 'PUT', $m3, ['rows' => [
+            ['user_id' => $s['s2']->id, 'status' => 'absent'], ['user_id' => $s['s3']->id, 'status' => 'absent'], ['user_id' => $s['s4']->id, 'status' => 'absent'],
+        ]])->assertOk()->assertJsonPath('sheet.status', 'approved');
         $this->at('2026-12-29 12:30:00');
         $this->evalRun();
         $this->evalRun();
@@ -1350,10 +1374,9 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->assertStringNotContainsString('SECRET-LINK', (string) $this->api(null, 'GET', $occUrl)->getContent());
 
         // ── evaluation token: random, mailed once, stored only as a hash; a wrong / truncated one tells nothing ──
+        // (round 4: the member's accepted join above recorded her present; a workshop sheet takes no manual save nor approval)
         $this->at('2026-12-14 19:10:00');
-        $roster = "/api/admin/programs/{$id}/occurrences/{$occ->id}/attendance";
-        $this->api($manager, 'PUT', $roster, ['rows' => [['user_id' => $member->id, 'status' => 'present']]])->assertOk();
-        $this->api($manager, 'POST', $roster.'/approve')->assertOk();
+        $this->assertSame('emc', ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('user_id', $member->id)->value('source'));
         $this->at('2026-12-14 19:30:00');
         $this->evalRun();
         $token = $this->tokenOf($this->onlyMail(ProgramEvaluationInviteMail::class, $member));

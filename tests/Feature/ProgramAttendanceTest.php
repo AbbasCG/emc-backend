@@ -135,7 +135,14 @@ class ProgramAttendanceTest extends TestCase
         $this->assertSame(collect([$joinedOnly->id, $directOnly->id, $both->id])->sort()->values()->all(), $ids('registered'));
         $this->assertSame(collect([$joinedOnly->id, $both->id])->sort()->values()->all(), $ids('tried_join'));
         $this->assertSame(collect([$directOnly->id, $both->id])->sort()->values()->all(), $ids('confirmed'));
-        $this->assertSame(['registered' => 4, 'tried_join' => 2, 'confirmed' => 2], $body['summary']);   // 4 = the guest too
+        // round 4 adds keys to the summary (present / absent / unmarked / not_joined): the three original counts are unchanged
+        $this->assertSame(['registered' => 4, 'tried_join' => 2, 'confirmed' => 2], array_intersect_key($body['summary'], array_flip(['registered', 'tried_join', 'confirmed'])));   // 4 = the guest too
+        $this->assertSame(2, $body['summary']['present']);
+        $this->assertSame(1, $body['summary']['not_joined'], 'the registered account that did not attend (the guest has no account)');
+        $this->assertSame('auto', $body['mode']);
+        $this->assertSame('workshop', $body['kind']);
+        $this->assertFalse($body['can_edit']);
+        $this->assertSame('live', $body['meeting_state']);
 
         $rows = collect($body['rows'])->keyBy('key');
         $guest = $rows->first(fn ($r) => $r['user_id'] === null);
@@ -154,41 +161,26 @@ class ProgramAttendanceTest extends TestCase
         $this->assertSame('direct', $rows->get('u'.$directOnly->id)['attendance']['source']);
     }
 
-    public function test_a_manager_confirms_then_approves_a_workshop_and_may_still_edit_it(): void
+    public function test_a_manager_reads_a_workshop_sheet_but_never_writes_or_approves_it(): void
     {
+        // round 4 (decision 1): a workshop's attendance is recorded by the accepted join; the sheet is read-only for everybody
         $course = $this->workshop();
         $occ = $this->occurrence($course);
-        [$a, $b, $c] = [$this->user(), $this->user(), $this->user()];
-        foreach ([$a, $b, $c] as $u) {
+        [$a, $b] = [$this->user(), $this->user()];
+        foreach ([$a, $b] as $u) {
             $this->enroll($u, $course);
         }
-        $manager = $this->user('programs_manager');
-        Sanctum::actingAs($manager);
-
-        $this->saveRows('admin', $course, $occ, [
-            ['user_id' => $a->id, 'status' => 'present'],
-            ['user_id' => $b->id, 'status' => 'absent', 'notes' => 'اعتذر'],
-            ['user_id' => $c->id, 'status' => 'present', 'source' => 'direct'],
-        ])->assertOk()->assertJsonPath('summary.confirmed', 2)->assertJsonPath('sheet.status', 'draft');
-        $this->assertSame('sheet', ProgramAttendance::query()->where('user_id', $a->id)->value('source'));
-        $this->assertSame('direct', ProgramAttendance::query()->where('user_id', $c->id)->value('source'));
-        $this->assertSame($manager->id, (int) ProgramAttendance::query()->where('user_id', $a->id)->value('confirmed_by'));
-
-        $this->postJson($this->url('admin', $course, $occ, 'attendance/approve'))->assertOk()
-            ->assertJsonPath('sheet.status', 'approved')->assertJsonPath('sheet.approved_by.id', $manager->id);
-        $sheet = ProgramAttendanceSheet::query()->where('occurrence_id', $occ->id)->firstOrFail();
-        $this->assertSame($manager->id, (int) $sheet->approved_by);
-        $this->assertNotNull($sheet->approved_at);
-
-        // a second approval (by someone else) keeps the first approver
-        $other = $this->user('admin');
-        Sanctum::actingAs($other);
-        $this->postJson($this->url('admin', $course, $occ, 'attendance/approve'))->assertOk()->assertJsonPath('sheet.approved_by.id', $manager->id);
-
-        // managers still edit an approved sheet
-        $this->saveRows('admin', $course, $occ, [['user_id' => $b->id, 'status' => 'excused']])->assertOk()->assertJsonPath('sheet.status', 'approved');
-        $this->assertSame('excused', ProgramAttendance::query()->where('user_id', $b->id)->value('status'));
-        $this->assertSame(3, ProgramAttendance::query()->where('occurrence_id', $occ->id)->count(), 'one row per participant per meeting');
+        foreach ([$this->user('programs_manager'), $this->user('admin')] as $manager) {
+            Sanctum::actingAs($manager);
+            $this->getJson($this->url('admin', $course, $occ))->assertOk()
+                ->assertJsonPath('mode', 'auto')->assertJsonPath('can_edit', false)->assertJsonPath('can_save', false)
+                ->assertJsonPath('sheet.confirmed', false)->assertJsonPath('sheet.awaiting_save', false);
+            $this->saveRows('admin', $course, $occ, [['user_id' => $a->id, 'status' => 'present'], ['user_id' => $b->id, 'status' => 'absent']])
+                ->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+            $this->postJson($this->url('admin', $course, $occ, 'attendance/approve'))->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+        }
+        $this->assertSame(0, ProgramAttendance::query()->count());
+        $this->assertSame(0, ProgramAttendanceSheet::query()->where('status', ProgramAttendanceSheet::APPROVED)->count());
     }
 
     public function test_the_workshop_s_own_instructor_is_refused_on_every_attendance_route(): void
@@ -290,9 +282,10 @@ class ProgramAttendanceTest extends TestCase
         $delegate = User::query()->findOrFail($delegate->id);
         Sanctum::actingAs($delegate);
 
-        $this->getJson($this->url('admin', $course, $occ))->assertOk();
-        $this->saveRows('admin', $course, $occ, [['user_id' => $student->id, 'status' => 'present']])->assertOk()->assertJsonPath('summary.confirmed', 1);
-        $this->postJson($this->url('admin', $course, $occ, 'attendance/approve'))->assertOk()->assertJsonPath('sheet.status', 'approved');
+        $this->getJson($this->url('admin', $course, $occ))->assertOk()->assertJsonPath('mode', 'auto');
+        // round 4: reading only, like every manager (the join records a workshop's attendance)
+        $this->saveRows('admin', $course, $occ, [['user_id' => $student->id, 'status' => 'present']])->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+        $this->postJson($this->url('admin', $course, $occ, 'attendance/approve'))->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
     }
 
     // ── course: the assigned instructor + managers ───────────────────────────
@@ -376,7 +369,7 @@ class ProgramAttendanceTest extends TestCase
 
     public function test_only_registered_participants_can_be_recorded_and_a_cancelled_meeting_takes_nothing(): void
     {
-        $course = $this->workshop();
+        $course = $this->course();   // round 4: a workshop sheet takes no manual rows at all, so the rules are exercised on a course
         $occ = $this->occurrence($course);
         [$registered, $pending, $stranger] = [$this->user(), $this->user(), $this->user()];
         $this->enroll($registered, $course);
@@ -391,7 +384,7 @@ class ProgramAttendanceTest extends TestCase
         $this->saveRows('admin', $course, $occ, [['user_id' => $registered->id, 'status' => 'present', 'source' => 'direct']])->assertOk()
             ->assertJsonPath('groups.confirmed.0.user_id', $registered->id)->assertJsonPath('groups.confirmed.0.attendance.source', 'direct');
 
-        $this->saveRows('admin', $course, $occ, [['user_id' => $registered->id, 'status' => 'nonsense']])->assertStatus(422);
+        $this->saveRows('admin', $course, $occ, [['user_id' => $registered->id, 'status' => 'nonsense']])->assertStatus(422)->assertJsonPath('code', 'INVALID_STATUS');
         $this->saveRows('admin', $course, $occ, [['user_id' => $registered->id, 'status' => 'present', 'source' => 'telepathy']])->assertStatus(422);
         $this->putJson($this->url('admin', $course, $occ), ['rows' => []])->assertStatus(422);
 
@@ -429,9 +422,10 @@ class ProgramAttendanceTest extends TestCase
     public function test_confirmed_rows_are_mirrored_one_way_to_the_legacy_attendances_table(): void
     {
         $course = $this->course();
-        $session = CourseSession::query()->create(['course_id' => $course->id, 'title' => 'اللقاء الأول', 'status' => 'scheduled', 'start_at' => now(), 'end_at' => now()->addHour()]);
-        $occ = $this->occurrence($course, ['course_session_id' => $session->id]);
-        $noSession = $this->occurrence($course);
+        // round 4: saves BEFORE the start are drafts (correctable); the confirmed save / approval comes after the start
+        $session = CourseSession::query()->create(['course_id' => $course->id, 'title' => 'اللقاء الأول', 'status' => 'scheduled', 'start_at' => now()->addHour(), 'end_at' => now()->addHours(2)]);
+        $occ = $this->occurrence($course, ['course_session_id' => $session->id, 'starts_at' => now()->addHour()->format('Y-m-d H:i:s'), 'ends_at' => now()->addHours(2)->format('Y-m-d H:i:s')]);
+        $noSession = $this->occurrence($course, ['starts_at' => now()->addHour()->format('Y-m-d H:i:s'), 'ends_at' => now()->addHours(2)->format('Y-m-d H:i:s')]);
         [$a, $b] = [$this->user(), $this->user()];
         $this->enroll($a, $course);
         $this->enroll($b, $course);
@@ -448,15 +442,16 @@ class ProgramAttendanceTest extends TestCase
         $this->assertNull(Attendance::query()->where('user_id', $b->id)->value('checked_in_at'));
 
         // an update changes the same legacy row
-        $this->saveRows('instructor', $course, $occ, [['user_id' => $a->id, 'status' => 'late']])->assertOk();
+        $this->saveRows('instructor', $course, $occ, [['user_id' => $a->id, 'status' => 'absent']])->assertOk()->assertJsonPath('sheet.status', 'draft');
         $this->assertSame(2, Attendance::query()->where('course_session_id', $session->id)->count());
-        $this->assertSame('late', Attendance::query()->where('course_session_id', $session->id)->where('user_id', $a->id)->value('status'));
+        $this->assertSame('absent', Attendance::query()->where('course_session_id', $session->id)->where('user_id', $a->id)->value('status'));
 
         // a meeting without a curriculum session writes no legacy row; the statistics the legacy table feeds see the confirmed ones
         $this->saveRows('instructor', $course, $noSession, [['user_id' => $a->id, 'status' => 'present']])->assertOk();
         $this->assertSame(2, Attendance::query()->count());
 
-        // approving also locks the legacy screen of that session
+        // approving (after the start) also locks the legacy screen of that session
+        $this->travel(90)->minutes();
         $this->postJson($this->url('instructor', $course, $occ, 'attendance/approve'))->assertOk();
         $this->assertTrue(AttendanceLock::query()->where('course_session_id', $session->id)->exists());
         $this->putJson("/api/instructor/attendance/{$session->id}", ['attendances' => [['user_id' => $a->id, 'status' => 'absent']]])->assertStatus(423);
@@ -484,7 +479,8 @@ class ProgramAttendanceTest extends TestCase
         $this->assertNull($body['groups']['confirmed'][0]['attendance']['confirmed_by']);
 
         // the first program row replaces the fallback for that meeting
-        $this->saveRows('admin', $course, $occ, [['user_id' => $b->id, 'status' => 'present']])->assertOk()->assertJsonPath('summary.confirmed', 1);
+        // (round 4: a save after the start is the complete, confirmed save, so it marks a too)
+        $this->saveRows('admin', $course, $occ, [['user_id' => $a->id, 'status' => 'absent'], ['user_id' => $b->id, 'status' => 'present']])->assertOk()->assertJsonPath('summary.confirmed', 1);
         $this->assertSame($b->id, $this->getJson($this->url('admin', $course, $occ))->json('groups.confirmed.0.user_id'));
     }
 

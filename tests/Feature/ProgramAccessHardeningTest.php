@@ -219,16 +219,17 @@ class ProgramAccessHardeningTest extends TestCase
         [$teacher] = $this->instructor($course);
 
         Sanctum::actingAs($teacher);
+        // an unverified account is not the registrant: the guest is not recorded as that account
+        // (checked first: round 4 makes the complete save below the confirmation, after which the sheet is locked for the instructor)
+        $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $unverified->id, 'status' => 'present']]])
+            ->assertStatus(422)->assertJsonPath('code', 'NOT_REGISTERED');
+
         $this->putJson($this->url('instructor', $course, $occ), ['rows' => [
             ['user_id' => $account->id, 'status' => 'absent'],
             ['user_id' => $account->id, 'status' => 'present'],   // the same participant twice: the last row wins
         ]])->assertOk()->assertJsonPath('groups.confirmed.0.user_id', $account->id);
         $this->assertSame(1, ProgramAttendance::query()->where('user_id', $account->id)->count());
         $this->assertSame('present', ProgramAttendance::query()->where('user_id', $account->id)->value('status'));
-
-        // an unverified account is not the registrant: the guest is not recorded as that account
-        $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $unverified->id, 'status' => 'present']]])
-            ->assertStatus(422)->assertJsonPath('code', 'NOT_REGISTERED');
     }
 
     public function test_the_policy_answers_before_the_url_mismatch_and_a_big_sheet_is_refused(): void

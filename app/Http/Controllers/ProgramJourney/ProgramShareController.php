@@ -35,6 +35,16 @@ class ProgramShareController extends Controller
     public function join(Request $request, string $slug, ?string $code = null): JsonResponse
     {
         $user = $request->user();
+
+        // an administrator previewing a participant's account (impersonation session or token) never joins on his behalf: no link, no
+        // attempt, and (for a workshop) no attendance recorded in the participant's name
+        // (an impersonation-ability token counts even without its impersonation_started log row; a session / transient token has no abilities list)
+        $token = $user?->currentAccessToken();
+        $viaImpersonationToken = $token instanceof \Laravel\Sanctum\PersonalAccessToken && in_array('via-impersonation', (array) ($token->abilities ?? []), true);
+        if ($request->attributes->get('is_impersonating', false) || $viaImpersonationToken) {
+            throw new \App\Exceptions\ProgramJourneyException('IMPERSONATION_READ_ONLY', 'لا يمكن الانضمام نيابةً عن مشارك أثناء المعاينة.', 403);
+        }
+
         [$course, $public] = $this->share->resolve($slug, $user);
         abort_unless($public, 404);
 

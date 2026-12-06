@@ -164,14 +164,15 @@ class ProgramAttendanceActorsTest extends TestCase
         $this->assertSame(0, ProgramAttendanceSheet::query()->count());
         $this->assertSame(1, Attendance::query()->count());
 
-        // management reads, saves and approves
+        // management READS it; round 4: nobody saves or approves a workshop sheet (the accepted join records its attendance)
         foreach (['programs_manager', 'admin', 'department_manager'] as $role) {
             Sanctum::actingAs($this->user($role));
-            $this->getJson($this->url('admin', $workshop, $occ))->assertOk();
+            $this->getJson($this->url('admin', $workshop, $occ))->assertOk()->assertJsonPath('mode', 'auto')->assertJsonPath('can_edit', false);
         }
         Sanctum::actingAs($this->user('programs_manager'));
-        $this->putJson($this->url('admin', $workshop, $occ), ['rows' => $row])->assertOk()->assertJsonPath('summary.confirmed', 1);
-        $this->postJson($this->url('admin', $workshop, $occ, 'attendance/approve'))->assertOk()->assertJsonPath('sheet.status', 'approved');
+        $this->putJson($this->url('admin', $workshop, $occ), ['rows' => $row])->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+        $this->postJson($this->url('admin', $workshop, $occ, 'attendance/approve'))->assertStatus(409)->assertJsonPath('code', 'WORKSHOP_ATTENDANCE_AUTOMATIC');
+        $this->assertSame(0, ProgramAttendance::query()->count());
     }
 
     public function test_the_admin_attendance_list_is_the_managers_only_and_shows_a_workshop_sheet_to_them(): void
@@ -254,7 +255,7 @@ class ProgramAttendanceActorsTest extends TestCase
         // management reviews the sheet through the admin side and corrects it even after approval
         Sanctum::actingAs($this->user('programs_manager'));
         $this->getJson($this->url('admin', $course, $occ))->assertOk();
-        $this->putJson($this->url('admin', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'late']]])->assertOk();
+        $this->putJson($this->url('admin', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'absent']]])->assertOk();   // round 4: present | absent only
         $this->assertCount(2, $this->getJson('/api/admin/lms/attendance')->assertOk()->json('data'));
     }
 
@@ -437,9 +438,8 @@ class ProgramAttendanceActorsTest extends TestCase
         $session = CourseSession::query()->create(['course_id' => $course->id, 'title' => 'اللقاء الأول', 'status' => 'scheduled', 'start_at' => now()->subHour(), 'end_at' => now()->addHour()]);
         $occ = $this->occurrence($course, ['course_session_id' => $session->id, 'title' => 'اللقاء الأول']);
 
-        // a manager's journey save before approval: a draft, no notice
-        Sanctum::actingAs($this->user('programs_manager'));
-        $this->putJson($this->url('admin', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'late']]])->assertOk();
+        // (round 4: a journey save AFTER the start is itself the confirmation, see ProgramAttendanceRound4Test; this meeting started an
+        // hour ago, so the pre-approval draft save of the old version of this test no longer exists)
         $this->assertSame(0, $this->notices($student, 'attendance_marked'));
 
         // the instructor's save on the legacy screen is the final one: it approves the sheet and the student is told ONCE
@@ -456,9 +456,12 @@ class ProgramAttendanceActorsTest extends TestCase
         $this->postJson($this->url('admin', $course, $occ, 'attendance/approve'))->assertOk();
         $this->putJson($this->url('admin', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'absent']]])->assertOk();
         Sanctum::actingAs($this->user('admin'));
-        $this->putJson("/api/admin/attendance/{$session->id}", ['attendances' => [['user_id' => $student->id, 'status' => 'excused']]])->assertOk();
+        // (r4 review: the old screen on a journey course meeting accepts present / absent only)
+        $this->putJson("/api/admin/attendance/{$session->id}", ['attendances' => [['user_id' => $student->id, 'status' => 'excused']]])
+            ->assertStatus(422)->assertJsonPath('code', 'INVALID_STATUS');
+        $this->putJson("/api/admin/attendance/{$session->id}", ['attendances' => [['user_id' => $student->id, 'status' => 'present']]])->assertOk();
         $this->assertSame(1, $this->notices($student, 'attendance_marked'));
-        $this->assertSame('excused', Attendance::query()->where('course_session_id', $session->id)->value('status'));
+        $this->assertSame('present', Attendance::query()->where('course_session_id', $session->id)->value('status'));
     }
 
     public function test_a_legacy_save_before_the_meeting_starts_only_stores_data_and_the_first_save_after_the_start_approves_and_announces_once(): void
@@ -479,9 +482,9 @@ class ProgramAttendanceActorsTest extends TestCase
         $this->assertSame(0, $this->notices($student, 'attendance_marked'));
 
         // so the instructor may correct it again before the start, still as data only
-        $this->putJson("/api/instructor/attendance/{$session->id}", ['attendances' => [['student_id' => $student->id, 'status' => 'late']]])
+        $this->putJson("/api/instructor/attendance/{$session->id}", ['attendances' => [['student_id' => $student->id, 'status' => 'absent']]])
             ->assertOk()->assertJsonPath('data.is_locked', false);
-        $this->assertSame('late', Attendance::query()->where('course_session_id', $session->id)->value('status'));
+        $this->assertSame('absent', Attendance::query()->where('course_session_id', $session->id)->value('status'));
         $this->assertSame(ProgramAttendanceSheet::DRAFT, ProgramAttendanceSheet::query()->where('occurrence_id', $occ->id)->value('status'));
         $this->assertSame(0, $this->notices($student, 'attendance_marked'));
 
@@ -504,39 +507,41 @@ class ProgramAttendanceActorsTest extends TestCase
         // the locked sheet refuses the instructor, and a manager correction never repeats the notice
         $this->putJson("/api/instructor/attendance/{$session->id}", ['attendances' => [['student_id' => $student->id, 'status' => 'absent']]])->assertStatus(423);
         Sanctum::actingAs($this->user('admin'));
-        $this->putJson("/api/admin/attendance/{$session->id}", ['attendances' => [['user_id' => $student->id, 'status' => 'excused']]])->assertOk();
+        $this->putJson("/api/admin/attendance/{$session->id}", ['attendances' => [['user_id' => $student->id, 'status' => 'absent']]])->assertOk();
         $this->assertSame(1, $this->notices($student, 'attendance_marked'));
     }
 
     // ── the evaluation: 30 minutes after the end AND only once the sheet is approved by the party that owns it ──
 
-    public function test_a_workshop_is_evaluated_30_minutes_after_its_end_only_once_programs_management_approves_its_sheet(): void
+    public function test_a_workshop_is_evaluated_30_minutes_after_its_end_without_any_sheet_approval(): void
     {
-        $workshop = $this->workshop();
+        // round 4 (decisions 1 + 3): the accepted join records the workshop's attendance, and the evaluation needs no approval
+        $workshop = $this->workshop(['meeting_link' => 'https://meet.example.test/ws']);
         [$teacher] = $this->instructor([$workshop]);
         $student = $this->user();
         $this->enroll($student, $workshop);
         $occ = $this->occurrence($workshop, ['starts_at' => now()->addHour()->format('Y-m-d H:i:s'), 'ends_at' => now()->addHours(3)->format('Y-m-d H:i:s')]);
         $end = $occ->ends_at->clone();
 
-        $this->travelTo($end->clone()->addMinutes(5));
-        $manager = $this->user('programs_manager');
-        Sanctum::actingAs($manager);
-        $this->putJson($this->url('admin', $workshop, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'present']]])->assertOk();
+        $this->travelTo($occ->starts_at->clone()->addMinutes(5));
+        app(\App\Services\ProgramJoinService::class)->join($student, $workshop, $occ);
+        $this->assertSame('emc', ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('user_id', $student->id)->value('source'));
 
-        // the workshop's own instructor cannot approve it, so the sheet stays a draft and nothing goes out even 30 minutes after the end
+        // nobody approves it: the instructor is restricted, management gets the automatic refusal
         Sanctum::actingAs($teacher);
         $this->postJson($this->url('instructor', $workshop, $occ, 'attendance/approve'))->assertForbidden();
-        $this->travelTo($end->clone()->addMinutes(31));
-        app(ProgramEvaluationService::class)->run();
-        $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'a draft sheet holds the evaluation back');
+        Sanctum::actingAs($this->user('programs_manager'));
+        $this->postJson($this->url('admin', $workshop, $occ, 'attendance/approve'))->assertStatus(409);
 
-        // programs management approves: the next sweep sends it, once
-        Sanctum::actingAs($manager);
-        $this->postJson($this->url('admin', $workshop, $occ, 'attendance/approve'))->assertOk();
+        $this->travelTo($end->clone()->addMinutes(29));
+        app(ProgramEvaluationService::class)->run();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'not before 30 minutes after the end');
+
+        $this->travelTo($end->clone()->addMinutes(31));
         app(ProgramEvaluationService::class)->run();
         app(ProgramEvaluationService::class)->run();
         $this->assertSame(1, ProgramEvaluationInvitation::query()->where(['course_id' => $workshop->id, 'user_id' => $student->id])->count());
+        $this->assertSame(0, ProgramAttendanceSheet::query()->where('status', ProgramAttendanceSheet::APPROVED)->count());
     }
 
     public function test_a_course_is_evaluated_only_after_its_assigned_instructor_approves_and_never_before_30_minutes_after_its_end(): void
@@ -549,9 +554,10 @@ class ProgramAttendanceActorsTest extends TestCase
         $occ = $this->occurrence($course, ['starts_at' => now()->addHour()->format('Y-m-d H:i:s'), 'ends_at' => now()->addHours(3)->format('Y-m-d H:i:s')]);
         $end = $occ->ends_at->clone();
 
-        $this->travelTo($end->clone()->addMinutes(5));
+        // round 4: a save BEFORE the start stays a draft (after the start it would be the confirmation itself)
         Sanctum::actingAs($teacher);
-        $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'present']]])->assertOk();
+        $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'present']]])->assertOk()->assertJsonPath('sheet.status', 'draft');
+        $this->travelTo($end->clone()->addMinutes(5));
 
         // another course's instructor cannot approve it
         Sanctum::actingAs($stranger);
@@ -648,12 +654,13 @@ class ProgramAttendanceActorsTest extends TestCase
 
         Sanctum::actingAs($teacher);
         foreach ($occurrences as $i => $occ) {
-            $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'absent']]])->assertOk();
-            $lowBefore = $this->notices($student, 'attendance_low_warning');
-            $this->assertSame(0, $this->notices($student, 'attendance_repeated_absence'), 'a save never sends it');
-            $this->assertSame($lowBefore, $this->notices($student, 'attendance_low_warning'), 'a save never sends it');
+            // round 4: a complete save after the start IS the confirmation (approval), so the notices are evaluated here, once
+            $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'absent']]])->assertOk()->assertJsonPath('sheet.status', 'approved');
+            $this->assertSame($i === 2 ? 1 : 0, $this->notices($student, 'attendance_repeated_absence'), 'only the confirmation that makes the third absence in a row');
+            $lowAfterSave = $this->notices($student, 'attendance_low_warning');
             $this->postJson($this->url('instructor', $course, $occ, 'attendance/approve'))->assertOk();
-            $this->assertSame($i === 2 ? 1 : 0, $this->notices($student, 'attendance_repeated_absence'), 'only the approval that makes the third absence in a row');
+            $this->assertSame($i === 2 ? 1 : 0, $this->notices($student, 'attendance_repeated_absence'), 'approving again repeats nothing');
+            $this->assertSame($lowAfterSave, $this->notices($student, 'attendance_low_warning'), 'approving again repeats nothing');
         }
 
         $this->assertSame(3, $this->notices($student, 'attendance_marked'), 'one notice per approved meeting');

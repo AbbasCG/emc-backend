@@ -24,12 +24,17 @@ use Illuminate\Support\Facades\DB;
  *   d) inside the window: join_opens_minutes_before minutes before it starts, until it ends                      NOT_YET_OPEN / ENDED
  *   e) a link exists                              NO_LINK
  *
- * A click is recorded as ONE row per (meeting, participant) whose counter grows: «حاولوا الانضمام». It never touches attendance.
+ * A click is recorded as ONE row per (meeting, participant) whose counter grows: «حاولوا الانضمام».
+ * Round 4: for a one-session WORKSHOP (ProgramAccess::isOneSession) the accepted join is also the attendance: the participant is recorded
+ * present (source `emc`) once and finally, in the same transaction as the attempt (ProgramAttendanceService::recordJoinPresence). For a
+ * course the attempt stays a reference only and never touches attendance (the instructor's sheet decides it).
  */
 class ProgramJoinService
 {
-    public function __construct(private readonly LearnerEnrollmentGuard $guard)
-    {
+    public function __construct(
+        private readonly LearnerEnrollmentGuard $guard,
+        private readonly ProgramAttendanceService $attendance,
+    ) {
     }
 
     /** Minutes before a meeting starts that «انضمام» opens. */
@@ -140,7 +145,17 @@ class ProgramJoinService
             throw new ProgramJourneyException('NO_LINK', 'لم يُضَف رابط اللقاء بعد. سيصلك إشعار حين يتوفر، أو تواصل مع فريق البرامج.', 409);
         }
 
-        $this->recordAttempt($occurrence, $user, $now);
+        $workshop = ProgramAccess::isOneSession($course);
+
+        DB::transaction(function () use ($occurrence, $user, $now, $workshop) {
+            $this->recordAttempt($occurrence, $user, $now);
+
+            if ($workshop) {
+                // the first ACCEPTED join is the attendance time (an attempt row exists only for accepted joins)
+                $firstAt = ProgramJoinAttempt::query()->where('occurrence_id', $occurrence->id)->where('user_id', $user->id)->value('first_attempt_at');
+                $this->attendance->recordJoinPresence($occurrence, $user, $firstAt !== null ? CarbonImmutable::parse($firstAt, 'UTC') : $now);
+            }
+        }, 3);   // a deadlock between two simultaneous first clicks (gap locks of the two unique keys) is retried, never surfaced
 
         return $url;
     }

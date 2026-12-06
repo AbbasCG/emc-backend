@@ -10,6 +10,7 @@ use App\Models\AttendanceLock;
 use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\LmsSession;
+use App\Models\ProgramAttendance;
 use App\Models\ProgramOccurrence;
 use App\Models\ProgramAttendanceSheet;
 use App\Models\Registration;
@@ -309,6 +310,17 @@ class SessionAttendanceController extends Controller
         // A meeting of the program journey has ONE attendance truth (program_attendances): the save goes through its service (approved
         // sheet, legacy lock, registered-only rules) and, for a curriculum session, the service mirrors the legacy rows itself.
         $occurrence = $this->journeyOccurrence($session);
+        // round 4: a COURSE meeting of the journey follows the new sheet's rules on this screen too (present | absent, a save after the
+        // start is the complete, confirmed save); a workshop meeting is refused by the service itself (409 WORKSHOP_ATTENDANCE_AUTOMATIC)
+        $journeyCourse = $occurrence !== null && ! app(ProgramAttendanceService::class)->isWorkshop($occurrence);
+        if ($journeyCourse && collect($validated['rows'])->contains(fn (array $row) => ! in_array($row['status'], ProgramAttendance::SHEET_STATUSES, true))) {
+            return response()->json([
+                'success' => false,
+                'code'    => 'INVALID_STATUS',
+                'message' => 'الحالة المسموح بها: «حاضر» أو «غائب» فقط.',
+                'errors'  => ['rows' => ['الحالة المسموح بها: «حاضر» أو «غائب» فقط.']],
+            ], 422);
+        }
         if ($occurrence !== null) {
             $isManager = ProgramAccess::canManage($user);
             if (! $isManager && app(ProgramAttendanceService::class)->isApproved($occurrence)) {
@@ -360,7 +372,12 @@ class SessionAttendanceController extends Controller
                 $user,
                 collect($validated['rows'])->map(fn (array $row) => ['user_id' => (int) $row['user_id'], 'status' => $row['status'], 'notes' => $row['notes'] ?? null, 'source' => 'sheet'])->all(),
                 ProgramAccess::canManage($user),
+                confirmOnSave: $journeyCourse,
             );
+            // the confirmed save already approved the sheet (and locked the legacy screen) in its own transaction; this is idempotent
+            if ($journeyCourse && $occurrence->starts_at !== null && ! $occurrence->starts_at->isFuture()) {
+                app(ProgramAttendanceService::class)->approve($occurrence, $user, ProgramAccess::canManage($user), requireComplete: true);
+            }
         }
 
         // a curriculum-session meeting was mirrored into `attendances` by the service above; every other session is written here
@@ -398,7 +415,8 @@ class SessionAttendanceController extends Controller
         $earlyJourneySave = $occurrence !== null && $occurrence->starts_at !== null && $occurrence->starts_at->isFuture();
 
         $lock = $this->findLock($sessionId, $courseSessionId);
-        $justFinalized = ! $lock && ! $earlyJourneySave;
+        // a journey course meeting is locked by the service ONLY when its confirmed save succeeded (never here, before or without it)
+        $justFinalized = ! $lock && ! $earlyJourneySave && ! $journeyCourse;
         if ($justFinalized) {
             $lock = AttendanceLock::create([
                 'session_id'        => $sessionId,
@@ -409,16 +427,8 @@ class SessionAttendanceController extends Controller
             $lock->load('lockedBy:id,name');
         }
 
-        // On the legacy screen the first save of a STARTED meeting is the final one (it creates the lock above), so for a journey meeting it
-        // also approves the sheet: that is the moment the students are told (once) and the evaluation may become due. An early save never
-        // gets here ($justFinalized is false), whoever saves it.
-        if ($occurrence !== null && $justFinalized) {
-            try {
-                app(ProgramAttendanceService::class)->approve($occurrence, $user, ProgramAccess::canManage($user));
-            } catch (\App\Exceptions\ProgramJourneyException) {
-                // not startable / not approvable yet: the draft sheet and the legacy lock remain
-            }
-        }
+        // (round 4: a journey course meeting is approved by its complete, confirmed save above, and a workshop never gets this far, so the
+        // old «approve on the first final save» step for journey meetings is gone)
 
         // A meeting of the program journey sends its attendance notices ONCE, when its sheet is approved
         // (ProgramAttendanceService::approve), never per save or per correction: nothing is sent from here for it.

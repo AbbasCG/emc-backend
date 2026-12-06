@@ -15,6 +15,7 @@ use App\Models\Registration;
 use App\Models\User;
 use App\Support\CourseDisplay;
 use App\Support\InstructorInvitationMailData;
+use App\Support\ProgramAccess;
 use App\Support\ProgramEvaluationQuestions;
 use App\Support\ProgramLinks;
 use App\Support\ProgramPublication;
@@ -33,10 +34,12 @@ use Throwable;
  *     schedule, so its last meeting is in the future; an unpublished, archived, cancelled or deleted one is skipped; a cancelled meeting
  *     does not count, neither as «the last meeting» nor among the sheets that must be approved),
  *   - its LAST non-cancelled meeting ended at least `evaluation_delay_minutes` ago,
- *   - EVERY non-cancelled meeting has an approved attendance sheet (an approval that arrives late simply makes the next run send),
+ *   - a COURSE: EVERY non-cancelled meeting has a confirmed (approved) attendance sheet (a confirmation that arrives late simply makes
+ *     the next run send),
  *   - who gets it: a participant confirmed present / late in at least one meeting (the new program_attendances rows only; a join
  *     attempt or a registration alone is not attendance).
- * A workshop has exactly one meeting, so the same rule reads «that meeting ended 30 minutes ago and its sheet is approved».
+ * A WORKSHOP (round 4) has exactly one meeting and NO sheet approval: its attendance is recorded present by the accepted join itself
+ * (source `emc`), so the rule reads «that meeting ended 30 minutes ago» and the recipients are the participants recorded present.
  *
  * One invitation per participant per program (UNIQUE course_id + user_id). It is created in a transaction together with its ledger row
  * and mail; a concurrent run that loses the race gets the unique violation and sends nothing. The program and the participant are
@@ -135,6 +138,11 @@ class ProgramEvaluationService
             return $this->verdict(false, 'not_ended', $lastEnd);
         }
 
+        // a workshop's attendance is automatic and final (the accepted join): there is no sheet to wait for
+        if (ProgramAccess::isOneSession($course)) {
+            return $this->verdict(true, null, $lastEnd);
+        }
+
         $approvedIds = ProgramAttendanceSheet::query()
             ->whereIn('occurrence_id', $occurrences->pluck('id'))
             ->where('status', ProgramAttendanceSheet::APPROVED)
@@ -188,6 +196,14 @@ class ProgramEvaluationService
     public function stillQualifies(Course $course, User $user): bool
     {
         $occurrences = ProgramOccurrence::query()->where('course_id', $course->id)->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED);
+
+        // a WORKSHOP qualifies only through the accepted join (present + source emc): no manual row, no legacy fallback
+        if (ProgramAccess::isOneSession($course)) {
+            return ProgramAttendance::query()
+                ->where('user_id', $user->id)->where('status', ProgramAttendance::PRESENT)->where('source', ProgramAttendance::SOURCE_EMC)
+                ->whereIn('occurrence_id', (clone $occurrences)->select('id'))->exists()
+                && $this->registrationAllows($course, $user);
+        }
 
         $attended = ProgramAttendance::query()
             ->where('user_id', $user->id)->whereIn('status', ProgramAttendance::ATTENDED)
@@ -254,8 +270,12 @@ class ProgramEvaluationService
      */
     public function pendingRecipients(Course $course)
     {
+        $workshop = ProgramAccess::isOneSession($course);
+
         $ids = ProgramAttendance::query()
-            ->whereIn('status', ProgramAttendance::ATTENDED)
+            // a workshop: only the participants its accepted join recorded (present + emc); a course: present | late
+            ->when($workshop, fn ($q) => $q->where('status', ProgramAttendance::PRESENT)->where('source', ProgramAttendance::SOURCE_EMC))
+            ->when(! $workshop, fn ($q) => $q->whereIn('status', ProgramAttendance::ATTENDED))
             ->whereIn('occurrence_id', function ($q) use ($course) {
                 $q->select('id')->from('program_occurrences')
                     ->where('course_id', $course->id)
@@ -268,8 +288,8 @@ class ProgramEvaluationService
             ->distinct()
             ->pluck('user_id');
 
-        // meetings that finished before the sheets existed still hold their attendance in the legacy table
-        $legacy = ProgramOccurrence::query()
+        // meetings that finished before the sheets existed still hold their attendance in the legacy table (courses only)
+        $legacy = $workshop ? collect() : ProgramOccurrence::query()
             ->where('course_id', $course->id)
             ->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)
             ->whereNotNull('course_session_id')
@@ -347,11 +367,18 @@ class ProgramEvaluationService
             return [];
         }
 
+        // a workshop is a candidate only through a row its accepted join wrote (present + emc), so an old workshop is never mailed
+        $workshops = ProgramAccess::oneSessionCourseIds($ended->all());
+
         return DB::table('program_attendances as a')
             ->join('program_occurrences as o', 'o.id', '=', 'a.occurrence_id')
             ->whereIn('o.course_id', $ended)
             ->where('o.status', '!=', ProgramOccurrence::STATUS_CANCELLED)
             ->whereIn('a.status', ProgramAttendance::ATTENDED)
+            ->where(function ($q) use ($workshops) {
+                $q->whereNotIn('o.course_id', $workshops)
+                    ->orWhere(fn ($w) => $w->where('a.status', ProgramAttendance::PRESENT)->where('a.source', ProgramAttendance::SOURCE_EMC));
+            })
             ->whereNotExists(function ($q) {
                 $q->select(DB::raw(1))->from('program_evaluation_invitations as i')
                     ->whereColumn('i.course_id', 'o.course_id')

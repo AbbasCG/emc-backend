@@ -19,6 +19,7 @@ use App\Support\ProgramAccess;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -42,16 +43,56 @@ class ProgramAttendanceService
     /** Most participants one save may carry. */
     public const MAX_ROWS = 500;
 
+    /** Any manual write to a workshop sheet (round 4): its attendance is recorded by the accepted join itself, finally. */
+    public const WORKSHOP_ATTENDANCE_AUTOMATIC = 'WORKSHOP_ATTENDANCE_AUTOMATIC';
+    public const WORKSHOP_ATTENDANCE_AUTOMATIC_AR = 'حضور الورشة يُسجَّل تلقائيًا عند الانضمام عبر EMC، ولا يُعدَّل يدويًا.';
+
+    public const MODE_AUTO   = 'auto';     // workshop
+    public const MODE_MANUAL = 'manual';   // course
+
+    /** Row `state` values that are not an attendance status. */
+    public const STATE_UNMARKED       = 'unmarked';         // course, no status yet
+    public const STATE_NOT_JOINED_YET = 'not_joined_yet';   // workshop, no attendance, the meeting has not ended
+    public const STATE_NOT_JOINED     = 'not_joined';       // workshop, no attendance, the meeting ended
+
     // ── reading ──────────────────────────────────────────────────────────────
 
+    /** A one-session workshop (the access rule, ProgramAccess::isOneSession): its attendance is automatic (mode `auto`). */
+    public function isWorkshop(ProgramOccurrence $occurrence): bool
+    {
+        return ProgramAccess::oneSessionCourseIds([(int) $occurrence->course_id]) !== [];
+    }
+
+    /** upcoming | live | ended | cancelled, on the server clock. */
+    public function meetingState(ProgramOccurrence $occurrence): string
+    {
+        if ($occurrence->isCancelled()) {
+            return 'cancelled';
+        }
+        $now = now();
+        if ($occurrence->starts_at !== null && $occurrence->starts_at->greaterThan($now)) {
+            return 'upcoming';
+        }
+        if ($occurrence->ends_at !== null && $occurrence->ends_at->lessThan($now)) {
+            return 'ended';
+        }
+
+        return 'live';
+    }
+
     /**
-     * The roster of a meeting: {occurrence, sheet, groups:{registered,tried_join,confirmed}, rows, summary}. `groups` hold the same row
-     * objects `rows` does (a row appears in every group it belongs to).
+     * The roster of a meeting: {occurrence, mode, kind, can_edit, can_save, meeting_state, sheet, groups:{registered,tried_join,confirmed},
+     * rows, summary}. `groups` hold the same row objects `rows` does (a row appears in every group it belongs to). `can_edit` / `can_save`
+     * are decided for `$viewer` (false without one).
      *
      * @return array<string, mixed>
      */
-    public function roster(ProgramOccurrence $occurrence): array
+    public function roster(ProgramOccurrence $occurrence, ?User $viewer = null): array
     {
+        $workshop     = $this->isWorkshop($occurrence);
+        $meetingState = $this->meetingState($occurrence);
+        $sheet        = $this->sheetPayload($occurrence, $workshop);
+
         $registrations = $this->activeRegistrations($occurrence->course_id);
         $attempts      = ProgramJoinAttempt::query()->where('occurrence_id', $occurrence->id)->get()->keyBy('user_id');
         [$attendances, $legacy] = $this->attendanceFor($occurrence);
@@ -105,6 +146,22 @@ class ProgramAttendanceService
             ));
         }
 
+        // the round-4 card fields: a state for every row (an attendance status, or why there is none), the first accepted join, the source,
+        // and `markable`: whether this person may be marked on this meeting (registered with an account, and on a class-scoped meeting an
+        // active member of that class; the same set record() accepts and a confirmed save must cover)
+        $joinOver    = in_array($meetingState, ['ended', 'cancelled'], true);
+        $markableIds = array_flip($this->markableUserIds($occurrence));
+        $rows = $rows->map(function (array $r) use ($workshop, $joinOver, $markableIds) {
+            $r['markable'] = $r['user_id'] !== null && isset($markableIds[(int) $r['user_id']]);
+            $r['state'] = $r['attendance'] !== null
+                ? (string) $r['attendance']['status']
+                : ($workshop ? ($joinOver ? self::STATE_NOT_JOINED : self::STATE_NOT_JOINED_YET) : self::STATE_UNMARKED);
+            $r['joined_at'] = $r['join_attempt']['first_at'] ?? null;
+            $r['source']    = $r['attendance']['source'] ?? null;
+
+            return $r;
+        });
+
         $rows = $rows->sortBy(fn (array $r) => mb_strtolower((string) ($r['name'] ?? '')).'|'.$r['key'])->values();
 
         $groups = [
@@ -113,15 +170,35 @@ class ProgramAttendanceService
             'confirmed'  => $rows->filter(fn (array $r) => $r['attendance'] !== null && in_array($r['attendance']['status'], ProgramAttendance::ATTENDED, true))->values()->all(),
         ];
 
+        // registered participants WITH an account and no status: the ones a confirmed course save must still mark, and a workshop's «لم ينضم»
+        $markable = $workshop ? [] : array_keys($markableIds);
+        $unmarkedRegistered = $rows->filter(fn (array $r) => $r['is_registered'] && $r['user_id'] !== null && $r['attendance'] === null && in_array((int) $r['user_id'], $markable, true))->count();
+        $notAttendedRegistered = $rows->filter(fn (array $r) => $r['is_registered'] && $r['user_id'] !== null
+            && ! ($r['attendance'] !== null && in_array($r['attendance']['status'], ProgramAttendance::ATTENDED, true)))->count();
+
+        $canEdit = ! $workshop && $meetingState !== 'cancelled' && $viewer !== null
+            && Gate::forUser($viewer)->allows('recordAttendance', $occurrence)
+            && (! $sheet['legacy_locked'] || ProgramAccess::canManage($viewer));
+
         return [
-            'occurrence' => $occurrence->toApi(),
-            'sheet'      => $this->sheetPayload($occurrence),
-            'groups'     => $groups,
-            'rows'       => $rows->all(),
-            'summary'    => [
+            'occurrence'    => $occurrence->toApi(),
+            'mode'          => $workshop ? self::MODE_AUTO : self::MODE_MANUAL,
+            'kind'          => $workshop ? 'workshop' : 'course',
+            'can_edit'      => $canEdit,
+            'can_save'      => $canEdit,
+            'meeting_state' => $meetingState,
+            'sheet'         => $sheet,
+            'groups'        => $groups,
+            'rows'          => $rows->all(),
+            'summary'       => [
                 'registered' => count($groups['registered']),
                 'tried_join' => count($groups['tried_join']),
                 'confirmed'  => count($groups['confirmed']),
+                // present = present | late (the «الحضور المؤكد» rule); the counts that do not apply to this kind are 0
+                'present'    => count($groups['confirmed']),
+                'absent'     => $rows->filter(fn (array $r) => $r['attendance'] !== null && $r['attendance']['status'] === ProgramAttendance::ABSENT)->count(),
+                'unmarked'   => $workshop ? 0 : $unmarkedRegistered,
+                'not_joined' => $workshop ? $notAttendedRegistered : 0,
             ],
         ];
     }
@@ -129,19 +206,31 @@ class ProgramAttendanceService
     /**
      * `legacy_locked`: a DRAFT sheet whose rows were already saved (and locked) by the old instructor attendance screen. Its rows can no
      * longer be edited except by programs management; what is left to do is to review and approve it («اعتماد الكشف»).
+     * Round 4: `confirmed` (a course sheet saved and confirmed = approved), `confirmed_at` / `confirmed_by` (aliases of approved_*, null
+     * for a workshop, whose attendance has no sheet approval), `awaiting_save` (a course meeting that started and is not confirmed yet).
      *
-     * @return array{status: string, approved_at: string|null, approved_by: array{id: int, name: string}|null, legacy_locked: bool}
+     * @return array{status: string, approved_at: string|null, approved_by: array{id: int, name: string}|null, legacy_locked: bool, confirmed: bool, confirmed_at: string|null, confirmed_by: array{id: int, name: string}|null, awaiting_save: bool}
      */
-    public function sheetPayload(ProgramOccurrence $occurrence): array
+    public function sheetPayload(ProgramOccurrence $occurrence, ?bool $workshop = null): array
     {
+        $workshop ??= $this->isWorkshop($occurrence);
         $sheet  = ProgramAttendanceSheet::query()->with('approver:id,name')->where('occurrence_id', $occurrence->id)->first();
         $status = $sheet?->status ?? ProgramAttendanceSheet::DRAFT;
 
+        $approvedAt = $sheet?->approved_at?->clone()->utc()->toIso8601ZuluString();
+        $approvedBy = $sheet?->approver ? ['id' => (int) $sheet->approver->id, 'name' => (string) $sheet->approver->name] : null;
+        $confirmed  = ! $workshop && $status === ProgramAttendanceSheet::APPROVED;
+        $started    = $occurrence->starts_at !== null && ! $occurrence->starts_at->isFuture();
+
         return [
             'status'        => $status,
-            'approved_at'   => $sheet?->approved_at?->clone()->utc()->toIso8601ZuluString(),
-            'approved_by'   => $sheet?->approver ? ['id' => (int) $sheet->approver->id, 'name' => (string) $sheet->approver->name] : null,
+            'approved_at'   => $approvedAt,
+            'approved_by'   => $approvedBy,
             'legacy_locked' => $status !== ProgramAttendanceSheet::APPROVED && $this->isLegacyLocked($occurrence),
+            'confirmed'     => $confirmed,
+            'confirmed_at'  => $workshop ? null : $approvedAt,
+            'confirmed_by'  => $workshop ? null : $approvedBy,
+            'awaiting_save' => ! $workshop && ! $confirmed && $started && ! $occurrence->isCancelled(),
         ];
     }
 
@@ -153,16 +242,58 @@ class ProgramAttendanceService
     // ── writing ──────────────────────────────────────────────────────────────
 
     /**
+     * A workshop participant whose «انضم الآن» the server just ACCEPTED (ProgramJoinService::join, inside its transaction): recorded
+     * `present`, source `emc`, confirmed_by null, confirmed_at = that first accepted join. Once and finally:
+     *   - no row yet          -> inserted (INSERT IGNORE on the unique key occurrence + user: two simultaneous joins write one row);
+     *   - present / late row  -> left exactly as it is (a later join changes nothing, nothing is ever downgraded or overwritten);
+     *   - absent / excused row (set by hand before the join was automatic) -> becomes present: the server saw this person join.
+     */
+    public function recordJoinPresence(ProgramOccurrence $occurrence, User $user, \DateTimeInterface $firstJoinAt): void
+    {
+        $stamp = $firstJoinAt->format('Y-m-d H:i:s');
+        $now   = now()->format('Y-m-d H:i:s');
+        $row   = [
+            'occurrence_id' => $occurrence->id,
+            'user_id'       => $user->id,
+            'status'        => ProgramAttendance::PRESENT,
+            'source'        => ProgramAttendance::SOURCE_EMC,
+            'confirmed_by'  => null,
+            'confirmed_at'  => $stamp,
+            'notes'         => null,
+        ];
+
+        $written = ProgramAttendance::query()->insertOrIgnore([$row + ['created_at' => $now, 'updated_at' => $now]]);
+        if ($written === 0) {
+            $written = ProgramAttendance::query()
+                ->where('occurrence_id', $occurrence->id)->where('user_id', $user->id)
+                ->whereNotIn('status', ProgramAttendance::ATTENDED)
+                ->update(['status' => ProgramAttendance::PRESENT, 'source' => ProgramAttendance::SOURCE_EMC, 'confirmed_by' => null, 'confirmed_at' => $stamp, 'updated_at' => $now]);
+        }
+
+        if ($written > 0) {
+            $this->mirrorToLegacy($occurrence, [$row], now());
+        }
+    }
+
+    /**
      * Confirms attendance rows (`sheet` = from the roll-call sheet, `direct` = staff recorded a registered participant who is in the
      * meeting). Idempotent per (meeting, participant): the latest row wins.
+     *
+     * `$confirmOnSave` (the program-journey attendance API, round 4): a save at / after the meeting's start is the CONFIRMED save. Every
+     * registered participant with an account must then have a status in the saved result (else 422 INCOMPLETE_SHEET, nothing written),
+     * and the sheet becomes `approved` («محفوظ ومؤكد») in the same transaction, keeping the first confirmer and time. A save before the
+     * start stays a draft. The legacy instructor screen passes false (it approves on its own first save after the start).
+     *
+     * A workshop sheet is never written by hand (409 WORKSHOP_ATTENDANCE_AUTOMATIC): its attendance is recorded by the accepted join.
      *
      * @param  list<array{user_id: int, status: string, source?: string|null, notes?: string|null}>  $rows
      *
      * @throws ProgramJourneyException
      */
-    public function record(ProgramOccurrence $occurrence, User $actor, array $rows, bool $actorIsManager): void
+    public function record(ProgramOccurrence $occurrence, User $actor, array $rows, bool $actorIsManager, bool $confirmOnSave = false): void
     {
         $this->assertOpenForWriting($occurrence);
+        $this->assertNotWorkshop($occurrence);
 
         if (count($rows) > self::MAX_ROWS) {
             throw new ProgramJourneyException('TOO_MANY_ROWS', 'عدد الصفوف أكبر من الحد المسموح في الحفظ الواحد ('.self::MAX_ROWS.').', 422);
@@ -171,13 +302,14 @@ class ProgramAttendanceService
         // one row per participant: the LAST one of the request wins (a duplicate user_id never writes twice)
         $rows = collect($rows)->keyBy(fn (array $row) => (int) $row['user_id'])->values()->all();
 
-        $registeredIds = $this->activeRegistrations($occurrence->course_id)->pluck('effective_user_id')->filter()->map(fn ($id) => (int) $id)->all();
-        $invalid = collect($rows)->pluck('user_id')->map(fn ($id) => (int) $id)->reject(fn (int $id) => in_array($id, $registeredIds, true))->unique()->values();
+        // registered participants, and for a class-scoped meeting only the active members of that class
+        $markableIds = $this->markableUserIds($occurrence);
+        $invalid = collect($rows)->pluck('user_id')->map(fn ($id) => (int) $id)->reject(fn (int $id) => in_array($id, $markableIds, true))->unique()->values();
         if ($invalid->isNotEmpty()) {
-            throw new ProgramJourneyException('NOT_REGISTERED', 'بعض المشاركين غير مسجّلين في هذا البرنامج، فلا يمكن تسجيل حضورهم.', 422, ['invalid_user_ids' => $invalid->all()]);
+            throw new ProgramJourneyException('NOT_REGISTERED', 'بعض المشاركين غير مسجّلين في هذا البرنامج (أو ليسوا من صف هذا اللقاء)، فلا يمكن تسجيل حضورهم.', 422, ['invalid_user_ids' => $invalid->all()]);
         }
 
-        DB::transaction(function () use ($occurrence, $actor, $rows, $actorIsManager) {
+        DB::transaction(function () use ($occurrence, $actor, $rows, $actorIsManager, $confirmOnSave) {
             $this->lockOccurrence($occurrence);
             $sheet = $this->sheetFor($occurrence);
 
@@ -188,6 +320,16 @@ class ProgramAttendanceService
             // the legacy instructor screen locks a meeting after its first save: that lock binds everyone but a manager
             if (! $actorIsManager && $this->isLegacyLocked($occurrence)) {
                 throw new ProgramJourneyException('ATTENDANCE_LOCKED', 'تم حفظ الحضور مسبقًا ولا يمكن تعديله إلا من فريق البرامج.', 423);
+            }
+
+            // a meeting that still reads the legacy rows: they become its program rows first, so this save keeps the others
+            $this->importLegacyRows($occurrence);
+
+            // a row the accepted join recorded (source emc) is final: never overwritten by a sheet
+            $fromEmc = ProgramAttendance::query()->where('occurrence_id', $occurrence->id)->where('source', ProgramAttendance::SOURCE_EMC)
+                ->whereIn('user_id', array_map(fn (array $r) => (int) $r['user_id'], $rows))->pluck('user_id')->map(fn ($id) => (int) $id)->sort()->values();
+            if ($fromEmc->isNotEmpty()) {
+                throw new ProgramJourneyException('ATTENDANCE_FROM_EMC', 'حضور هذا المشارك سُجّل تلقائيًا عبر EMC ولا يُعدَّل.', 409, ['user_ids' => $fromEmc->all()]);
             }
 
             $now = now();
@@ -211,19 +353,30 @@ class ProgramAttendanceService
             ProgramAttendance::query()->upsert($payload, ['occurrence_id', 'user_id'], ['status', 'source', 'confirmed_by', 'confirmed_at', 'notes', 'updated_at']);
 
             $this->mirrorToLegacy($occurrence, $payload, $now);
+
+            // the confirmed save: at / after the start, complete, and the sheet is confirmed with it (a later correction keeps the first
+            // confirmer and time, and announces nothing again)
+            if ($confirmOnSave && $occurrence->starts_at !== null && ! $occurrence->starts_at->isFuture()) {
+                $saved = ProgramAttendance::query()->where('occurrence_id', $occurrence->id)->pluck('user_id')->map(fn ($id) => (int) $id)->all();
+                $this->assertComplete($occurrence, $saved);
+                $this->confirmSheet($occurrence, $sheet, $actor);
+            }
         });
     }
 
     /**
      * Approves the sheet of a meeting (idempotent: the first approval's approver and time stay). After it only managers edit the rows.
+     * `$requireComplete` (the program-journey API, round 4: «confirm what is saved»): every registered participant with an account must
+     * already have a status (else 422 INCOMPLETE_SHEET). A workshop sheet has no approval at all (409 WORKSHOP_ATTENDANCE_AUTOMATIC).
      *
      * @throws ProgramJourneyException
      */
-    public function approve(ProgramOccurrence $occurrence, User $actor, bool $actorIsManager = false): ProgramAttendanceSheet
+    public function approve(ProgramOccurrence $occurrence, User $actor, bool $actorIsManager = false, bool $requireComplete = false): ProgramAttendanceSheet
     {
         $this->assertOpenForWriting($occurrence);
+        $this->assertNotWorkshop($occurrence);
 
-        return DB::transaction(function () use ($occurrence, $actor, $actorIsManager) {
+        return DB::transaction(function () use ($occurrence, $actor, $actorIsManager, $requireComplete) {
             $this->lockOccurrence($occurrence);
             $sheet = $this->sheetFor($occurrence);
 
@@ -241,20 +394,125 @@ class ProgramAttendanceService
                 }
             }
 
-            // a sheet the old screen saved and locked BEFORE this meeting entered the journey (a backfilled meeting) was already announced
-            // by that screen at the time («تم تسجيل حضورك» per save): approving it now records the decision and tells nobody again
-            $announcedByTheOldScreen = $this->lockedBeforeTheJourney($occurrence);
+            $this->importLegacyRows($occurrence);
 
-            $sheet->forceFill(['status' => ProgramAttendanceSheet::APPROVED, 'approved_by' => $actor->id, 'approved_at' => now()])->save();
-            $this->lockLegacy($occurrence, $actor);
-            // after the approval is COMMITTED: a notice must never describe an approval that a later failure rolls back
-            // (announceApproval swallows and logs its own failures, so it cannot break the request after the commit either)
-            if (! $announcedByTheOldScreen) {
-                DB::afterCommit(fn () => $this->announceApproval($occurrence, $actor));
+            if ($requireComplete) {
+                [$saved] = $this->attendanceFor($occurrence);
+                $this->assertComplete($occurrence, $saved->keys()->map(fn ($id) => (int) $id)->all());
             }
+
+            $this->confirmSheet($occurrence, $sheet, $actor);
 
             return $sheet;
         });
+    }
+
+    /** Marks a sheet approved (= confirmed) and schedules its notices. Call inside the caller's transaction, the meeting row locked. */
+    private function confirmSheet(ProgramOccurrence $occurrence, ProgramAttendanceSheet $sheet, User $actor): void
+    {
+        if ($sheet->isApproved()) {
+            return;
+        }
+
+        // a sheet the old screen saved and locked BEFORE this meeting entered the journey (a backfilled meeting) was already announced
+        // by that screen at the time («تم تسجيل حضورك» per save): approving it now records the decision and tells nobody again
+        $announcedByTheOldScreen = $this->lockedBeforeTheJourney($occurrence);
+
+        $sheet->forceFill(['status' => ProgramAttendanceSheet::APPROVED, 'approved_by' => $actor->id, 'approved_at' => now()])->save();
+        $this->lockLegacy($occurrence, $actor);
+        // after the approval is COMMITTED: a notice must never describe an approval that a later failure rolls back
+        // (announceApproval swallows and logs its own failures, so it cannot break the request after the commit either)
+        if (! $announcedByTheOldScreen) {
+            DB::afterCommit(fn () => $this->announceApproval($occurrence, $actor));
+        }
+    }
+
+    /**
+     * Every registered participant WITH an account has a status among `$savedUserIds`; guests without an account cannot be marked.
+     *
+     * @param  list<int>  $savedUserIds
+     *
+     * @throws ProgramJourneyException  INCOMPLETE_SHEET (422) with `missing_user_ids`
+     */
+    private function assertComplete(ProgramOccurrence $occurrence, array $savedUserIds): void
+    {
+        $missing = collect($this->markableUserIds($occurrence))->reject(fn (int $id) => in_array($id, $savedUserIds, true))->unique()->sort()->values();
+
+        if ($missing->isNotEmpty()) {
+            throw new ProgramJourneyException('INCOMPLETE_SHEET', 'حدّد «حاضر» أو «غائب» لكل مشارك مسجّل قبل حفظ الكشف وتأكيده.', 422, ['missing_user_ids' => $missing->all()]);
+        }
+    }
+
+    /**
+     * Who may be marked on this meeting's sheet (and must be, for a confirmed save): the registered participants with an account, and for
+     * a meeting of a class-scoped curriculum session only those who are also ACTIVE members of that class.
+     *
+     * @return list<int>
+     */
+    public function markableUserIds(ProgramOccurrence $occurrence): array
+    {
+        $ids = $this->activeRegistrations($occurrence->course_id)->pluck('effective_user_id')->filter()->map(fn ($id) => (int) $id)->unique()->values();
+
+        $classGroupId = $occurrence->course_session_id !== null
+            ? CourseSession::withTrashed()->whereKey($occurrence->course_session_id)->value('class_group_id')
+            : null;
+        if ($classGroupId !== null) {
+            $members = \App\Models\ClassGroupStudent::query()->where('class_group_id', $classGroupId)
+                ->whereIn('status', \App\Models\ClassGroupStudent::ACTIVE_STATUSES)->pluck('user_id')->map(fn ($id) => (int) $id)->all();
+            $ids = $ids->filter(fn (int $id) => in_array($id, $members, true))->values();
+        }
+
+        return $ids->all();
+    }
+
+    /**
+     * The first new-path write to a meeting that has legacy `attendances` rows and no program rows copies those rows into
+     * program_attendances (source `legacy`, the same statuses the roster shows), inside the caller's transaction, so the sheet, the
+     * completeness rule and the roster all read the same rows from then on. Nothing is mirrored back (they came from there).
+     */
+    private function importLegacyRows(ProgramOccurrence $occurrence): void
+    {
+        // only a meeting that still reads legacy rows, only the rows of ITS curriculum session (what the evaluation fallback counted, never
+        // the lms `session_id` ones), and only people who may be marked on it (registered, and in its class when class-scoped). Any other
+        // legacy row stays where it is, readable through attendanceFor() before this first write, never copied.
+        if ($occurrence->course_session_id === null || ProgramAttendance::query()->where('occurrence_id', $occurrence->id)->exists()) {
+            return;
+        }
+        $markable = $this->markableUserIds($occurrence);
+        if ($markable === []) {
+            return;
+        }
+        $rows = Attendance::query()->where('course_session_id', $occurrence->course_session_id)->whereIn('user_id', $markable)->get()->keyBy('user_id');
+        if ($rows->isEmpty()) {
+            return;
+        }
+
+        $now = now()->format('Y-m-d H:i:s');
+        $payload = [];
+        foreach ($rows as $userId => $row) {
+            $at = $row->checked_in_at ?? $row->created_at;
+            $payload[] = [
+                'occurrence_id' => $occurrence->id,
+                'user_id'       => (int) $userId,
+                'status'        => (string) $row->status,
+                'source'        => self::SOURCE_LEGACY,
+                'confirmed_by'  => null,   // the legacy table keeps no confirmer
+                'confirmed_at'  => $at !== null ? \Carbon\Carbon::parse($at)->utc()->format('Y-m-d H:i:s') : $now,
+                'notes'         => $row->notes,
+                'created_at'    => $now,
+                'updated_at'    => $now,
+            ];
+        }
+
+        ProgramAttendance::query()->insertOrIgnore($payload);
+    }
+
+    /** @throws ProgramJourneyException */
+    private function assertNotWorkshop(ProgramOccurrence $occurrence): void
+    {
+        if ($this->isWorkshop($occurrence)) {
+            throw new ProgramJourneyException(self::WORKSHOP_ATTENDANCE_AUTOMATIC, self::WORKSHOP_ATTENDANCE_AUTOMATIC_AR, 409);
+        }
     }
 
     /**

@@ -82,11 +82,13 @@ class ProgramEvaluationTest extends TestCase
         return $occurrence;
     }
 
-    private function attend(ProgramOccurrence $occurrence, User $user, string $status = 'present'): void
+    /** A workshop's presence comes from an accepted EMC join (r4), a course's from its sheet; `$source` overrides that. */
+    private function attend(ProgramOccurrence $occurrence, User $user, string $status = 'present', ?string $source = null): void
     {
+        $source ??= \App\Support\ProgramAccess::isOneSession(Course::query()->findOrFail($occurrence->course_id)) ? 'emc' : 'sheet';
         ProgramAttendance::query()->create([
             'occurrence_id' => $occurrence->id, 'user_id' => $user->id, 'status' => $status,
-            'source' => 'sheet', 'confirmed_at' => now(),
+            'source' => $source, 'confirmed_at' => now(),
         ]);
     }
 
@@ -145,7 +147,8 @@ class ProgramEvaluationTest extends TestCase
 
     public function test_an_approval_that_arrives_late_sends_the_invitation_when_it_completes(): void
     {
-        $course = $this->workshop();
+        // round 4: only a COURSE waits for its confirmed sheets (a workshop has no sheet approval, see ProgramAttendanceRound4Test)
+        $course = $this->course();
         $o      = $this->meeting($course, 1);
         $u      = $this->user();
         $this->attend($o, $u);
@@ -202,27 +205,43 @@ class ProgramEvaluationTest extends TestCase
 
     // ── who is invited ───────────────────────────────────────────────────────
 
-    public function test_a_workshop_invites_only_participants_confirmed_present_or_late(): void
+    /** r4 review (M2): a workshop invites ONLY participants present through an accepted EMC join; a manual / legacy row never counts. */
+    public function test_a_workshop_invites_only_participants_present_through_emc(): void
     {
         $course = $this->workshop();
         $o      = $this->meeting($course, 1);
-        [$present, $late, $absent, $excused, $triedOnly, $stranger] = [$this->user(), $this->user(), $this->user(), $this->user(), $this->user(), $this->user()];
+        [$present, $late, $absent, $excused, $triedOnly, $stranger, $manual] = [$this->user(), $this->user(), $this->user(), $this->user(), $this->user(), $this->user(), $this->user()];
         $this->attend($o, $present, 'present');
         $this->attend($o, $late, 'late');
         $this->attend($o, $absent, 'absent');
         $this->attend($o, $excused, 'excused');
+        $this->attend($o, $manual, 'present', 'sheet');   // a manual «present» row (old screen / import): not an EMC join
         ProgramJoinAttempt::query()->create(['occurrence_id' => $o->id, 'user_id' => $triedOnly->id, 'first_attempt_at' => now(), 'last_attempt_at' => now(), 'attempts_count' => 3]);
-        $this->approve($o);
 
         $this->sweep();
 
         $invited = ProgramEvaluationInvitation::query()->pluck('user_id')->sort()->values()->all();
-        $this->assertSame(collect([$present->id, $late->id])->sort()->values()->all(), $invited);
-        $this->assertNotContains($absent->id, $invited);
-        $this->assertNotContains($excused->id, $invited);
-        $this->assertNotContains($triedOnly->id, $invited);
-        $this->assertNotContains($stranger->id, $invited);
-        $this->assertSame(2, $this->evalMails());
+        $this->assertSame([$present->id], $invited);
+        $this->assertSame([], app(ProgramEvaluationService::class)->pendingRecipients($course)->pluck('id')->all());
+        $this->assertSame(1, $this->evalMails());
+    }
+
+    /** r4 review (M2): manual present rows and a DRAFT sheet on a workshop invite nobody; an EMC-present participant is invited. */
+    public function test_a_workshop_with_manual_present_rows_and_a_draft_sheet_invites_only_the_emc_participant(): void
+    {
+        $course = $this->workshop();
+        $o      = $this->meeting($course, 1);
+        [$a, $b, $joined] = [$this->user(), $this->user(), $this->user()];
+        $this->attend($o, $a, 'present', 'sheet');
+        $this->attend($o, $b, 'present', 'sheet');
+        ProgramAttendanceSheet::query()->create(['occurrence_id' => $o->id, 'status' => 'draft']);
+
+        $this->sweep();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'manual rows on a workshop invite nobody');
+
+        $this->attend($o, $joined, 'present', 'emc');
+        $this->sweep();
+        $this->assertSame([$joined->id], ProgramEvaluationInvitation::query()->pluck('user_id')->all());
     }
 
     // ── course ───────────────────────────────────────────────────────────────

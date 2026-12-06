@@ -380,7 +380,7 @@ class ProgramShareJoinTest extends TestCase
 
     // ── join ─────────────────────────────────────────────────────────────────
 
-    public function test_join_returns_the_link_records_one_attempt_per_participant_and_never_touches_attendance(): void
+    public function test_join_returns_the_link_records_one_attempt_per_participant_and_a_workshop_join_is_its_attendance_once(): void
     {
         $course = $this->workshop();
         $occ = $this->occurrence($course, '2026-09-10 12:05:00', '2026-09-10 14:00:00');
@@ -409,8 +409,9 @@ class ProgramShareJoinTest extends TestCase
         $this->postJson("/api/programs/{$course->slug}/join")->assertOk();
         $this->assertSame(2, ProgramJoinAttempt::query()->where('occurrence_id', $occ->id)->count());
 
-        // joining is not attendance
-        $this->assertSame(0, ProgramAttendance::query()->count());
+        // round 4 (decision 1): a WORKSHOP's accepted join is its attendance: present, source emc, at the FIRST accepted join, once
+        $this->assertSame(2, ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('status', 'present')->where('source', 'emc')->whereNull('confirmed_by')->count());
+        $this->assertSame('2026-09-10 12:00:00', ProgramAttendance::query()->where('user_id', $a->id)->firstOrFail()->confirmed_at->format('Y-m-d H:i:s'), 'later joins change nothing');
         $this->assertSame(0, Attendance::query()->count());
     }
 

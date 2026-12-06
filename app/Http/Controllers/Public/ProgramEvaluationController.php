@@ -38,6 +38,7 @@ class ProgramEvaluationController extends Controller
             Answers::ANSWERED  => response()->json(['code' => 'ANSWERED', 'state' => Answers::ANSWERED, 'message' => 'تم إرسال التقييم من هذا الرابط مسبقًا.'], 409),
             Answers::EXPIRED   => response()->json(['code' => 'EXPIRED', 'state' => Answers::EXPIRED, 'message' => 'انتهت صلاحية رابط التقييم.'], 410),
             Answers::UNAVAILABLE => response()->json(['code' => 'UNAVAILABLE', 'state' => Answers::UNAVAILABLE, 'message' => Answers::UNAVAILABLE_MESSAGE_AR], 409),
+            Answers::NOT_ELIGIBLE => response()->json(['code' => 'NOT_ELIGIBLE', 'state' => Answers::NOT_ELIGIBLE, 'message' => Answers::NOT_ELIGIBLE_MESSAGE_AR], 403),
             'rejected'         => response()->json(['message' => 'تحقق من إجاباتك وحاول مرة أخرى.', 'errors' => $result['errors'] ?? []], 422),
             default            => response()->json(['code' => 'INVALID', 'state' => Answers::INVALID, 'message' => 'رابط التقييم غير صالح.'], 404),
         };

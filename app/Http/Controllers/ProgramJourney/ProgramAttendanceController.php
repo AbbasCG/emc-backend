@@ -23,7 +23,9 @@ use Illuminate\Support\Facades\Gate;
  *   instructor  /api/instructor/programs/{course}/occurrences/{occurrence}/attendance   the instructor assigned to a COURSE (never a workshop)
  *
  * Who may do what is decided by ProgramOccurrencePolicy; the meeting must belong to the course in the URL (no IDOR across programs).
- * The body is the roster payload of ProgramAttendanceService::roster().
+ * The body is the roster payload of ProgramAttendanceService::roster() (can_edit / can_save decided for the caller).
+ * Round 4: a workshop sheet is read-only for everybody (writes 409 WORKSHOP_ATTENDANCE_AUTOMATIC: the accepted join records it); a course
+ * sheet takes present | absent only (422 INVALID_STATUS), and a save at / after the start is the complete, confirmed save.
  */
 class ProgramAttendanceController extends Controller
 {
@@ -99,33 +101,43 @@ class ProgramAttendanceController extends Controller
     {
         $this->authorizeFor($request, 'viewAttendance', $course, $occurrence);
 
-        return response()->json($this->attendance->roster($occurrence));
+        return response()->json($this->attendance->roster($occurrence, $request->user()));
     }
 
     public function update(Request $request, Course $course, ProgramOccurrence $occurrence): JsonResponse
     {
         $this->authorizeFor($request, 'recordAttendance', $course, $occurrence);
 
+        // round 4: a course sheet takes «حاضر» or «غائب» only on this path (the legacy late / excused rows stay readable, never written here)
+        $statuses = $request->input('rows.*.status');
+        if (is_array($statuses) && collect($statuses)->contains(fn ($s) => ! is_string($s) || ! in_array($s, ProgramAttendance::SHEET_STATUSES, true))) {
+            throw new ProgramJourneyException('INVALID_STATUS', 'الحالة المسموح بها: «حاضر» أو «غائب» فقط.', 422, [
+                'errors' => ['rows' => ['الحالة المسموح بها: «حاضر» أو «غائب» فقط.']],
+            ]);
+        }
+
         $validated = $request->validate([
             'rows'           => ['required', 'array', 'min:1', 'max:'.ProgramAttendanceService::MAX_ROWS],
             'rows.*.user_id' => ['required', 'integer', 'min:1'],
-            'rows.*.status'  => ['required', 'string', 'in:'.implode(',', ProgramAttendance::STATUSES)],
+            'rows.*.status'  => ['required', 'string', 'in:'.implode(',', ProgramAttendance::SHEET_STATUSES)],
             'rows.*.source'  => ['nullable', 'string', 'in:'.ProgramAttendance::SOURCE_SHEET.','.ProgramAttendance::SOURCE_DIRECT],
             'rows.*.notes'   => ['nullable', 'string', 'max:2000'],
         ]);
 
-        $this->attendance->record($occurrence, $request->user(), $validated['rows'], ProgramAccess::canManage($request->user()));
+        // a save at / after the start is the confirmed save (complete, and the sheet is confirmed with it); before it, a draft
+        $this->attendance->record($occurrence, $request->user(), $validated['rows'], ProgramAccess::canManage($request->user()), confirmOnSave: true);
 
-        return response()->json($this->attendance->roster($occurrence->refresh()));
+        return response()->json($this->attendance->roster($occurrence->refresh(), $request->user()));
     }
 
+    /** For a course: «confirm what is saved», with the completeness rule of the confirmed save. A workshop: 409 (no approval at all). */
     public function approve(Request $request, Course $course, ProgramOccurrence $occurrence): JsonResponse
     {
         $this->authorizeFor($request, 'approveAttendance', $course, $occurrence);
 
-        $this->attendance->approve($occurrence, $request->user(), ProgramAccess::canManage($request->user()));
+        $this->attendance->approve($occurrence, $request->user(), ProgramAccess::canManage($request->user()), requireComplete: true);
 
-        return response()->json($this->attendance->roster($occurrence->refresh()));
+        return response()->json($this->attendance->roster($occurrence->refresh(), $request->user()));
     }
 
     /** @throws ProgramJourneyException */
@@ -140,7 +152,11 @@ class ProgramAttendanceController extends Controller
             throw new ProgramJourneyException(
                 $code,
                 $response->message() ?: 'غير مصرّح لك بهذا الإجراء.',
-                $code === ProgramOccurrencePolicy::SHEET_APPROVED ? 423 : 403,
+                match ($code) {
+                    ProgramOccurrencePolicy::SHEET_APPROVED => 423,
+                    ProgramAttendanceService::WORKSHOP_ATTENDANCE_AUTOMATIC => 409,
+                    default => 403,
+                },
                 $code === ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED ? ['attendance_restricted' => true] : [],
             );
         }

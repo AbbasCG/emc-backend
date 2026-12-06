@@ -2,6 +2,7 @@
 
 // Program journey: admin routes. Added by its own phase; required from routes/program_journey.php (inherits the api prefix + middleware).
 
+use App\Http\Controllers\Admin\ProgramAttendanceOverviewController;
 use App\Http\Controllers\Admin\ProgramOverviewController;
 use App\Support\ProgramAccess;
 use Illuminate\Support\Facades\Route;
@@ -19,4 +20,11 @@ Route::middleware(['auth:sanctum', 'role.or.permission:manage_programs,'.implode
         Route::get('participants',  [ProgramOverviewController::class, 'participants']);
         Route::get('evaluations',   [ProgramOverviewController::class, 'evaluations']);
         Route::get('notifications', [ProgramOverviewController::class, 'notifications']);
+    });
+
+// ─── The programs manager's attendance overview: every program, read-only, aggregated (same gate as above) ───
+Route::middleware(['auth:sanctum', 'role.or.permission:manage_programs,'.implode(',', ProgramAccess::MANAGER_ROLES), 'throttle:120,1'])
+    ->prefix('admin/programs-attendance')
+    ->group(function () {
+        Route::get('overview', [ProgramAttendanceOverviewController::class, 'overview']);
     });

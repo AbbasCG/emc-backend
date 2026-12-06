@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Course;
 use App\Models\ProgramEvaluationInvitation;
 use App\Models\ProgramEvaluationResponse;
+use App\Models\User;
 use App\Support\ProgramEvaluationQuestions;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -19,6 +20,9 @@ use Illuminate\Support\Facades\DB;
  * expired -> unavailable -> open -> (a link nobody issued) invalid. UNAVAILABLE means the program was cancelled, deleted or is
  * unpublished RIGHT NOW: an unanswered invitation does not work while that lasts (inspect shows no questions, submit writes nothing);
  * nothing is deleted, so republishing the program makes the same link work again until it expires.
+ * NOT_ELIGIBLE (round 4): the invitee no longer qualifies RIGHT NOW (ProgramEvaluationService::stillQualifies: no present / late row left,
+ * or only ended registrations), e.g. a manager corrected the attendance after the invitation went out. Judged after unavailable, before
+ * open: inspect shows no questions, submit writes nothing (403 NOT_ELIGIBLE).
  */
 class ProgramEvaluationAnswerService
 {
@@ -27,6 +31,9 @@ class ProgramEvaluationAnswerService
     public const EXPIRED  = 'expired';
     public const INVALID  = 'invalid';
     public const UNAVAILABLE = 'unavailable';
+    public const NOT_ELIGIBLE = 'not_eligible';
+
+    public const NOT_ELIGIBLE_MESSAGE_AR = 'هذا التقييم متاح لمن سُجّل حضوره في البرنامج فقط.';
 
     public const UNAVAILABLE_MESSAGE_AR = 'هذا التقييم غير متاح حاليًا لأن البرنامج أُلغي أو أُوقف. إن أُعيد نشر البرنامج يعمل الرابط نفسه من جديد حتى تنتهي صلاحيته.';
 
@@ -53,8 +60,14 @@ class ProgramEvaluationAnswerService
         if ($invitation->expires_at !== null && $invitation->expires_at->lessThanOrEqualTo(now())) {
             return self::EXPIRED;
         }
-        if (ProgramEvaluationService::unavailableReason(Course::withTrashed()->find($invitation->course_id)) !== null) {
+        $course = Course::withTrashed()->find($invitation->course_id);
+        if (ProgramEvaluationService::unavailableReason($course) !== null) {
             return self::UNAVAILABLE;
+        }
+
+        $user = User::query()->find($invitation->user_id);
+        if ($user === null || ! app(ProgramEvaluationService::class)->stillQualifies($course, $user)) {
+            return self::NOT_ELIGIBLE;
         }
 
         return self::OPEN;
@@ -81,14 +94,15 @@ class ProgramEvaluationAnswerService
             'code'      => $state === self::OPEN ? null : strtoupper($state),
             'program'   => $course ? ['title' => (string) $course->title, 'kind' => ProgramEvaluationService::kindOf($course)] : null,
             'questions' => $state === self::OPEN ? $this->publicQuestions($invitation) : [],
-        ] + ($state === self::UNAVAILABLE ? ['message_ar' => self::UNAVAILABLE_MESSAGE_AR] : []);
+        ] + ($state === self::UNAVAILABLE ? ['message_ar' => self::UNAVAILABLE_MESSAGE_AR] : [])
+          + ($state === self::NOT_ELIGIBLE ? ['message_ar' => self::NOT_ELIGIBLE_MESSAGE_AR] : []);
     }
 
     /**
      * Validate and store the single response.
      *
      * @param  array<string, mixed>  $answers
-     * @return array{status: 'created'|'invalid'|'answered'|'expired'|'unavailable'|'rejected', errors?: array<string, list<string>>}
+     * @return array{status: 'created'|'invalid'|'answered'|'expired'|'unavailable'|'not_eligible'|'rejected', errors?: array<string, list<string>>}
      */
     public function submit(string $token, array $answers): array
     {
