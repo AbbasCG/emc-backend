@@ -5,8 +5,10 @@ namespace App\Http\Controllers\ProgramJourney;
 use App\Exceptions\ProgramJourneyException;
 use App\Http\Controllers\Controller;
 use App\Models\Course;
+use App\Models\LmsSession;
 use App\Models\ProgramAttendance;
 use App\Models\ProgramOccurrence;
+use App\Models\User;
 use App\Policies\ProgramOccurrencePolicy;
 use App\Services\ProgramAttendanceService;
 use App\Support\ProgramAccess;
@@ -31,14 +33,19 @@ class ProgramAttendanceController extends Controller
 
     /**
      * The meetings of a course the caller teaches (the picker of the instructor attendance page): each meeting with its three counts and the
-     * sheet status, plus the number of different participants confirmed in at least one meeting. Instructor of THAT course only: a one-session
-     * workshop is refused even for its own instructor, and managers use the admin overview instead.
+     * sheet status, plus the number of different participants confirmed in at least one meeting. The instructor of THAT course sees every
+     * meeting; an instructor who only teaches the live session a meeting came from sees just those meetings (exactly what
+     * ProgramOccurrencePolicy lets him open). A one-session workshop is refused even for its own instructor, and managers use the admin
+     * overview instead.
      */
     public function occurrences(Request $request, Course $course): JsonResponse
     {
         $user = $request->user();
 
-        if (! ProgramAccess::teachesProgram($user, $course)) {
+        $teachesCourse = ProgramAccess::teachesProgram($user, $course);
+        $ownMeetingIds = $teachesCourse ? null : $this->meetingsOfLiveSessionsTaughtBy($user, $course);
+
+        if (! $teachesCourse && $ownMeetingIds === []) {
             throw new ProgramJourneyException(ProgramOccurrencePolicy::FORBIDDEN, 'غير مصرّح لك بحضور هذه الدورة.', 403);
         }
         if (ProgramAccess::isOneSession($course)) {
@@ -47,7 +54,9 @@ class ProgramAttendanceController extends Controller
 
         $stats = $this->attendance->statsForCourse($course);
 
-        $occurrences = ProgramOccurrence::query()->where('course_id', $course->id)->orderBy('starts_at')->orderBy('id')->get()
+        $occurrences = ProgramOccurrence::query()->where('course_id', $course->id)
+            ->when($ownMeetingIds !== null, fn ($q) => $q->whereIn('id', $ownMeetingIds))
+            ->orderBy('starts_at')->orderBy('id')->get()
             ->map(function (ProgramOccurrence $o) use ($stats) {
                 $row = $stats['occurrences'][(int) $o->id] ?? ['registered' => 0, 'tried_join' => 0, 'confirmed' => 0, 'sheet_status' => 'draft'];
 
@@ -57,13 +66,33 @@ class ProgramAttendanceController extends Controller
                 ];
             })->values();
 
+        // an instructor of live sessions only counts the participants confirmed in HIS meetings, not in the whole course
+        $uniqueAttended = $ownMeetingIds === null
+            ? $stats['unique_attended']
+            : ProgramAttendance::query()->whereIn('occurrence_id', $ownMeetingIds)->whereIn('status', ProgramAttendance::ATTENDED)->distinct()->count('user_id');
+
         return response()->json([
             'course'          => ['id' => $course->id, 'title' => $course->title],
             // false here by construction (a one-session workshop is refused above with attendance_restricted = true): the UI mirrors the rule
             'attendance_restricted' => false,
+            // true when the caller teaches only some live sessions of the course (not the course itself): the list holds just those meetings
+            'limited_to_own_meetings' => $ownMeetingIds !== null,
             'occurrences'     => $occurrences,
-            'unique_attended' => $stats['unique_attended'],
+            'unique_attended' => $uniqueAttended,
         ]);
+    }
+
+    /** @return list<int> the meetings of this course that came from a live session the user teaches */
+    private function meetingsOfLiveSessionsTaughtBy(User $user, Course $course): array
+    {
+        $profileId = ProgramAccess::instructorProfileId($user);
+        if ($profileId === null) {
+            return [];
+        }
+
+        return ProgramOccurrence::query()->where('course_id', $course->id)
+            ->whereIn('lms_session_id', LmsSession::query()->where('instructor_id', $profileId)->select('id'))
+            ->pluck('id')->map(fn ($id) => (int) $id)->all();
     }
 
     public function show(Request $request, Course $course, ProgramOccurrence $occurrence): JsonResponse

@@ -13,6 +13,9 @@ use App\Models\ProgramScheduleState;
 use App\Models\Registration;
 use App\Models\User;
 use App\Support\CourseDisplay;
+use App\Support\ProgramLinks;
+use App\Support\ProgramPublication;
+use App\Support\RecipientLocalTime;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -33,6 +36,8 @@ use Throwable;
  *                        `announced_*`, and queues delivery jobs in chunks.
  *   3. deliverRows()     (queued, chunked; or `programs:reconcile-notifications` for rows a dead worker left behind) builds each
  *                        mail from the CURRENT schedule and hands it to the exactly-once sender.
+ *                        The same step writes the recipient's in-platform (bell) notice, keyed to the row's versioned dedupe_key: one per
+ *                        announced version and recipient, whatever happens to the mail (a skipped mail never takes the notice with it).
  *
  * Because the ledger rows are written in the same transaction as the new `announced_*`, a crash can lose a delivery attempt but never
  * a recipient: every row is delivered, retried by the reconcile command, or ends up with a reason.
@@ -54,11 +59,14 @@ class ProgramLifecycle
     public const TYPE_UPDATED      = 'program_schedule_updated';
     public const TYPE_REGISTRATION = 'program_registration_confirmed';
 
-    /** Ledger rows handed to one delivery job. */
+    /** Ledger rows handed to one delivery job (config `program_journey.delivery_chunk` overrides it). */
     private const DELIVERY_CHUNK = 25;
 
     /** @var array<int, true> courses whose lifecycle is running right now */
     private static array $running = [];
+
+    /** @var array<int, array<string, mixed>|null> course id => beforeSnapshot() of the save being reported (set by the dispatcher, read once) */
+    private static array $before = [];
 
     // ── 1. confirmation state (in the request, after commit) ─────────────────
 
@@ -69,10 +77,16 @@ class ProgramLifecycle
      * alone does not publish, and a draft confirms nothing, so a save that is only a draft sends nothing.
      *
      * This only records the state and queues the announcement; what is sent is decided by announce().
+     *
+     * When a save caused this, the program's journey columns as they were BEFORE it (beforeSnapshot(), handed over by the dispatcher) tell
+     * whether this save is what made the program confirmable; without them (a call that is not a save) the program counts as new.
      */
     public function courseChanged(Course $course, string $cause): void
     {
-        if (! $this->recordState((int) $course->id, $cause)) {
+        $before = self::$before[(int) $course->id] ?? null;
+        unset(self::$before[(int) $course->id]);
+
+        if (! $this->recordState((int) $course->id, $cause, $before)) {
             return;   // nothing to announce: not confirmed, or everyone already heard exactly this
         }
 
@@ -95,9 +109,9 @@ class ProgramLifecycle
      * The decision («confirmed?») is made INSIDE the lock, from the row as it is now (a concurrent save cannot slip between the check
      * and the write), and a deadlock is retried.
      */
-    private function recordState(int $courseId, string $cause): bool
+    private function recordState(int $courseId, string $cause, ?array $before = null): bool
     {
-        return DB::transaction(function () use ($courseId, $cause) {
+        return DB::transaction(function () use ($courseId, $cause, $before) {
             $course = Course::withTrashed()->whereKey($courseId)->lockForUpdate()->first();
             if ($course === null) {
                 return false;
@@ -107,6 +121,15 @@ class ProgramLifecycle
 
             if ($state === null) {
                 if (! $check['ok']) {
+                    return false;
+                }
+                if ($before !== null && $this->wasConfirmableBefore($before)) {
+                    // NO RETROACTIVE MAIL. This save did not make the program confirmable: every condition (published, finance, instructor,
+                    // schedule) already held before it, so the program was running before the journey knew it (nobody has a state row until the
+                    // seed / backfill command runs). Announcing it now would call a running program «newly confirmed» for its instructor
+                    // and every registrant. Record what is true as the announced schedule, silently: the NEXT edit is a correct update.
+                    $this->writeSeed($course, $check, null);
+
                     return false;
                 }
                 try {
@@ -164,7 +187,7 @@ class ProgramLifecycle
         $occurrences = app(ProgramOccurrenceService::class);
 
         // a one-session program whose single meeting was never written (a record changed without its model event) gets it now
-        if ($heal && $course->status === 'published' && ! $course->trashed() && CourseDisplay::isOneSession($course->program_type, $course->session_format)
+        if ($heal && ProgramPublication::isPublished((string) $course->status) && ! $course->trashed() && CourseDisplay::isOneSession($course->program_type, $course->session_format)
             && ! ProgramOccurrence::query()->where('course_id', $course->id)->exists()) {
             $occurrences->guard(fn () => $occurrences->syncFromCourse($course));
         }
@@ -174,7 +197,7 @@ class ProgramLifecycle
 
         $reason = match (true) {
             $course->trashed()                    => 'deleted',
-            $course->status !== 'published'       => 'not_published',
+            ! ProgramPublication::isPublished((string) $course->status) => 'not_published',
             ! Course::query()->whereKey($course->id)->financeApprovedForPublic()->exists() => 'finance_not_approved',
             $instructor === null                  => 'no_instructor',
             $live->isEmpty()                      => 'no_schedule',
@@ -217,38 +240,93 @@ class ProgramLifecycle
                 return 'would_seed';
             }
 
-            $instructorUser = $check['instructor_user'];
-            $snapshot       = $this->snapshot($check['live']);
-            $state ??= new ProgramScheduleState(['course_id' => $locked->id]);
-            $state->forceFill([
-                'confirmed_at'                 => $state->confirmed_at ?? now(),
-                'instructor_id'                => $check['instructor']?->id,
-                'instructor_user_id'           => $instructorUser?->id,
-                'schedule_hash'                => $check['hash'],
-                'snapshot'                     => $snapshot,
-                'last_cause'                   => self::CAUSE_BACKFILL,
-                'announced_version'            => 1,
-                'announced_hash'               => $check['hash'],
-                'announced_snapshot'           => $snapshot,
-                'announced_instructor_user_id' => $instructorUser?->id,
-                'announced_at'                 => now(),
-                'pending_cause'                => null,
-            ])->save();
-
-            if ($instructorUser !== null) {
-                ProgramNotification::query()->firstOrCreate(
-                    ['dedupe_key' => "confirm:{$locked->id}:{$instructorUser->id}:v1"],
-                    [
-                        'course_id' => $locked->id, 'type' => self::TYPE_CONFIRMED, 'recipient_user_id' => $instructorUser->id,
-                        'recipient_email' => mb_strtolower(trim((string) $instructorUser->email)), 'schedule_hash' => $check['hash'],
-                        'payload' => ['kind' => 'confirm', 'cause' => self::CAUSE_BACKFILL, 'version' => 1, 'schedule' => $snapshot],
-                        'status' => ProgramNotification::SKIPPED, 'error' => 'backfilled',
-                    ],
-                );
-            }
+            $this->writeSeed($locked, $check, $state);
 
             return 'seeded';
         }, 3);
+    }
+
+    /**
+     * Writes the «confirmed and announced» state of a running program and the skipped ledger row that says the instructor already has
+     * this schedule. Sends nothing. Call it inside the transaction that holds the course row's lock.
+     *
+     * @param  array{ok: bool, reason: ?string, live: Collection<int, ProgramOccurrence>, hash: string, instructor_user: ?User, instructor: ?Instructor}  $check
+     */
+    private function writeSeed(Course $course, array $check, ?ProgramScheduleState $state): void
+    {
+        $instructorUser = $check['instructor_user'];
+        $snapshot       = $this->snapshot($check['live']);
+        $state ??= new ProgramScheduleState(['course_id' => $course->id]);
+        $state->forceFill([
+            'confirmed_at'                 => $state->confirmed_at ?? now(),
+            'instructor_id'                => $check['instructor']?->id,
+            'instructor_user_id'           => $instructorUser?->id,
+            'schedule_hash'                => $check['hash'],
+            'snapshot'                     => $snapshot,
+            'last_cause'                   => self::CAUSE_BACKFILL,
+            'announced_version'            => 1,
+            'announced_hash'               => $check['hash'],
+            'announced_snapshot'           => $snapshot,
+            'announced_instructor_user_id' => $instructorUser?->id,
+            'announced_at'                 => now(),
+            'pending_cause'                => null,
+        ])->save();
+
+        if ($instructorUser !== null) {
+            ProgramNotification::query()->firstOrCreate(
+                ['dedupe_key' => "confirm:{$course->id}:{$instructorUser->id}:v1"],
+                [
+                    'course_id' => $course->id, 'type' => self::TYPE_CONFIRMED, 'recipient_user_id' => $instructorUser->id,
+                    'recipient_email' => mb_strtolower(trim((string) $instructorUser->email)), 'schedule_hash' => $check['hash'],
+                    'payload' => ['kind' => 'confirm', 'cause' => self::CAUSE_BACKFILL, 'version' => 1, 'schedule' => $snapshot],
+                    'status' => ProgramNotification::SKIPPED, 'error' => 'backfilled',
+                ],
+            );
+        }
+    }
+
+    /**
+     * The journey columns of a program as they were BEFORE the save that is being reported. Taken in the `saved` hook (synchronously), so
+     * a second save of the same instance in the same request cannot overwrite it. Null when there is nothing to compare with (an insert,
+     * or a model that was not just saved): then the program is treated as newly confirmable, as before.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function beforeSnapshot(Course $course): ?array
+    {
+        if (! $course->wasChanged()) {
+            return null;
+        }
+        $keys = ['status', 'finance_approval_status', 'type', 'is_paid', 'price', 'instructor_id', 'program_type', 'session_format', 'start_date', 'end_date', 'start_time', 'end_time'];
+
+        return array_intersect_key(array_merge($course->getAttributes(), $course->getPrevious()), array_flip($keys));
+    }
+
+    /**
+     * Did every condition of «confirmed» already hold before the save? (published, finance approved or free, an instructor, and for a
+     * one-session program a complete, valid date and times.) A multi-meeting program's meetings are separate rows this save did not touch.
+     *
+     * @param  array<string, mixed>  $b  see beforeSnapshot()
+     */
+    private function wasConfirmableBefore(array $b): bool
+    {
+        if (! ProgramPublication::isPublished(isset($b['status']) ? (string) $b['status'] : null)) {
+            return false;
+        }
+        $free = (! isset($b['type']) || $b['type'] !== 'paid') && empty($b['is_paid']) && (! isset($b['price']) || (float) $b['price'] <= 0);
+        if (($b['finance_approval_status'] ?? null) !== 'approved' && ! $free) {
+            return false;
+        }
+        if (empty($b['instructor_id'])) {
+            return false;
+        }
+        if (CourseDisplay::isOneSession($b['program_type'] ?? null, $b['session_format'] ?? null)) {
+            $day = fn (mixed $v): ?string => filled($v) ? substr((string) $v, 0, 10) : null;
+
+            return ProgramScheduleValidator::oneSessionProblem($day($b['start_date'] ?? null), isset($b['start_time']) ? (string) $b['start_time'] : null, $day($b['end_date'] ?? null), isset($b['end_time']) ? (string) $b['end_time'] : null, true) === null;
+        }
+
+        return true;
     }
 
     // ── 2. the announcement (queued) ─────────────────────────────────────────
@@ -324,7 +402,7 @@ class ProgramLifecycle
             return $this->insertLedgerRows($rows);
         }, 3);
 
-        foreach (array_chunk($ids, self::DELIVERY_CHUNK) as $chunk) {
+        foreach (array_chunk($ids, max(1, (int) config('program_journey.delivery_chunk', self::DELIVERY_CHUNK))) as $chunk) {
             DeliverProgramNotificationsJob::dispatch($chunk)->onQueue('emails');
         }
 
@@ -372,7 +450,7 @@ class ProgramLifecycle
 
                     if ($firstTime) {
                         $rows[] = $this->ledgerRow($courseId, self::TYPE_REGISTRATION, 'reg:'.$registration->id, $user?->id, $email, $hash,
-                            ['kind' => 'registration', 'registration_id' => $registration->id, 'schedule' => $snapshot]);
+                            ['kind' => 'registration', 'registration_id' => $registration->id, 'announcement' => true, 'schedule' => $snapshot]);
                         continue;
                     }
                     if ($holders->has($email)) {
@@ -556,7 +634,55 @@ class ProgramLifecycle
             $row->forceFill(['schedule_hash' => $ctx['hash']])->save();
         }
 
+        // the bell notice is written BEFORE the mail is dispatched, whatever happens to the mail: an address that cannot receive mail, a
+        // personal «متوقف» or the central pause stop the EMAIL only (EmailDeliveryPolicy), not the notice inside the platform
+        $this->noticeInApp($row, $kind, $payload, $course, $ctx['live'], $user);
+
         return ProgramNotificationSender::dispatchRow($row, (string) $row->recipient_email, $name, $user?->id, $mail, (string) $mail->program['subject'], (int) $course->id);
+    }
+
+    /**
+     * The in-platform notice of ONE ledger row (the bell): the new time in the RECIPIENT's zone and a link to the EMC program page, never
+     * the external meeting link. Exactly once per row: the notice is keyed to the row's versioned dedupe_key, so a retry of a failed
+     * mail, the reconcile command or a second delivery job finds it already there, while the next announced version is a new notice.
+     *
+     * Who gets one: the instructor (confirm / update) and a registrant with an account (update, or the confirmation of a registrant who
+     * signed up before the schedule was confirmed). Not a registration confirmed AFTER the schedule (the platform already notifies that
+     * registration) and not a guest. A failure here never blocks the mail.
+     *
+     * @param  array<string, mixed>  $payload
+     * @param  Collection<int, ProgramOccurrence>  $live
+     */
+    private function noticeInApp(ProgramNotification $row, string $kind, array $payload, Course $course, Collection $live, ?User $user): void
+    {
+        if ($user === null || $live->isEmpty()) {
+            return;
+        }
+        $isInstructor = $kind === 'confirm' || ! empty($payload['instructor']);
+        $confirmed    = $kind === 'confirm' || ($kind === 'registration' && ! empty($payload['announcement']));
+        if (! $confirmed && $kind !== 'update') {
+            return;
+        }
+
+        try {
+            $now  = now();
+            $next = $live->first(fn (ProgramOccurrence $o) => $o->ends_at->gt($now)) ?? $live->first();
+            $line = ProgramMailBuilder::line(RecipientLocalTime::for($next, $user));
+            $rest = $live->count() - 1;
+            $when = ProgramMailBuilder::kind($course) === 'workshop' || $rest < 1
+                ? 'الموعد: '.$line.'.'
+                : 'أقرب لقاء: '.$line.($rest === 1 ? ' ولقاء آخر في الجدول.' : " و{$rest} لقاءات أخرى في الجدول.");
+            $label = ProgramMailBuilder::kindLabel(ProgramMailBuilder::kind($course));
+            $url   = ProgramLinks::programUrl($course);
+
+            if ($confirmed) {
+                NotificationService::programScheduleConfirmed($user->id, (int) $course->id, (string) $course->title, $label, $when, (string) $row->dedupe_key, $url, $isInstructor);
+            } else {
+                NotificationService::programScheduleUpdated($user->id, (int) $course->id, (string) $course->title, $label, $when, (string) $row->dedupe_key, $url);
+            }
+        } catch (Throwable $e) {
+            Log::warning('program.delivery.notice_failed', ['notification_id' => $row->id, 'error' => $e->getMessage()]);
+        }
     }
 
     /** @return array<string, mixed> */
@@ -599,7 +725,7 @@ class ProgramLifecycle
 
         $course = Course::query()->find($registration->course_id);
         $state  = $course ? ProgramScheduleState::query()->where('course_id', $course->id)->whereNotNull('confirmed_at')->first() : null;
-        if ($course === null || $course->status !== 'published' || $state === null) {
+        if ($course === null || ! ProgramPublication::isPublished((string) $course->status) || $state === null) {
             return;
         }
 
@@ -656,17 +782,20 @@ class ProgramLifecycle
 
     public static function dispatchCourseChanged(Course $course, string $cause): void
     {
-        DB::afterCommit(function () use ($course, $cause) {
+        $before = self::beforeSnapshot($course);   // now, in the save's own hook: the closure below runs after the commit
+
+        DB::afterCommit(function () use ($course, $cause, $before) {
             if (isset(self::$running[$course->id])) {
                 return;   // re-entrant: the lifecycle's own writes must not start it again
             }
             self::$running[$course->id] = true;
             try {
+                self::$before[(int) $course->id] = $before;
                 app(self::class)->courseChanged($course, $cause);
             } catch (Throwable $e) {
                 Log::error('program.lifecycle.course_changed_failed', ['course_id' => $course->id, 'cause' => $cause, 'error' => $e->getMessage()]);
             } finally {
-                unset(self::$running[$course->id]);
+                unset(self::$running[$course->id], self::$before[(int) $course->id]);
             }
         });
     }

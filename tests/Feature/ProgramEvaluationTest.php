@@ -13,6 +13,9 @@ use App\Models\ProgramEvaluationTemplate;
 use App\Models\ProgramJoinAttempt;
 use App\Models\ProgramNotification;
 use App\Models\ProgramOccurrence;
+use App\Models\Registration;
+use App\Models\NotificationPreference;
+use App\Models\EmailSetting;
 use App\Models\User;
 use App\Services\ProgramEvaluationService;
 use Carbon\Carbon;
@@ -60,15 +63,23 @@ class ProgramEvaluationTest extends TestCase
         return Course::factory()->create(array_merge(['status' => 'published', 'program_type' => 'course', 'title' => 'دورة التقييم'], $over));
     }
 
-    private function meeting(Course $course, int $sequence, string $endsAt = self::END, string $status = 'scheduled'): ProgramOccurrence
+    /**
+     * A meeting known to the journey BEFORE it ended (created a day before it started), which is what a live program looks like.
+     * Pass $createdAt to build a backfilled one (recorded after it ended).
+     */
+    private function meeting(Course $course, int $sequence, string $endsAt = self::END, string $status = 'scheduled', ?string $createdAt = null): ProgramOccurrence
     {
         $end = Carbon::parse($endsAt, 'UTC');
+        $at  = $createdAt !== null ? Carbon::parse($createdAt, 'UTC') : $end->clone()->subHours(2)->subDay();
 
-        return ProgramOccurrence::query()->create([
+        $occurrence = new ProgramOccurrence();
+        $occurrence->forceFill([
             'course_id' => $course->id, 'code' => Str::lower(Str::random(10)), 'sequence' => $sequence,
             'starts_at' => $end->clone()->subHours(2), 'ends_at' => $end, 'schedule_timezone' => 'Europe/Amsterdam',
-            'status' => $status, 'revision' => 0,
-        ]);
+            'status' => $status, 'revision' => 0, 'created_at' => $at, 'updated_at' => $at,
+        ])->save();
+
+        return $occurrence;
     }
 
     private function attend(ProgramOccurrence $occurrence, User $user, string $status = 'present'): void
@@ -577,5 +588,280 @@ class ProgramEvaluationTest extends TestCase
         $stored = $inv->response()->firstOrFail()->answers;
         $this->assertFalse($stored['would_recommend']);
         $this->assertArrayNotHasKey('additional_notes', $stored);
+    }
+
+    // ── publication statuses (published | active) ───────────────────────────
+
+    #[DataProvider('publishedStatuses')]
+    public function test_a_program_published_under_either_status_is_evaluated(string $status): void
+    {
+        $course = $this->workshop(['status' => $status]);
+        $o      = $this->meeting($course, 1);
+        $this->attend($o, $this->user());
+        $this->approve($o);
+
+        $this->assertTrue(app(ProgramEvaluationService::class)->eligibility($course)['eligible']);
+        $this->assertSame([$course->id], app(ProgramEvaluationService::class)->candidateCourseIds());
+        $this->sweep();
+        $this->assertSame(1, $this->evalMails());
+    }
+
+    public static function publishedStatuses(): array
+    {
+        return ['published' => ['published'], 'active (legacy route)' => ['active'], 'upper case' => ['Active']];
+    }
+
+    // ── cancelled meetings and cancelled programs ───────────────────────────
+
+    public function test_a_cancelled_last_meeting_moves_the_evaluation_back_to_the_previous_meeting_and_a_cancelled_draft_sheet_does_not_block(): void
+    {
+        $course = $this->course();
+        $m1 = $this->meeting($course, 1, '2026-12-01 12:00:00');
+        $m2 = $this->meeting($course, 2, '2026-12-08 12:00:00', 'cancelled');
+        $u  = $this->user();
+        $this->attend($m1, $u);
+        $this->approve($m1);
+        ProgramAttendanceSheet::query()->create(['occurrence_id' => $m2->id, 'status' => 'draft']);   // left on the cancelled meeting
+
+        $service = app(ProgramEvaluationService::class);
+        $this->assertSame('2026-12-01 12:00:00', $service->eligibility($course, Carbon::parse('2026-12-20', 'UTC'))['last_end']->format('Y-m-d H:i:s'));
+
+        Carbon::setTestNow(Carbon::parse('2026-12-01 12:29:00', 'UTC'));
+        $this->assertSame([], $service->candidateCourseIds(), 'the pre-filter reads the previous meeting too: 29 minutes');
+        $this->sweep();
+        $this->assertSame(0, $this->evalMails());
+
+        Carbon::setTestNow(Carbon::parse('2026-12-01 12:30:00', 'UTC'));
+        $this->assertSame([$course->id], $service->candidateCourseIds());
+        $this->sweep();
+        $this->assertSame([$u->id], ProgramEvaluationInvitation::query()->pluck('user_id')->all());
+    }
+
+    public function test_a_program_cancelled_by_status_or_by_every_meeting_gets_nothing_and_says_cancelled(): void
+    {
+        [$course, $o] = $this->readyWorkshop();
+        $service = app(ProgramEvaluationService::class);
+
+        $course->forceFill(['status' => 'cancelled'])->save();
+        $this->assertSame('cancelled', $service->eligibility($course)['reason']);
+        $this->sweep();
+        $this->assertSame(0, $this->evalMails());
+
+        $course->forceFill(['status' => 'published'])->save();
+        $o->forceFill(['status' => 'cancelled'])->save();
+        $this->assertSame('cancelled', $service->eligibility($course)['reason']);
+        $this->sweep();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+    }
+
+    public function test_an_invitation_already_issued_stops_working_when_the_program_is_cancelled_and_works_again_when_it_is_back(): void
+    {
+        [$token, $inv] = $this->issued();
+        $course = Course::query()->findOrFail($inv->course_id);
+        $o      = ProgramOccurrence::query()->where('course_id', $course->id)->firstOrFail();
+
+        foreach (['cancelled', 'draft', 'archived'] as $status) {
+            $course->forceFill(['status' => $status])->save();
+            $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertOk()
+                ->assertJsonPath('state', 'unavailable')->assertJsonPath('code', 'UNAVAILABLE')->assertJsonPath('questions', [])
+                ->assertJsonPath('program.title', 'ورشة التقييم')->assertJsonStructure(['message_ar']);
+            $this->postJson('/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])
+                ->assertStatus(409)->assertJsonPath('code', 'UNAVAILABLE')->assertJsonPath('state', 'unavailable')->assertJsonStructure(['message']);
+            $this->assertSame(0, ProgramEvaluationResponse::query()->count(), "nothing written while {$status}");
+        }
+
+        // every meeting cancelled, and a deleted program
+        $course->forceFill(['status' => 'published'])->save();
+        $o->forceFill(['status' => 'cancelled'])->save();
+        $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertJsonPath('state', 'unavailable');
+        $o->forceFill(['status' => 'scheduled'])->save();
+        $course->delete();
+        $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertJsonPath('state', 'unavailable');
+        $this->postJson('/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertStatus(409);
+        $this->assertSame(0, ProgramEvaluationResponse::query()->count());
+
+        // nothing was deleted: back to published, the same link is open and accepts the answer
+        $course->restore();
+        ProgramOccurrence::query()->where('course_id', $course->id)->update(['status' => 'scheduled']);   // deleting a program cancels its meetings
+        $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertJsonPath('state', 'open');
+        $this->postJson('/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertCreated();
+    }
+
+    public function test_an_answered_response_survives_a_later_cancellation_and_still_reads_answered(): void
+    {
+        [$token, $inv] = $this->issued();
+        $this->postJson('/api/program-evaluations/submit', ['token' => $token, 'answers' => $this->validAnswers()])->assertCreated();
+
+        Course::query()->whereKey($inv->course_id)->update(['status' => 'cancelled']);
+
+        $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertJsonPath('state', 'answered');
+        $this->assertSame(1, ProgramEvaluationResponse::query()->count());
+    }
+
+    public function test_an_ended_program_stays_open_for_its_evaluation_until_the_link_expires(): void
+    {
+        [$token, $inv] = $this->issued();   // the program ended an hour ago and stays published
+
+        Carbon::setTestNow(now()->addDays(10));
+        $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertJsonPath('state', 'open');
+        Carbon::setTestNow($inv->expires_at->clone()->addMinute());
+        $this->postJson('/api/program-evaluations/inspect', ['token' => $token])->assertJsonPath('state', 'expired');
+    }
+
+    // ── re-check right before an invitation is issued ───────────────────────
+
+    public function test_a_program_cancelled_between_candidate_selection_and_issue_issues_nothing(): void
+    {
+        [$course, , $u] = $this->readyWorkshop();
+        $service = app(ProgramEvaluationService::class);
+        $this->assertSame([$course->id], $service->candidateCourseIds());
+        $stale = Course::query()->findOrFail($course->id);   // what the run loop holds while it works through the recipients
+
+        Course::query()->whereKey($course->id)->update(['status' => 'cancelled']);
+
+        $this->assertSame(ProgramEvaluationService::NOT_ELIGIBLE, $service->issueOutcome($stale, $u));
+        $this->assertFalse($service->issue($stale, $u));
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+        $this->assertSame(0, ProgramNotification::query()->count());
+        $this->assertSame(0, NotificationLog::query()->where('type', 'program_evaluation_invite')->count());
+    }
+
+    public function test_a_participant_who_stopped_qualifying_is_not_invited(): void
+    {
+        [$course, $o, $u] = $this->readyWorkshop();
+        $service = app(ProgramEvaluationService::class);
+
+        // attendance corrected to absent after the candidate query
+        ProgramAttendance::query()->where('occurrence_id', $o->id)->where('user_id', $u->id)->update(['status' => 'absent']);
+        $this->assertSame(ProgramEvaluationService::NOT_QUALIFIED, $service->issueOutcome($course, $u));
+        ProgramAttendance::query()->where('occurrence_id', $o->id)->where('user_id', $u->id)->update(['status' => 'present']);
+
+        // registration ended (refunded / cancelled)
+        Registration::withoutEvents(fn () => Registration::query()->create([
+            'user_id' => $u->id, 'course_id' => $course->id, 'full_name' => $u->name, 'email' => $u->email, 'phone' => '0500000000', 'status' => 'cancelled',
+        ]));
+        $this->assertSame([], $service->pendingRecipients($course)->pluck('id')->all());
+        $this->assertSame(ProgramEvaluationService::NOT_QUALIFIED, $service->issueOutcome($course, $u));
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
+
+        // an active registration qualifies
+        Registration::query()->where('user_id', $u->id)->update(['status' => 'registered']);
+        $this->assertSame(ProgramEvaluationService::ISSUED, $service->issueOutcome($course, $u));
+    }
+
+    public function test_the_central_pause_only_delays_and_the_invitation_goes_out_once_it_is_lifted(): void
+    {
+        [$course, , $u] = $this->readyWorkshop();
+        EmailSetting::query()->updateOrCreate(['key' => 'program_evaluation_invite'], ['enabled' => true, 'paused' => true]);
+
+        $first = $this->sweep();
+        $this->sweep();
+        $this->assertSame(1, $first['delayed']);
+        $this->assertSame(0, $first['sent']);
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count(), 'no invitation row consumed');
+        $this->assertSame(0, ProgramNotification::query()->count(), 'no ledger row consumed');
+        $this->assertSame(0, NotificationLog::query()->where('type', 'program_evaluation_invite')->count());
+
+        EmailSetting::query()->where('key', 'program_evaluation_invite')->update(['paused' => false]);
+        $after = $this->sweep();
+        $this->assertSame(1, $after['sent']);
+        $this->assertSame([$u->id], ProgramEvaluationInvitation::query()->pluck('user_id')->all());
+        $this->assertSame(1, NotificationLog::query()->where('type', 'program_evaluation_invite')->where('recipient', $u->email)->count());
+        $this->assertNotNull($course->id);
+    }
+
+    public function test_a_personal_opt_out_is_recorded_once_as_skipped_and_never_retried(): void
+    {
+        [$course, $o, $optedOut] = $this->readyWorkshop();
+        $other = $this->user();
+        $this->attend($o, $other);
+        NotificationPreference::query()->create(['user_id' => $optedOut->id, 'channel' => 'email', 'type' => 'program_evaluation_invite', 'enabled' => false, 'source' => 'user']);
+
+        $first = $this->sweep();
+        $this->assertSame(1, $first['opted_out']);
+        $this->assertSame(1, $first['sent']);
+        $this->assertSame([$other->id], ProgramEvaluationInvitation::query()->pluck('user_id')->all(), 'no invitation for the opted-out person');
+        $ledger = ProgramNotification::query()->where('type', 'program_evaluation_invite')->where('recipient_user_id', $optedOut->id)->get();
+        $this->assertCount(1, $ledger);
+        $this->assertSame('skipped', $ledger[0]->status);
+        $this->assertSame('user_disabled', $ledger[0]->error);
+
+        // later runs do not look at them again: not a recipient, and the program is no longer a candidate
+        $this->assertSame([], app(ProgramEvaluationService::class)->pendingRecipients($course)->pluck('id')->all());
+        $this->assertSame([], app(ProgramEvaluationService::class)->candidateCourseIds());
+        $second = $this->sweep();
+        $this->assertSame(0, $second['opted_out']);
+        $this->assertSame(1, ProgramNotification::query()->where('recipient_user_id', $optedOut->id)->count());
+    }
+
+    // ── no retroactive invitations ──────────────────────────────────────────
+
+    public function test_a_backfilled_past_program_is_never_evaluated_but_a_live_one_that_ends_normally_is(): void
+    {
+        $old = $this->workshop(['title' => 'برنامج قديم']);
+        $oldMeeting = $this->meeting($old, 1, self::END, 'scheduled', '2026-12-10 12:20:00');   // recorded 20 minutes AFTER it ended
+        $this->attend($oldMeeting, $this->user());
+        $this->approve($oldMeeting);
+
+        $live = $this->workshop(['title' => 'برنامج حيّ']);
+        $liveMeeting = $this->meeting($live, 1, self::END);   // known a day before it started
+        $liveUser = $this->user();
+        $this->attend($liveMeeting, $liveUser);
+        $this->approve($liveMeeting);
+
+        $service = app(ProgramEvaluationService::class);
+        $this->assertSame([$live->id], $service->candidateCourseIds());
+        $this->assertSame(1, $service->retroactiveCourseCount());
+        $this->assertSame('retroactive', $service->issuability($old)['reason']);
+        $this->assertTrue($service->issuability($live)['eligible']);
+
+        $stats = $this->sweep();
+        $this->assertSame(1, $stats['retroactive']);
+        $this->assertSame([$live->id], ProgramEvaluationInvitation::query()->pluck('course_id')->all());
+        $this->assertSame(1, $this->evalMails());
+
+        // the command says how many programs it left out
+        $this->artisan('programs:send-evaluations')->expectsOutputToContain('no retroactive invitations): 1')->assertSuccessful();
+        $this->artisan('programs:send-evaluations', ['--course' => $old->id])->assertSuccessful();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->where('course_id', $old->id)->count());
+    }
+
+    public function test_only_the_last_meeting_decides_whether_a_course_is_retroactive(): void
+    {
+        $course = $this->course();
+        $m1 = $this->meeting($course, 1, '2026-12-01 12:00:00', 'scheduled', '2026-12-05 09:00:00');   // an older meeting recorded late
+        $m2 = $this->meeting($course, 2, '2026-12-08 12:00:00');                                       // the last one: known in advance
+        $u = $this->user();
+        $this->attend($m1, $u);
+        $this->approve($m1);
+        $this->approve($m2);
+
+        Carbon::setTestNow(Carbon::parse('2026-12-09 00:00:00', 'UTC'));
+        $this->assertTrue(app(ProgramEvaluationService::class)->issuability($course)['eligible']);
+        $this->sweep();
+        $this->assertSame([$u->id], ProgramEvaluationInvitation::query()->pluck('user_id')->all());
+
+        // ... and a program whose LAST meeting was recorded after it ended is out, even if an earlier meeting was live
+        $late = $this->course();
+        $l1 = $this->meeting($late, 1, '2026-12-01 12:00:00');
+        $l2 = $this->meeting($late, 2, '2026-12-08 12:00:00', 'scheduled', '2026-12-08 13:00:00');
+        $this->attend($l1, $this->user());
+        $this->approve($l1);
+        $this->approve($l2);
+        $this->assertSame('retroactive', app(ProgramEvaluationService::class)->issuability($late)['reason']);
+    }
+
+    public function test_a_program_whose_attendance_only_exists_in_the_legacy_table_is_not_a_candidate(): void
+    {
+        $course = $this->course();
+        $session = \App\Models\CourseSession::query()->create(['course_id' => $course->id, 'title' => 'قديم', 'status' => 'scheduled', 'start_at' => now()->subDays(2), 'end_at' => now()->subDays(2)->addHour()]);
+        $o = $this->meeting($course, 1, '2026-12-10 11:00:00');
+        $o->forceFill(['course_session_id' => $session->id])->save();
+        $this->approve($o);
+        \App\Models\Attendance::query()->create(['course_session_id' => $session->id, 'user_id' => $this->user()->id, 'status' => 'present']);
+
+        $this->assertSame([], app(ProgramEvaluationService::class)->candidateCourseIds());
+        $this->sweep();
+        $this->assertSame(0, ProgramEvaluationInvitation::query()->count());
     }
 }

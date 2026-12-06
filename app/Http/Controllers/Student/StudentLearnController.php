@@ -14,6 +14,8 @@ use App\Services\CourseAssignmentBridgeService;
 use App\Services\LmsEnrollmentService;
 use App\Services\StudentModuleProgressService;
 use App\Support\AssignmentSubmissionStatus;
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -94,8 +96,11 @@ class StudentLearnController extends Controller
             'classGroup:id,name,schedule_day,schedule_time,location_type,meeting_link,level_code'
         )
             ->where('user_id', $user->id)
+            ->whereIn('status', ClassGroupStudent::ACTIVE_STATUSES)   // a removed student no longer gets the class link
             ->whereHas('classGroup', fn ($q) => $q->where('course_id', $courseId))
             ->first();
+
+        $concealLinks = ProgramAccess::concealsMeetingLink($user, $course);
 
         $classGroup = $cgStudent?->classGroup ? [
             'id'            => $cgStudent->classGroup->id,
@@ -104,6 +109,7 @@ class StudentLearnController extends Controller
             'schedule_day'  => $cgStudent->classGroup->schedule_day,
             'schedule_time' => $cgStudent->classGroup->schedule_time,
             'location_type' => $cgStudent->classGroup->location_type,
+            // a class group has no join path of its own (POST .../join resolves program meetings only): its link stays openable
             'meeting_link'  => $cgStudent->classGroup->meeting_link,
         ] : null;
 
@@ -111,7 +117,11 @@ class StudentLearnController extends Controller
         // The student's submissions (+ attachments) for every module-level assignment in TWO queries, not two per row.
         $moduleSubmissions = StudentCourseAssignmentResource::submissionsFor($user, $course->modules->flatMap->courseAssignments);
 
-        $modulesData = $course->modules->map(function ($mod) use ($user, $bridge, $progressSvc, $moduleSubmissions) {
+        $moduleSessionCodes = $concealLinks
+            ? ProgramLinks::occurrenceCodes('course_session', $course->modules->flatMap(fn ($m) => $m->sessions->pluck('id')))
+            : [];
+
+        $modulesData = $course->modules->map(function ($mod) use ($user, $bridge, $progressSvc, $moduleSubmissions, $concealLinks, $course, $moduleSessionCodes) {
             $progress = $progressSvc->computeForModule($mod, $user);
 
             $lessons = $mod->lessons->map(fn ($l) => [
@@ -147,12 +157,13 @@ class StudentLearnController extends Controller
                 'course_id'     => $s->course_id,
                 'module_id'     => $s->module_id,
                 'title'         => $s->title,
-                'description'   => $s->description,
+                'description'   => $concealLinks ? ProgramAccess::concealText($s->description, 'description') : $s->description,
                 'start_at'      => $s->start_at?->toISOString(),
                 'end_at'        => $s->end_at?->toISOString(),
                 'location_type' => $s->location_type,
-                'location'      => $s->location,
-                'meeting_link'  => $s->meeting_link,
+                'location'      => $concealLinks ? ProgramAccess::concealText($s->location, 'location') : $s->location,
+                'meeting_link'  => $concealLinks ? null : $s->meeting_link,
+                'join_url'      => $concealLinks ? ProgramLinks::joinPageUrl($course, $moduleSessionCodes[(int) $s->id] ?? null) : null,
                 'sort_order'    => (int) $s->sort_order,
                 'status'        => $s->status,
                 'is_visible'    => $s->is_visible,
@@ -231,7 +242,7 @@ class StudentLearnController extends Controller
                     'id'              => $course->id,
                     'title'           => $course->title,
                     'slug'            => $course->slug,
-                    'description'     => $course->description,
+                    'description'     => $concealLinks ? ProgramAccess::concealText($course->description, 'description') : $course->description,
                     'image_url'       => $course->course_image ? asset('storage/' . $course->course_image) : null,
                     'instructor_name' => $instructor?->user?->name ?? $instructor?->name,
                     'instructor'      => $instructor ? [

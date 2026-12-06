@@ -54,23 +54,216 @@ final class ProgramAccess
     }
 
     /**
-     * Whether the raw external meeting link of this program must be withheld from this viewer: a ONE-SESSION workshop's link leaves the
-     * server only from POST /api/programs/{slug}/join (window + enrollment enforced, the attempt recorded). Programs managers and the
-     * program's own instructor keep seeing it. Multi-meeting courses keep their legacy payloads.
+     * Whether the raw external meeting link of this program must be withheld from this viewer. ONE rule for workshops AND courses:
+     * a participant NEVER receives the external link in a list, a detail, a calendar or a mail; it leaves the server only in the 200
+     * response of POST /api/programs/{slug}/join (and .../sessions/{code}/join), after the verified email, active enrollment, window and
+     * cancel checks of ProgramJoinService. Only staff keep seeing it (see seesRawMeetingLink). No course = no program = legacy payload.
+     *
+     * Decided by the viewer and the course id alone, never by which course columns happened to be eager-loaded.
      */
-    public static function concealsMeetingLink(?User $viewer, ?Course $course): bool
+    public static function concealsMeetingLink(?User $viewer, ?Course $course, ?int $lmsSessionInstructorId = null): bool
     {
-        if ($course === null || ! self::isOneSession($course)) {
+        return $course !== null && ! self::seesRawMeetingLink($viewer, $course, $lmsSessionInstructorId);
+    }
+
+    /**
+     * The same rule for a legacy live session. A session tied to a program ONLY through its workshop row (course_id null) is a program
+     * meeting too, so it is concealed even when no course could be loaded.
+     */
+    public static function concealsLmsSessionLink(?User $viewer, LmsSession $session): bool
+    {
+        if (self::isLinkStaff($viewer)) {
             return false;
         }
 
-        return ! ($viewer !== null && (self::canManage($viewer) || self::teachesProgram($viewer, $course)));
+        // A live session can be concealed only when a program meeting exists to join through (POST .../join resolves occurrences only):
+        // without one the learner would have no way in, so its link keeps its previous behaviour.
+        if (! self::hasJoinPath($session)) {
+            return false;
+        }
+
+        $courseId = self::courseIdOfLmsSession($session);
+        if ($courseId === null) {
+            return $session->workshop_id !== null;
+        }
+
+        return self::concealsMeetingLinkOfCourseId($viewer, $courseId, $session->instructor_id !== null ? (int) $session->instructor_id : null);
     }
 
-    /** The program page that holds the «انضمام» button (what replaces a concealed meeting link): null when the link is not concealed. */
-    public static function joinUrl(?User $viewer, ?Course $course): ?string
+    /**
+     * Whether POST .../join can take the learner into this live session: a program occurrence references it, or it belongs to a
+     * one-session program (workshop) whose single program meeting is joined from the program page. A live session of a multi-session
+     * course that no occurrence references has no EMC join path, so its link stays openable.
+     */
+    private static function hasJoinPath(LmsSession $session): bool
     {
-        return $course !== null && self::concealsMeetingLink($viewer, $course) ? ProgramLinks::programUrl($course) : null;
+        if (\App\Models\ProgramOccurrence::query()->where('lms_session_id', (int) $session->getKey())->exists()) {
+            return true;
+        }
+
+        $course = self::courseOfLmsSession($session);
+
+        return $course !== null && self::isOneSession($course)
+            && \App\Models\ProgramOccurrence::query()->where('course_id', (int) $course->getKey())
+                ->whereNull('course_session_id')->whereNull('lms_session_id')->exists();
+    }
+
+    /** The program a legacy live session belongs to: its course, else its workshop's course (read once per request). */
+    public static function courseOfLmsSession(LmsSession $session): ?Course
+    {
+        return self::courseById(self::courseIdOfLmsSession($session));
+    }
+
+    private static function courseIdOfLmsSession(LmsSession $session): ?int
+    {
+        $id = $session->course_id ?? ($session->workshop_id !== null ? $session->workshop?->course_id : null);
+
+        return $id === null ? null : (int) $id;
+    }
+
+    /**
+     * Who still sees the external link: programs managers (admin / super / tech / department manager / programs_manager / the
+     * `manage_programs` permission), the executive admin, and the instructor assigned to THAT course (or to that live session).
+     * Being an instructor elsewhere, or having any other role, grants nothing: learning is not a role.
+     */
+    public static function seesRawMeetingLink(?User $viewer, ?Course $course, ?int $lmsSessionInstructorId = null): bool
+    {
+        if ($viewer === null) {
+            return false;
+        }
+        if (self::isLinkStaff($viewer)) {
+            return true;
+        }
+        if ($course === null) {
+            return false;
+        }
+
+        $profileId = self::memo('profile', $viewer, fn () => self::instructorProfileId($viewer));
+        if ($profileId === null) {
+            return false;
+        }
+
+        return ($lmsSessionInstructorId !== null && $lmsSessionInstructorId === (int) $profileId)
+            || self::courseInstructorId($course) === (int) $profileId;
+    }
+
+    /**
+     * The same rule from a course id (a row that never loaded its course): staff short-circuit without any query, everybody else
+     * loads the course ONCE per request.
+     */
+    public static function concealsMeetingLinkOfCourseId(?User $viewer, ?int $courseId, ?int $lmsSessionInstructorId = null): bool
+    {
+        if ($courseId === null || self::isLinkStaff($viewer)) {
+            return false;
+        }
+
+        $course = self::courseById($courseId);
+
+        // an id with no course row behind it is still a program meeting: nothing to show
+        return $course === null || self::concealsMeetingLink($viewer, $course, $lmsSessionInstructorId);
+    }
+
+    /** Hosts of the common conferencing services (the dot-escaped alternation used by the two patterns below). */
+    private const CONFERENCING_HOSTS = 'zoom\.us|zoom\.com|zoomgov\.com|meet\.google\.com|teams\.microsoft\.com|teams\.live\.com|webex\.com|whereby\.com|gotomeeting\.com|gotomeet\.me|bluejeans\.com|skype\.com|meet\.jit\.si';
+
+    /**
+     * Free text of a program meeting (its `location` / `description`) as THIS viewer may read it. A pasted meeting link in free text is
+     * the same secret as the link column, so for a viewer who may not see the raw link:
+     *   - `location` that holds an http(s):// or www. URL or a known conferencing host is dropped entirely (null);
+     *   - `description` only loses its conferencing-host URLs, the rest of the text stays.
+     * Staff and the course's own instructor get the text untouched. $courseOrId null = not a program meeting: untouched.
+     *
+     * @param  'location'|'description'  $kind
+     */
+    public static function visibleText(?User $viewer, Course|int|null $courseOrId, ?string $text, ?int $sessionInstructorId = null, string $kind = 'location'): ?string
+    {
+        if ($text === null || $text === '' || $courseOrId === null) {
+            return $text;
+        }
+
+        $conceal = $courseOrId instanceof Course
+            ? self::concealsMeetingLink($viewer, $courseOrId, $sessionInstructorId)
+            : self::concealsMeetingLinkOfCourseId($viewer, $courseOrId, $sessionInstructorId);
+
+        return $conceal ? self::concealText($text, $kind) : $text;
+    }
+
+    /** The same text rule when the caller already decided the viewer must not see links (public catalog, a precomputed $hide). */
+    public static function concealText(?string $text, string $kind = 'location'): ?string
+    {
+        if ($text === null || $text === '') {
+            return $text;
+        }
+
+        if ($kind === 'description') {
+            $clean = preg_replace('#(?<![@\w.\-])(?:https?://)?(?:[a-z0-9\-]+\.)*(?:'.self::CONFERENCING_HOSTS.')(?![a-z0-9\-])[^\s<>"\']*#iu', '', $text);
+            if ($clean === null) {
+                return null;   // a regex failure (invalid UTF-8, backtrack limit) must fail CLOSED, never hand the text back
+            }
+            if ($clean === $text) {
+                return $text;
+            }
+            $clean = trim((string) preg_replace('/[ \t]{2,}/u', ' ', $clean));
+
+            return $clean === '' ? null : $clean;
+        }
+
+        $found = preg_match('#https?://|(?<![a-z0-9])www\.|(?<![@\w.\-])(?:[a-z0-9\-]+\.)*(?:'.self::CONFERENCING_HOSTS.')(?![a-z0-9\-])#iu', $text);
+
+        // 0 = no link; 1 = a link; false = the regex failed (invalid UTF-8, backtrack limit): fail CLOSED
+        return $found === 0 ? $text : null;
+    }
+
+    /** A course by id, read once per request (withTrashed: a soft-deleted program still hides its link). */
+    public static function courseById(?int $courseId): ?Course
+    {
+        if ($courseId === null) {
+            return null;
+        }
+        $bag  = request()->attributes;
+        $name = 'program_access.course.'.$courseId;
+        if (! $bag->has($name)) {
+            $bag->set($name, Course::withTrashed()->find($courseId));
+        }
+
+        return $bag->get($name);
+    }
+
+    private static function isLinkStaff(?User $viewer): bool
+    {
+        return $viewer !== null && self::memo('staff', $viewer, fn () => self::canManage($viewer) || RoleMiddleware::passes($viewer, ['executive_admin']));
+    }
+
+    /** Per-request memo (a request attribute), so a list of sessions asks the database once per viewer, not once per row. */
+    private static function memo(string $key, User $viewer, \Closure $compute): mixed
+    {
+        $bag  = request()->attributes;
+        $name = 'program_access.'.$key.'.'.$viewer->id.'.'.$viewer->role;
+        if (! $bag->has($name)) {
+            $bag->set($name, $compute());
+        }
+
+        return $bag->get($name);
+    }
+
+    private static function courseInstructorId(Course $course): ?int
+    {
+        $id = array_key_exists('instructor_id', $course->getAttributes())
+            ? $course->getAttribute('instructor_id')
+            : Course::withTrashed()->whereKey($course->id)->value('instructor_id');
+
+        return $id === null ? null : (int) $id;
+    }
+
+    /**
+     * The EMC page that replaces a concealed meeting link: the program page (null when the link is not concealed).
+     * For a meeting of a course use ProgramLinks::joinPageUrl with its occurrence code to land on the meeting's own page.
+     */
+    public static function joinUrl(?User $viewer, ?Course $course, ?string $occurrenceCode = null, ?int $lmsSessionInstructorId = null): ?string
+    {
+        return $course !== null && self::concealsMeetingLink($viewer, $course, $lmsSessionInstructorId)
+            ? ProgramLinks::joinPageUrl($course, $occurrenceCode)
+            : null;
     }
 
     /** The DISPLAY rule (kind «workshop» vs «course» on the share page): exactly CourseDisplay::isOneSession, nothing legacy. */
@@ -152,7 +345,7 @@ final class ProgramAccess
             return false;
         }
 
-        if ((int) $course->instructor_id === $profileId) {
+        if (self::courseInstructorId($course) === $profileId) {
             return true;
         }
 

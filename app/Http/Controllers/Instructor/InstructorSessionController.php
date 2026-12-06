@@ -7,6 +7,9 @@ use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\LearningPathItem;
 use App\Models\LmsSession;
+use App\Models\Workshop;
+use App\Support\ProgramAccess;
+use App\Support\ProgramAttendanceSignal;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -67,8 +70,7 @@ class InstructorSessionController extends Controller
             ->when($statusFilter, fn ($q) => $q->where('status', $statusFilter))
             ->when(! $statusFilter, fn ($q) => $q->whereNotIn('status', ['cancelled', 'archived']));
 
-        $lmsSessions = $lmsQuery->get()
-            ->map(fn (LmsSession $s) => $this->formatLmsSession($s, $lpByCourseId));
+        $lmsModels = $lmsQuery->get();
 
         // ── 2. Course Sessions (curriculum / planned) ────────────────────────
         $csQuery = CourseSession::with(['course:id,title,slug'])
@@ -77,8 +79,34 @@ class InstructorSessionController extends Controller
             ->when($statusFilter, fn ($q) => $q->where('status', $statusFilter))
             ->when(! $statusFilter, fn ($q) => $q->whereNotIn('status', ['archived']));
 
-        $courseSessions = $csQuery->get()
-            ->map(fn (CourseSession $s) => $this->formatCourseSession($s, $lpByCourseId));
+        $csModels = $csQuery->get();
+
+        // ── Explicit attendance signal: the kind of each program and whether THIS user may take its attendance ─────────
+        // (a live session that only reaches its course through a legacy Workshop row is resolved through that row)
+        $workshopCourse = Workshop::withTrashed()
+            ->whereIn('id', $lmsModels->whereNull('course_id')->pluck('workshop_id')->filter()->unique()->values()->all())
+            ->pluck('course_id', 'id');
+        $effectiveCourse = fn (LmsSession $s): ?int => $s->course_id
+            ? (int) $s->course_id
+            : ($s->workshop_id && $workshopCourse->get($s->workshop_id) ? (int) $workshopCourse->get($s->workshop_id) : null);
+
+        // toBase(): an EMPTY Eloquent collection stays Eloquent after map() and would call getKey() on the plain ids merged in
+        $kinds   = ProgramAttendanceSignal::kinds($lmsModels->map($effectiveCourse)->toBase()->merge($csModels->pluck('course_id')->toBase()));
+        $manager = ProgramAccess::canManage($user);
+        $signal  = function (?int $courseId, bool $owns) use ($kinds, $manager): array {
+            $kind = $courseId !== null ? ($kinds[$courseId] ?? ProgramAttendanceSignal::KIND_COURSE) : ProgramAttendanceSignal::KIND_COURSE;
+
+            return ['program_kind' => $kind, 'attendance_allowed' => ProgramAttendanceSignal::allowed($manager, $kind, $owns)];
+        };
+
+        $lmsSessions = $lmsModels->map(function (LmsSession $s) use ($lpByCourseId, $signal, $effectiveCourse, $courseIds, $profile) {
+            $owns = ($s->course_id && $courseIds->contains($s->course_id)) || ($profile && (int) $s->instructor_id === (int) $profile->id);
+
+            return $this->formatLmsSession($s, $lpByCourseId) + $signal($effectiveCourse($s), $owns);
+        });
+
+        $courseSessions = $csModels->map(fn (CourseSession $s) => $this->formatCourseSession($s, $lpByCourseId)
+            + $signal((int) $s->course_id, $courseIds->contains($s->course_id)));
 
         // ── Merge + sort by starts_at desc ───────────────────────────────────
         $all = $lmsSessions

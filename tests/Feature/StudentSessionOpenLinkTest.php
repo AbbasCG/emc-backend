@@ -6,9 +6,12 @@ use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\Instructor;
 use App\Models\LmsSession;
+use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Models\SessionLinkOpen;
 use App\Models\User;
+use App\Services\ProgramOccurrenceService;
+use App\Support\ProgramLinks;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -48,7 +51,47 @@ class StudentSessionOpenLinkTest extends TestCase
         ], $overrides));
     }
 
-    public function test_an_enrolled_student_gets_the_meeting_url_and_the_open_is_recorded(): void
+    public function test_an_enrolled_student_is_sent_to_the_program_join_page_and_never_gets_the_link_or_a_link_open_row(): void
+    {
+        $course  = $this->course();
+        $student = $this->enrolledStudent($course);
+        $session = $this->courseSession($course);
+        $code    = app(ProgramOccurrenceService::class)->newCode();
+        ProgramOccurrence::query()->create([
+            'course_id' => $course->id, 'code' => $code, 'sequence' => 1, 'course_session_id' => $session->id,
+            'starts_at' => now()->addHour(), 'ends_at' => now()->addHours(2), 'schedule_timezone' => 'Europe/Amsterdam', 'status' => 'scheduled', 'revision' => 0,
+        ]);
+
+        Sanctum::actingAs($student);
+        foreach ([1, 2] as $_) {
+            $response = $this->postJson("/api/student/sessions/{$session->id}/open-link")
+                ->assertStatus(409)
+                ->assertJsonPath('success', false)
+                ->assertJsonPath('code', 'USE_PROGRAM_JOIN')
+                ->assertJsonPath('join_url', ProgramLinks::programUrl($course).'/sessions/'.$code);
+            $this->assertStringNotContainsString('meet.example.test', $response->getContent());
+            $this->assertArrayNotHasKey('meeting_url', $response->json());
+        }
+        $this->assertDatabaseCount('session_link_opens', 0);
+        $this->assertDatabaseCount('program_join_attempts', 0);
+    }
+
+    public function test_a_soft_deleted_course_still_conceals_the_link_and_writes_no_link_open_row(): void
+    {
+        $course  = $this->course();
+        $student = $this->enrolledStudent($course);
+        $session = $this->courseSession($course);
+        $course->delete();
+        $this->assertNull($session->fresh()->course, 'the relation is blank for a soft-deleted course: the guard must not rely on it');
+
+        Sanctum::actingAs($student);
+        $response = $this->postJson("/api/student/sessions/{$session->id}/open-link")
+            ->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
+        $this->assertStringNotContainsString('meet.example.test', $response->getContent());
+        $this->assertDatabaseCount('session_link_opens', 0);
+    }
+
+    public function test_without_an_occurrence_the_join_page_is_the_program_page(): void
     {
         $course  = $this->course();
         $student = $this->enrolledStudent($course);
@@ -56,14 +99,7 @@ class StudentSessionOpenLinkTest extends TestCase
 
         Sanctum::actingAs($student);
         $this->postJson("/api/student/sessions/{$session->id}/open-link")
-            ->assertOk()
-            ->assertJson(['success' => true, 'meeting_url' => 'https://meet.example.test/room-1']);
-
-        $this->assertDatabaseHas('session_link_opens', ['session_id' => $session->id, 'session_type' => 'course_session', 'user_id' => $student->id]);
-
-        // a second click updates the same row
-        $this->postJson("/api/student/sessions/{$session->id}/open-link")->assertOk();
-        $this->assertSame(1, SessionLinkOpen::query()->where('session_id', $session->id)->where('user_id', $student->id)->count());
+            ->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN')->assertJsonPath('join_url', ProgramLinks::programUrl($course));
     }
 
     public function test_the_endpoint_stays_about_course_sessions_even_when_an_lms_session_has_the_same_id(): void
@@ -83,8 +119,7 @@ class StudentSessionOpenLinkTest extends TestCase
 
         Sanctum::actingAs($student);
         $this->postJson("/api/student/sessions/{$session->id}/open-link")
-            ->assertOk()
-            ->assertJson(['meeting_url' => 'https://meet.example.test/room-1']);
+            ->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
     }
 
     public function test_a_student_who_is_not_enrolled_is_refused_and_a_missing_session_is_a_404(): void
@@ -99,7 +134,7 @@ class StudentSessionOpenLinkTest extends TestCase
         $this->assertDatabaseCount('session_link_opens', 0);
     }
 
-    public function test_a_cancelled_session_is_refused_and_a_session_without_a_link_is_a_422(): void
+    public function test_a_cancelled_or_link_less_session_never_reveals_anything_to_a_student_either(): void
     {
         $course  = $this->course();
         $student = $this->enrolledStudent($course);
@@ -107,6 +142,25 @@ class StudentSessionOpenLinkTest extends TestCase
         $noLink    = $this->courseSession($course, ['meeting_link' => null]);
 
         Sanctum::actingAs($student);
+        $this->postJson("/api/student/sessions/{$cancelled->id}/open-link")->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
+        $this->postJson("/api/student/sessions/{$noLink->id}/open-link")->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
+    }
+
+    public function test_programs_staff_who_is_enrolled_keeps_the_legacy_behaviour_with_its_guards(): void
+    {
+        $course = $this->course();
+        $admin  = User::factory()->create(['role' => 'admin', 'is_active' => true]);
+        Registration::create([
+            'user_id' => $admin->id, 'course_id' => $course->id, 'full_name' => $admin->name, 'email' => $admin->email,
+            'phone' => '0500000000', 'status' => 'registered',
+        ]);
+        $session   = $this->courseSession($course);
+        $cancelled = $this->courseSession($course, ['status' => 'cancelled']);
+        $noLink    = $this->courseSession($course, ['meeting_link' => null]);
+
+        Sanctum::actingAs($admin);
+        $this->postJson("/api/student/sessions/{$session->id}/open-link")->assertOk()->assertJson(['success' => true, 'meeting_url' => 'https://meet.example.test/room-1']);
+        $this->assertDatabaseHas('session_link_opens', ['session_id' => $session->id, 'user_id' => $admin->id]);
         $this->postJson("/api/student/sessions/{$cancelled->id}/open-link")->assertStatus(409);
         $this->postJson("/api/student/sessions/{$noLink->id}/open-link")->assertStatus(422);
     }

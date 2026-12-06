@@ -11,6 +11,7 @@ use App\Models\LearningPathEnrollment;
 use App\Models\Registration;
 use App\Models\Track;
 use App\Models\Workshop;
+use App\Support\ProgramAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -263,7 +264,17 @@ class PublicProgramsController extends Controller
      */
     private function withoutMeetingLinks(array $rows): array
     {
-        return array_map(fn (array $row) => array_diff_key($row, ['meeting_link' => true, 'meeting_url' => true]), $rows);
+        return array_map(function (array $row) {
+            $row = array_diff_key($row, ['meeting_link' => true, 'meeting_url' => true]);
+            // a link pasted into the free text is the link too: the public catalog never shows it
+            foreach (['location' => 'location', 'description' => 'description'] as $field => $kind) {
+                if (array_key_exists($field, $row) && is_string($row[$field])) {
+                    $row[$field] = ProgramAccess::concealText($row[$field], $kind);
+                }
+            }
+
+            return $row;
+        }, $rows);
     }
 
     private function formatWorkshop(Workshop $w): array
@@ -282,7 +293,7 @@ class PublicProgramsController extends Controller
             'id'               => $w->id,
             'title'            => $w->title ?? $course?->title,
             'slug'             => $w->slug ?? $course?->slug,
-            'short_description' => $w->description ?? $course?->short_description,
+            'short_description' => ProgramAccess::concealText($w->description, 'description') ?? $course?->short_description,
             'image_url'        => $this->resolveImageUrl($course?->course_image),
             'price'            => $course?->price !== null ? (float) $course->price : null,
             'is_free'          => (bool) ($course?->is_free ?? ($course?->price == 0)),

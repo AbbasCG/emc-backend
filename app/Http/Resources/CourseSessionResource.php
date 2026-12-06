@@ -2,6 +2,8 @@
 
 namespace App\Http\Resources;
 
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -9,7 +11,13 @@ class CourseSessionResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
-        $meetingLink  = $this->canSeeMeetingLink($request) ? $this->meeting_link : null;
+        // A course meeting's external link is never part of a participant payload: the EMC join page replaces it (staff keep the link)
+        $concealed    = ProgramAccess::concealsMeetingLinkOfCourseId($request->user(), $this->course_id !== null ? (int) $this->course_id : null);
+        $meetingLink  = ! $concealed && $this->canSeeMeetingLink($request) ? $this->meeting_link : null;
+        $joinUrl      = null;
+        if ($concealed && ($joinCourse = ProgramAccess::courseById((int) $this->course_id)) !== null) {
+            $joinUrl = ProgramLinks::joinPageUrl($joinCourse, ProgramLinks::occurrenceCodes('course_session', [$this->id])[(int) $this->id] ?? null);
+        }
         $now          = now();
         $startAt      = $this->start_at;
         $endAt        = $this->end_at;
@@ -41,7 +49,7 @@ class CourseSessionResource extends JsonResource
             'course_id'     => $this->course_id,
             'module_id'     => $this->module_id,
             'title'         => $this->title,
-            'description'   => $this->description,
+            'description'   => $concealed ? ProgramAccess::concealText($this->description, 'description') : $this->description,
             // ISO datetime
             'start_at'      => $startAt?->toISOString(),
             'end_at'        => $endAt?->toISOString(),
@@ -62,10 +70,11 @@ class CourseSessionResource extends JsonResource
             'end_time'      => $endAt?->format('H:i'),
             // Location
             'location_type' => $this->location_type,
-            'location'      => $this->location,
+            'location'      => $concealed ? ProgramAccess::concealText($this->location, 'location') : $this->location,
             // Meeting (gated)
             'meeting_link'  => $meetingLink,
             'meeting_url'   => $meetingLink,
+            'join_url'      => $joinUrl,
             // Computed status
             'status'           => $status,
             'status_label_ar'  => $statusLabelAr,

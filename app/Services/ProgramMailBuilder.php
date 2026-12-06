@@ -66,7 +66,8 @@ class ProgramMailBuilder
         $location = trim((string) $course->location);
 
         // a web address is never a venue (it is how an online meeting link ends up in the «location» column)
-        if (preg_match('#^\s*https?://#i', $location) === 1) {
+        $location = (string) \App\Support\ProgramAccess::concealText($location, 'location');   // same rule as the screens: mail, .ics LOCATION and the Google link reach people outside the join window
+        if ($location === '') {
             return null;
         }
 

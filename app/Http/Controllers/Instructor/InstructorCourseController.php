@@ -11,6 +11,8 @@ use App\Models\Course;
 use App\Models\OralAssessmentBooking;
 use App\Models\PlacementTestAttempt;
 use App\Models\Registration;
+use App\Support\ProgramAccess;
+use App\Support\ProgramAttendanceSignal;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -98,7 +100,13 @@ class InstructorCourseController extends Controller
             ->where('status', 'completed')
             ->groupBy('course_id')->selectRaw('course_id, count(*) as cnt')->pluck('cnt', 'course_id');
 
+        // the explicit kind of each program («workshop» | «course») and whether this user may take its attendance
+        $kinds   = ProgramAttendanceSignal::kinds($courseIds, $courses->getCollection()->keyBy('id')->all());
+        $manager = ProgramAccess::canManage($user);
+
         $items = $courses->map(function (Course $course) use (
+            $kinds,
+            $manager,
             $enrolledCounts,
             $writtenCompletedCounts,
             $oralBookedCounts,
@@ -137,6 +145,10 @@ class InstructorCourseController extends Controller
             $resource['classes_count']                  = (int) ($classesCounts[$course->id] ?? 0);
             $resource['active_classes_count']           = (int) ($activeClassesCounts[$course->id] ?? 0);
             $resource['completed_classes_count']        = (int) ($completedClassesCounts[$course->id] ?? 0);
+
+            // every row here is a program this instructor teaches: he may take its attendance unless it is a one-session workshop
+            $resource['program_kind']       = $kinds[(int) $course->id] ?? ProgramAttendanceSignal::KIND_COURSE;
+            $resource['attendance_allowed'] = ProgramAttendanceSignal::allowed($manager, $resource['program_kind'], true);
 
             return $resource;
         });

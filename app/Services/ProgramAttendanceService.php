@@ -14,10 +14,12 @@ use App\Models\ProgramJoinAttempt;
 use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Models\User;
+use App\Support\AttendanceStatus;
 use App\Support\ProgramAccess;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Attendance of a program meeting (D7). Three DIFFERENT facts, never merged:
@@ -234,9 +236,92 @@ class ProgramAttendanceService
 
             $sheet->forceFill(['status' => ProgramAttendanceSheet::APPROVED, 'approved_by' => $actor->id, 'approved_at' => now()])->save();
             $this->lockLegacy($occurrence, $actor);
+            // after the approval is COMMITTED: a notice must never describe an approval that a later failure rolls back
+            // (announceApproval swallows and logs its own failures, so it cannot break the request after the commit either)
+            DB::afterCommit(fn () => $this->announceApproval($occurrence, $actor));
 
             return $sheet;
         });
+    }
+
+    /**
+     * The attendance notices of a meeting that belongs to the program journey are sent HERE, once, when its sheet is approved (never per
+     * save or per correction): «تم تسجيل حضورك» to each recorded participant, the repeated-absence / low-attendance / recovered notices of
+     * the same students, and «تم إنهاء تسجيل الحضور» to the course instructor when somebody else approved. Every notice carries a persistent
+     * idempotency key built from (meeting, participant, kind), so nothing can be sent twice, and a correction after approval sends nothing.
+     * A failure here is logged, never fatal to the approval itself.
+     */
+    private function announceApproval(ProgramOccurrence $occurrence, User $actor): void
+    {
+        try {
+            $course = Course::withTrashed()->with('instructor:id,user_id')->find($occurrence->course_id);
+            if ($course === null) {
+                return;
+            }
+
+            [$rows] = $this->attendanceFor($occurrence);
+            if ($rows->isEmpty()) {
+                return;
+            }
+
+            $courseTitle  = (string) $course->title;
+            $sessionTitle = trim((string) $occurrence->title) !== '' ? (string) $occurrence->title : 'اللقاء';
+            $courseId     = (int) $course->id;
+            $key          = fn (int $userId, string $kind): string => "program-attendance-approved:{$occurrence->id}:{$userId}:{$kind}";
+
+            $settings        = app(AttendanceSettingsService::class);
+            $stats           = app(AttendanceStatisticsService::class);
+            $absenceLimit    = (int) $settings->get('repeated_absence_threshold');
+            $lowAttendance   = $settings->get('low_attendance_notification_threshold');
+
+            // the legacy rows of these students in this course: percentage before this meeting and after it (a meeting with no legacy
+            // row, e.g. a one-session workshop, leaves both equal and so crosses nothing)
+            $userIds    = $rows->keys()->map(fn ($id) => (int) $id)->all();
+            $legacyRows = Attendance::query()->whereIn('user_id', $userIds)
+                ->where(function ($q) use ($courseId) {
+                    $q->whereHas('session', fn ($q2) => $q2->where('course_id', $courseId))
+                        ->orWhereHas('courseSession', fn ($q2) => $q2->where('course_id', $courseId));
+                })->get(['id', 'user_id', 'status', 'session_id', 'course_session_id'])->groupBy('user_id');
+            $isThisMeeting = fn (Attendance $a): bool => ($occurrence->course_session_id !== null && (int) $a->course_session_id === (int) $occurrence->course_session_id)
+                || ($occurrence->lms_session_id !== null && (int) $a->session_id === (int) $occurrence->lms_session_id);
+
+            foreach ($rows as $userId => $row) {
+                $userId = (int) $userId;
+                $status = (string) $row->status;
+
+                NotificationService::attendanceMarked($userId, $courseTitle, $sessionTitle, $status, $courseId, $key($userId, 'marked'));
+
+                if ($status === AttendanceStatus::ABSENT && $absenceLimit > 0
+                    && $stats->forStudent($userId, $courseId)['current_absence_streak'] === $absenceLimit) {
+                    NotificationService::repeatedAbsence($userId, $courseTitle, $absenceLimit, $courseId, $key($userId, 'absence'));
+                }
+
+                $after = $legacyRows->get($userId, collect());
+                if ($after->isNotEmpty() && $lowAttendance !== null) {
+                    $before = $stats->computeFromRows($after->reject($isThisMeeting)->values());
+                    $now    = $stats->computeFromRows($after->values());
+                    $wasBelow = $before['attendance_percentage'] < $lowAttendance && $before['total'] > 0;
+                    $isBelow  = $now['attendance_percentage'] < $lowAttendance;
+
+                    if (! $wasBelow && $isBelow) {
+                        NotificationService::lowAttendanceWarning($userId, $courseTitle, $now['attendance_percentage'], $courseId, $key($userId, 'low'));
+                    } elseif ($wasBelow && ! $isBelow) {
+                        NotificationService::attendanceRecovered($userId, $courseTitle, $now['attendance_percentage'], $courseId, $key($userId, 'recovered'));
+                    }
+                }
+            }
+
+            $instructorUserId = $course->instructor?->user_id;
+            if ($instructorUserId && (int) $instructorUserId !== (int) $actor->id) {
+                NotificationService::classAttendanceCompleted(
+                    (int) $instructorUserId, $courseTitle, $sessionTitle,
+                    $rows->where('status', AttendanceStatus::PRESENT)->count(), $rows->count(), $courseId,
+                    "program-attendance-approved:{$occurrence->id}:{$instructorUserId}:completed",
+                );
+            }
+        } catch (\Throwable $e) {
+            Log::warning('program attendance approval notices failed', ['occurrence_id' => $occurrence->id, 'error' => $e->getMessage()]);
+        }
     }
 
     // ── statistics ───────────────────────────────────────────────────────────

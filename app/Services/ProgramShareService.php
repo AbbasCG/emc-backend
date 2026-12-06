@@ -9,6 +9,7 @@ use App\Models\Registration;
 use App\Models\User;
 use App\Support\ProgramAccess;
 use App\Support\ProgramLinks;
+use App\Support\ProgramPublication;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Str;
 
@@ -54,7 +55,7 @@ class ProgramShareService
     {
         $course = Course::query()->where('slug', $slug)->firstOrFail();
 
-        $public = (string) $course->status === 'published'
+        $public = ProgramPublication::isPublished((string) $course->status)
             && Course::query()->whereKey($course->id)->financeApprovedForPublic()->exists();
 
         if (! $public && ! ProgramAccess::canManage($viewer)) {

@@ -11,6 +11,9 @@ class CourseResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
+        // free text may hold a pasted meeting link: a viewer who may not see the link column does not see it there either
+        $concealed = \App\Support\ProgramAccess::concealsMeetingLink($request->user(), $this->resource);
+
         return [
             'id'                    => $this->id,
             'track_id'              => $this->track_id,
@@ -19,7 +22,7 @@ class CourseResource extends JsonResource
             'title_ar'              => $this->title,
             'title_en'              => null,
             'slug'                  => $this->slug,
-            'description'           => $this->description,
+            'description'           => $concealed ? \App\Support\ProgramAccess::concealText($this->description, 'description') : $this->description,
             'short_description'     => $this->short_description,
             'type'                  => $this->type,
             'price'                 => (float) $this->price,
@@ -47,7 +50,7 @@ class CourseResource extends JsonResource
             // Location / delivery
             'delivery_type'         => $this->location_type ?? 'unknown',
             'location_type'         => $this->location_type ?? 'unknown',
-            'location'              => $this->location,
+            'location'              => $concealed ? \App\Support\ProgramAccess::concealText($this->location, 'location') : $this->location,
             'meeting_link'          => $this->canSeeMeetingLink($request) ? $this->meeting_link : null,
             'join_url'              => \App\Support\ProgramAccess::joinUrl($request->user(), $this->resource),
             'is_online'             => (bool) $this->is_online,

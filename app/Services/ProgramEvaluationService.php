@@ -11,11 +11,13 @@ use App\Models\ProgramEvaluationInvitation;
 use App\Models\ProgramEvaluationTemplate;
 use App\Models\ProgramNotification;
 use App\Models\ProgramOccurrence;
+use App\Models\Registration;
 use App\Models\User;
 use App\Support\CourseDisplay;
 use App\Support\InstructorInvitationMailData;
 use App\Support\ProgramEvaluationQuestions;
 use App\Support\ProgramLinks;
+use App\Support\ProgramPublication;
 use Carbon\CarbonInterface;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -27,8 +29,9 @@ use Throwable;
  * The SENDING side of the post-program evaluation (the public form is ProgramEvaluationAnswerService).
  *
  * Everything is decided from the CURRENT data at the moment the command runs, never from a flag stored earlier:
- *   - the program is still published (a postponed program has a LATER schedule, so its last meeting is in the future; an unpublished,
- *     archived or deleted one is skipped; a cancelled meeting does not count),
+ *   - the program is still published (`published` or the legacy `active`, see ProgramPublication; a postponed program has a LATER
+ *     schedule, so its last meeting is in the future; an unpublished, archived, cancelled or deleted one is skipped; a cancelled meeting
+ *     does not count, neither as «the last meeting» nor among the sheets that must be approved),
  *   - its LAST non-cancelled meeting ended at least `evaluation_delay_minutes` ago,
  *   - EVERY non-cancelled meeting has an approved attendance sheet (an approval that arrives late simply makes the next run send),
  *   - who gets it: a participant confirmed present / late in at least one meeting (the new program_attendances rows only; a join
@@ -36,11 +39,32 @@ use Throwable;
  * A workshop has exactly one meeting, so the same rule reads «that meeting ended 30 minutes ago and its sheet is approved».
  *
  * One invitation per participant per program (UNIQUE course_id + user_id). It is created in a transaction together with its ledger row
- * and mail; a concurrent run that loses the race gets the unique violation and sends nothing.
+ * and mail; a concurrent run that loses the race gets the unique violation and sends nothing. The program and the participant are
+ * RE-CHECKED inside that transaction, right before the row is written: a program cancelled, unpublished or deleted between the candidate
+ * query and the issue, or a participant whose registration ended, gets nothing.
+ *
+ * NO RETROACTIVE INVITATIONS. When the program journey is switched on, programs that already finished must not suddenly mail everyone
+ * who ever attended. A meeting only counts toward «program ended -> send the evaluation» if its program_occurrences row was created
+ * BEFORE the meeting ended (`created_at < ends_at`): rows backfilled from the legacy schedule are created after the meetings they
+ * describe, so a backfilled past program is never evaluated, while a program the journey knew about in advance is. The rule is read on
+ * the program's LAST meeting (the one that decides «the program ended»), see endedLive(). A program whose attendance exists only in the
+ * legacy `attendances` table has no program_attendances rows and is not a candidate either.
+ *
+ * The recipient's email choice is respected without consuming the invitation wrongly: the central pause (or a central default of off)
+ * only DELAYS (nothing is written, every later run tries again once it is lifted); a personal opt-out is recorded once as a `skipped`
+ * ledger row and that person is never tried again.
  */
 class ProgramEvaluationService
 {
     public const TYPE = 'program_evaluation_invite';
+
+    /** What one issue attempt did. */
+    public const ISSUED        = 'issued';
+    public const DUPLICATE     = 'duplicate';      // already invited / another run won / the ledger already holds the message
+    public const DELAYED       = 'delayed';        // the central pause: nothing written, retried on a later run
+    public const OPTED_OUT     = 'opted_out';      // the person's own choice: recorded as a skipped ledger row, never retried
+    public const NOT_ELIGIBLE  = 'not_eligible';   // the program no longer qualifies (cancelled, unpublished, deleted, postponed...)
+    public const NOT_QUALIFIED = 'not_qualified';  // the participant no longer qualifies (attendance changed, registration ended)
 
     /** @return 'workshop'|'course' */
     public static function kindOf(Course $course): string
@@ -59,7 +83,32 @@ class ProgramEvaluationService
     }
 
     /**
-     * Is this program ready for its evaluation RIGHT NOW? Reasons when not: deleted | not_published | no_meetings | not_ended | sheets_pending.
+     * Why a program can no longer be evaluated at all (null = it still can): deleted | cancelled | not_published. «Cancelled» is the
+     * legacy `cancelled` status, or every meeting cancelled; a program with no meeting rows yet is not «cancelled».
+     */
+    public static function unavailableReason(?Course $course): ?string
+    {
+        if ($course === null || $course->trashed()) {
+            return 'deleted';
+        }
+        if (strtolower(trim((string) $course->status)) === 'cancelled') {
+            return 'cancelled';
+        }
+        if (! ProgramPublication::isPublished((string) $course->status)) {
+            return 'not_published';
+        }
+
+        $meetings = ProgramOccurrence::query()->where('course_id', $course->id);
+        if ((clone $meetings)->exists() && ! (clone $meetings)->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)->exists()) {
+            return 'cancelled';
+        }
+
+        return null;
+    }
+
+    /**
+     * Is this program ready for its evaluation RIGHT NOW? Reasons when not: deleted | cancelled | not_published | no_meetings | not_ended | sheets_pending.
+     * This is the pure publication / schedule / sheets verdict; issuability() adds the «no retroactive invitation» rule.
      *
      * @return array{eligible: bool, reason: ?string, last_end: ?CarbonInterface}
      */
@@ -67,11 +116,9 @@ class ProgramEvaluationService
     {
         $now ??= now();
 
-        if ($course->trashed()) {
-            return $this->verdict(false, 'deleted');
-        }
-        if ($course->status !== 'published') {
-            return $this->verdict(false, 'not_published');
+        $blocked = self::unavailableReason($course);
+        if ($blocked !== null) {
+            return $this->verdict(false, $blocked);
         }
 
         $occurrences = ProgramOccurrence::query()
@@ -101,6 +148,69 @@ class ProgramEvaluationService
         }
 
         return $this->verdict(true, null, $lastEnd);
+    }
+
+    /**
+     * Was the program's LAST (non-cancelled) meeting known to the journey BEFORE it ended? False for a meeting backfilled after the
+     * fact: that program finished before the evaluation existed and is never evaluated retroactively.
+     */
+    public function endedLive(Course $course): bool
+    {
+        $live = ProgramOccurrence::query()->where('course_id', $course->id)->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)->get(['ends_at', 'created_at']);
+        $lastEnd = $live->max('ends_at');
+        if ($lastEnd === null) {
+            return false;
+        }
+
+        return $live->contains(fn (ProgramOccurrence $o) => $o->ends_at->equalTo($lastEnd) && $o->created_at !== null && $o->created_at->lessThan($o->ends_at));
+    }
+
+    /**
+     * eligibility() plus the no-retroactive rule. Extra reason: `retroactive`. This is what the command and issue() obey.
+     *
+     * @return array{eligible: bool, reason: ?string, last_end: ?CarbonInterface}
+     */
+    public function issuability(Course $course, ?CarbonInterface $now = null): array
+    {
+        $verdict = $this->eligibility($course, $now);
+        if ($verdict['eligible'] && ! $this->endedLive($course)) {
+            return $this->verdict(false, 'retroactive', $verdict['last_end']);
+        }
+
+        return $verdict;
+    }
+
+    /**
+     * Does this person still qualify? Confirmed present / late in at least one non-cancelled meeting (the sheet rows, or the legacy
+     * attendance of a meeting that has no sheet rows at all), AND not holding only registrations that ended (a person with no
+     * registration row at all, like a walk-in the instructor confirmed, still qualifies).
+     */
+    public function stillQualifies(Course $course, User $user): bool
+    {
+        $occurrences = ProgramOccurrence::query()->where('course_id', $course->id)->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED);
+
+        $attended = ProgramAttendance::query()
+            ->where('user_id', $user->id)->whereIn('status', ProgramAttendance::ATTENDED)
+            ->whereIn('occurrence_id', (clone $occurrences)->select('id'))->exists();
+
+        if (! $attended) {
+            $legacySessions = (clone $occurrences)->whereNotNull('course_session_id')->whereNotIn('id', ProgramAttendance::query()->select('occurrence_id'))->pluck('course_session_id');
+            $attended = $legacySessions->isNotEmpty()
+                && \App\Models\Attendance::query()->whereIn('course_session_id', $legacySessions)->where('user_id', $user->id)->whereIn('status', ProgramAttendance::ATTENDED)->exists();
+        }
+        if (! $attended) {
+            return false;
+        }
+
+        return $this->registrationAllows($course, $user);
+    }
+
+    /** No registration row at all (a walk-in the instructor confirmed) or at least one that is still active; never only ended ones. */
+    private function registrationAllows(Course $course, User $user): bool
+    {
+        $registrations = Registration::query()->forStudent($user)->where('course_id', $course->id);
+
+        return ! (clone $registrations)->exists() || (clone $registrations)->activeEnrollment()->exists();
     }
 
     /**
@@ -154,6 +264,7 @@ class ProgramEvaluationService
             ->whereNotIn('user_id', function ($q) use ($course) {
                 $q->select('user_id')->from('program_evaluation_invitations')->where('course_id', $course->id);
             })
+            ->whereNotIn('user_id', $this->optedOutUserIds($course))
             ->distinct()
             ->pluck('user_id');
 
@@ -165,31 +276,71 @@ class ProgramEvaluationService
             ->whereNotIn('id', ProgramAttendance::query()->select('occurrence_id'))
             ->pluck('course_session_id');
         if ($legacy->isNotEmpty()) {
-            $already = ProgramEvaluationInvitation::query()->where('course_id', $course->id)->pluck('user_id');
+            $already = ProgramEvaluationInvitation::query()->where('course_id', $course->id)->pluck('user_id')->merge($this->optedOutUserIds($course)->all());
             $ids = $ids->merge(
                 \App\Models\Attendance::query()->whereIn('course_session_id', $legacy)->whereIn('status', ProgramAttendance::ATTENDED)
                     ->whereNotIn('user_id', $already)->distinct()->pluck('user_id'),
             )->unique()->values();
         }
 
-        return User::query()->whereIn('id', $ids)->orderBy('id')->get();
+        return User::query()->whereIn('id', $ids)->orderBy('id')->get()
+            ->filter(fn (User $u) => $this->registrationAllows($course, $u))->values();
     }
 
     /**
-     * Programs whose last meeting ended long enough ago AND that still have a confirmed participant without an invitation. A cheap
-     * pre-filter only: eligibility() is re-checked per program from the current data.
+     * People whose invitation was recorded as `skipped` (their own email choice): they are not tried again.
+     *
+     * @return \Illuminate\Support\Collection<int, int>
+     */
+    private function optedOutUserIds(Course $course)
+    {
+        return ProgramNotification::query()
+            ->where('type', self::TYPE)->where('course_id', $course->id)->where('status', ProgramNotification::SKIPPED)
+            ->whereNotNull('recipient_user_id')->pluck('recipient_user_id');
+    }
+
+    /**
+     * Programs whose last (non-cancelled) meeting ended long enough ago, was known to the journey BEFORE it ended (no retroactive
+     * invitations), AND that still have a confirmed participant without an invitation. A cheap pre-filter only: issuability() is
+     * re-checked per program from the current data.
      *
      * @return list<int>
      */
     public function candidateCourseIds(?int $onlyCourse = null, ?CarbonInterface $now = null): array
     {
-        $cutoff = ($now ?? now())->clone()->utc()->subMinutes(self::delayMinutes())->format('Y-m-d H:i:s');
+        return $this->pendingCourseIds($onlyCourse, $now ?? now(), live: true);
+    }
+
+    /**
+     * How many published programs would be candidates but for the no-retroactive rule (their last meeting was backfilled after it
+     * ended). Reported by the command, so «why did nothing go out for the old programs» has an answer.
+     */
+    public function retroactiveCourseCount(?int $onlyCourse = null, ?CarbonInterface $now = null): int
+    {
+        $ids = $this->pendingCourseIds($onlyCourse, $now ?? now(), live: false);
+        if ($ids === []) {
+            return 0;
+        }
+
+        return Course::query()->whereIn('id', $ids)->whereIn('status', ProgramPublication::PUBLISHED_STATUSES)->count();
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function pendingCourseIds(?int $onlyCourse, CarbonInterface $now, bool $live): array
+    {
+        $cutoff = $now->clone()->utc()->subMinutes(self::delayMinutes())->format('Y-m-d H:i:s');
+
+        // «live»: the latest end among the meetings that existed BEFORE they ended is the program's latest end
+        $liveLast = 'MAX(CASE WHEN created_at < ends_at THEN ends_at END)';
 
         $ended = ProgramOccurrence::query()
             ->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)
             ->when($onlyCourse, fn ($q) => $q->where('course_id', $onlyCourse))
             ->groupBy('course_id')
             ->havingRaw('MAX(ends_at) <= ?', [$cutoff])
+            ->havingRaw($live ? "{$liveLast} = MAX(ends_at)" : "({$liveLast} IS NULL OR {$liveLast} <> MAX(ends_at))")
             ->pluck('course_id');
 
         if ($ended->isEmpty()) {
@@ -206,6 +357,13 @@ class ProgramEvaluationService
                     ->whereColumn('i.course_id', 'o.course_id')
                     ->whereColumn('i.user_id', 'a.user_id');
             })
+            ->whereNotExists(function ($q) {
+                // a person who opted out is settled for good (their `skipped` ledger row), so they do not keep the program a candidate
+                $q->select(DB::raw(1))->from('program_notifications as n')
+                    ->where('n.type', self::TYPE)->where('n.status', ProgramNotification::SKIPPED)
+                    ->whereColumn('n.course_id', 'o.course_id')
+                    ->whereColumn('n.recipient_user_id', 'a.user_id');
+            })
             ->distinct()
             ->orderBy('o.course_id')
             ->pluck('o.course_id')
@@ -216,12 +374,13 @@ class ProgramEvaluationService
     /**
      * One pass of the command.
      *
-     * @return array{courses: int, eligible: int, skipped: array<int, string>, sent: int, duplicates: int, failed: int, recipients: int}
+     * @return array{courses: int, eligible: int, skipped: array<int, string>, sent: int, duplicates: int, failed: int, recipients: int, delayed: int, opted_out: int, dropped: int, retroactive: int}
      */
     public function run(?int $onlyCourse = null, bool $dryRun = false, ?CarbonInterface $now = null): array
     {
         $now ??= now();
-        $stats = ['courses' => 0, 'eligible' => 0, 'skipped' => [], 'sent' => 0, 'duplicates' => 0, 'failed' => 0, 'recipients' => 0];
+        $stats = ['courses' => 0, 'eligible' => 0, 'skipped' => [], 'sent' => 0, 'duplicates' => 0, 'failed' => 0, 'recipients' => 0,
+            'delayed' => 0, 'opted_out' => 0, 'dropped' => 0, 'retroactive' => $this->retroactiveCourseCount($onlyCourse, $now)];
 
         foreach ($this->candidateCourseIds($onlyCourse, $now) as $courseId) {
             $course = Course::withTrashed()->find($courseId);
@@ -231,7 +390,7 @@ class ProgramEvaluationService
             $stats['courses']++;
 
             // re-read from the CURRENT schedule / status / sheets: a program that moved, was cancelled or lost approval since is skipped
-            $verdict = $this->eligibility($course, $now);
+            $verdict = $this->issuability($course, $now);
             if (! $verdict['eligible']) {
                 $stats['skipped'][$courseId] = (string) $verdict['reason'];
 
@@ -248,8 +407,13 @@ class ProgramEvaluationService
             $template = ProgramEvaluationTemplate::current(self::kindOf($course));
             foreach ($recipients as $user) {
                 try {
-                    $created = $this->issue($course, $user, $template, $now);
-                    $created ? $stats['sent']++ : $stats['duplicates']++;
+                    match ($this->issueOutcome($course, $user, $template, $now)) {
+                        self::ISSUED    => $stats['sent']++,
+                        self::DELAYED   => $stats['delayed']++,
+                        self::OPTED_OUT => $stats['opted_out']++,
+                        self::NOT_ELIGIBLE, self::NOT_QUALIFIED => $stats['dropped']++,
+                        default         => $stats['duplicates']++,
+                    };
                 } catch (Throwable $e) {
                     $stats['failed']++;
                     Log::error('program.evaluation.send_failed', ['course_id' => $course->id, 'user_id' => $user->id, 'error' => $e->getMessage()]);
@@ -261,26 +425,64 @@ class ProgramEvaluationService
     }
 
     /**
-     * Create the invitation of ONE participant and send its mail. Returns true when THIS call created it (and so sent the mail), false
-     * when it already existed (another run won the race, or it was issued before).
+     * Create the invitation of ONE participant and send its mail. Returns true only when THIS call created it (and so sent the mail).
+     * See issueOutcome() for the reason behind a false.
      */
     public function issue(Course $course, User $user, ?ProgramEvaluationTemplate $template = null, ?CarbonInterface $now = null): bool
     {
+        return $this->issueOutcome($course, $user, $template, $now) === self::ISSUED;
+    }
+
+    /**
+     * One attempt, decided from the CURRENT data inside the transaction that writes the invitation (the program is re-read, locked and
+     * re-judged, so a program cancelled / unpublished / deleted / postponed after the candidate query gets nothing):
+     *   ISSUED         the invitation, its ledger row and its mail were created together
+     *   DUPLICATE      already invited, a concurrent run won the unique key, or the ledger already holds this exact message
+     *   NOT_ELIGIBLE   the program no longer qualifies (issuability())
+     *   NOT_QUALIFIED  the person no longer qualifies (attendance changed, registration ended)
+     *   DELAYED        the central pause (or a central default of off): nothing is written, a later run tries again
+     *   OPTED_OUT      the person's own choice: one `skipped` ledger row, no invitation, never retried
+     *
+     * @return 'issued'|'duplicate'|'delayed'|'opted_out'|'not_eligible'|'not_qualified'
+     */
+    public function issueOutcome(Course $course, User $user, ?ProgramEvaluationTemplate $template = null, ?CarbonInterface $now = null): string
+    {
         $now ??= now();
-        $kind = self::kindOf($course);
-        $template ??= ProgramEvaluationTemplate::current($kind);
 
         if (ProgramEvaluationInvitation::query()->where('course_id', $course->id)->where('user_id', $user->id)->exists()) {
-            return false;
+            return self::DUPLICATE;
         }
 
         $token = Str::random(48);
 
         try {
-            return (bool) DB::transaction(function () use ($course, $user, $template, $kind, $token, $now) {
+            return (string) DB::transaction(function () use ($course, $user, $template, $token, $now) {
+                // the program as it is NOW (the caller's copy may be minutes old), locked against a concurrent edit
+                $current = Course::withTrashed()->whereKey($course->id)->lockForUpdate()->first();
+                if ($current === null || ! $this->issuability($current, $now)['eligible']) {
+                    return self::NOT_ELIGIBLE;
+                }
+                if (! $this->stillQualifies($current, $user)) {
+                    return self::NOT_QUALIFIED;
+                }
+
+                // the recipient's email choice, decided BEFORE anything is consumed (EmailService would answer a log id for a skipped
+                // message too, which made an unsent invitation look sent)
+                $decision = EmailDeliveryPolicy::decide(self::TYPE, $user);
+                if (! $decision['send']) {
+                    if (in_array($decision['source'], [EmailDeliveryPolicy::SOURCE_PAUSED, EmailDeliveryPolicy::SOURCE_DEFAULT_OFF], true)) {
+                        return self::DELAYED;
+                    }
+
+                    return $this->recordOptOut($current, $user, (string) $decision['source']) ? self::OPTED_OUT : self::DUPLICATE;
+                }
+
+                $kind     = self::kindOf($current);
+                $template ??= ProgramEvaluationTemplate::current($kind);
+
                 // the questions of THIS program are frozen here: a later template version never changes what was asked
                 ProgramEvaluationInvitation::query()->create([
-                    'course_id'          => $course->id,
+                    'course_id'          => $current->id,
                     'user_id'            => $user->id,
                     'template_id'        => $template?->id,
                     'questions_snapshot' => $template?->questions ?? ProgramEvaluationQuestions::forKind($kind),
@@ -289,22 +491,47 @@ class ProgramEvaluationService
                     'expires_at'         => $now->clone()->addDays(self::expiresDays()),
                 ]);
 
-                $row = $this->sendMail($course, $user, $kind, $token);
+                $row = $this->sendMail($current, $user, $kind, $token);
                 if ($row === null) {
                     // the ledger already holds this exact message: nobody may hold an invitation whose link was never mailed
                     throw new EvaluationLedgerDuplicate();
                 }
 
-                return true;
+                return self::ISSUED;
             });
         } catch (QueryException $e) {
             if ($this->isUniqueViolation($e)) {
-                return false;   // a concurrent run created it first and sends it
+                return self::DUPLICATE;   // a concurrent run created it first and sends it
             }
             throw $e;
         } catch (EvaluationLedgerDuplicate) {
-            return false;
+            return self::DUPLICATE;
         }
+    }
+
+    /** One final `skipped` ledger row for a person who switched this mail off. False when the ledger already holds the message. */
+    private function recordOptOut(Course $course, User $user, string $source): bool
+    {
+        try {
+            ProgramNotification::query()->create([
+                'course_id'         => $course->id,
+                'type'              => self::TYPE,
+                'recipient_user_id' => $user->id,
+                'recipient_email'   => mb_strtolower(trim((string) $user->email)),
+                'dedupe_key'        => mb_substr('evaluation:'.$course->id.':'.$user->id, 0, 190),
+                'payload'           => ['kind' => self::kindOf($course)],
+                'status'            => ProgramNotification::SKIPPED,
+                'attempts'          => 0,
+                'error'             => $source,
+            ]);
+        } catch (QueryException $e) {
+            if ($this->isUniqueViolation($e)) {
+                return false;
+            }
+            throw $e;
+        }
+
+        return true;
     }
 
     private function sendMail(Course $course, User $user, string $kind, string $token): ?ProgramNotification

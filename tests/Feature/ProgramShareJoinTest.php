@@ -454,6 +454,31 @@ class ProgramShareJoinTest extends TestCase
         $this->assertSame(2, ProgramJoinAttempt::query()->where('user_id', $user->id)->count());
     }
 
+    public function test_a_hidden_meeting_and_another_class_s_meeting_stay_closed_to_an_enrolled_participant(): void
+    {
+        $course = $this->course(['meeting_link' => 'https://meet.example.test/course-room-secret-123']);
+        $user = $this->user();
+        $this->enroll($user, $course);
+
+        $hidden = $this->occurrence($course, '2026-09-10 12:05:00', '2026-09-10 13:00:00');
+        $hidden->forceFill(['course_session_id' => CourseSession::query()->create(['course_id' => $course->id, 'title' => 'مخفي', 'status' => 'scheduled', 'is_visible' => false])->id])->save();
+
+        $groupOwner = $this->user();
+        $group = \App\Models\ClassGroup::create(['course_id' => $course->id, 'level_code' => 'B1', 'name' => 'B1', 'capacity' => 10, 'status' => 'active']);
+        \App\Models\ClassGroupStudent::query()->create(['class_group_id' => $group->id, 'user_id' => $groupOwner->id, 'status' => 'assigned']);
+        $classed = $this->occurrence($course, '2026-09-10 12:06:00', '2026-09-10 13:00:00');
+        $classed->forceFill(['course_session_id' => CourseSession::query()->create(['course_id' => $course->id, 'title' => 'صف', 'status' => 'scheduled', 'class_group_id' => $group->id])->id])->save();
+
+        Sanctum::actingAs($user);
+        $this->postJson("/api/programs/{$course->slug}/sessions/{$hidden->code}/join")->assertNotFound()->assertJsonPath('code', 'NOT_AVAILABLE');
+        $this->postJson("/api/programs/{$course->slug}/sessions/{$classed->code}/join")->assertForbidden()->assertJsonPath('code', 'NOT_ENROLLED');
+        $this->assertSame(0, ProgramJoinAttempt::query()->count());
+
+        Sanctum::actingAs($groupOwner);
+        $this->enroll($groupOwner, $course);
+        $this->postJson("/api/programs/{$course->slug}/sessions/{$classed->code}/join")->assertOk();
+    }
+
     public function test_a_meeting_of_another_program_is_not_joinable_through_this_one(): void
     {
         $mine = $this->course();
@@ -495,6 +520,60 @@ class ProgramShareJoinTest extends TestCase
         Sanctum::actingAs($this->user());
         foreach (['/api/workshops', "/api/workshops/{$course->slug}", '/api/programs?type=workshop', "/api/programs/{$course->slug}/share"] as $url) {
             $this->assertNoLink($this->getJson($url)->getContent());
+        }
+    }
+
+    // ── publication statuses and ended programs ──────────────────────────────
+
+    public static function publishedStatuses(): array
+    {
+        return ['published' => ['published'], 'active (legacy route)' => ['active']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('publishedStatuses')]
+    public function test_a_program_published_under_either_status_has_a_share_page(string $status): void
+    {
+        $course = $this->workshop(['status' => $status]);
+        $this->occurrence($course);
+
+        $this->share($course)->assertOk()->assertJsonPath('action.type', 'login');
+
+        $user = $this->user();
+        $this->enroll($user, $course);
+        Sanctum::actingAs($user);
+        $this->share($course)->assertOk()->assertJsonPath('action.type', 'wait');
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('publishedStatuses')]
+    public function test_an_ended_program_keeps_its_page_for_visitors_and_participants_while_joining_stays_closed(string $status): void
+    {
+        $course = $this->workshop(['status' => $status]);
+        $past   = $this->occurrence($course, '2026-09-01 10:00:00', '2026-09-01 11:00:00');
+
+        // a visitor: the page answers 200 (never 404) with the program and its (past) meeting, the action says it ended
+        $this->share($course)->assertOk()->assertJsonPath('program.slug', $course->slug)->assertJsonPath('action.type', 'ended')
+            ->assertJsonPath('occurrences.0.code', $past->code);
+        $this->share($course, $past->code)->assertOk()->assertJsonPath('action.type', 'ended');
+
+        // a participant
+        $user = $this->user();
+        $this->enroll($user, $course);
+        Sanctum::actingAs($user);
+        $this->share($course)->assertOk()->assertJsonPath('action.type', 'ended')->assertJsonPath('viewer.registration_status', 'registered');
+        $this->share($course, $past->code)->assertOk()->assertJsonPath('action.type', 'ended');
+
+        // joining is closed after the last meeting ended, and nothing is recorded
+        $this->postJson("/api/programs/{$course->slug}/join")->assertStatus(409)->assertJsonPath('code', 'ENDED');
+        $this->postJson("/api/programs/{$course->slug}/sessions/{$past->code}/join")->assertStatus(409)->assertJsonPath('code', 'ENDED');
+        $this->assertSame(0, ProgramJoinAttempt::query()->count());
+    }
+
+    public function test_an_unpublished_or_cancelled_status_is_still_not_public(): void
+    {
+        foreach (['draft', 'archived', 'cancelled'] as $status) {
+            $course = $this->workshop(['status' => $status]);
+            $this->occurrence($course, '2026-09-01 10:00:00', '2026-09-01 11:00:00');
+            $this->share($course)->assertNotFound();
         }
     }
 }

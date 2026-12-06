@@ -152,6 +152,16 @@ class ProgramNotificationSender
             return ProgramNotification::FAILED;
         }
 
+        // EmailService also returns the id of the audit row it writes for a message the SETTINGS stopped (the central pause, the person's
+        // own «متوقف», a central default that is off): status skipped_*, nothing is queued. That is a FINAL outcome, not «queued»: the row
+        // is skipped now (with the log id, so nothing ever dispatches it again) instead of waiting for refresh() to notice.
+        $log = NotificationLog::query()->find($logId);
+        if ($log !== null && str_starts_with((string) $log->status, 'skipped')) {
+            $row->update(['status' => ProgramNotification::SKIPPED, 'notification_log_id' => $logId, 'error' => (string) $log->status]);
+
+            return ProgramNotification::SKIPPED;
+        }
+
         $row->update(['status' => ProgramNotification::QUEUED, 'notification_log_id' => $logId, 'error' => null]);
 
         return ProgramNotification::QUEUED;

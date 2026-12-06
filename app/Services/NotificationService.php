@@ -1163,7 +1163,8 @@ class NotificationService
         string $courseTitle,
         string $sessionTitle,
         string $status,
-        int $courseId
+        int $courseId,
+        ?string $idempotencyKey = null
     ): void {
         $statusLabel = match ($status) {
             'present' => 'حاضر ✓',
@@ -1190,7 +1191,7 @@ class NotificationService
                 'action_url'  => "/dashboard/student/attendance",
                 'icon'        => 'clipboard-check',
                 'color'       => $color,
-            ]
+            ] + ($idempotencyKey !== null ? ['idempotency_key' => $idempotencyKey] : [])
         );
     }
 
@@ -1199,7 +1200,7 @@ class NotificationService
      * Triggered by: SessionAttendanceController::update() when a save
      * results in the student's most recent attendance rows all being absent.
      */
-    public static function repeatedAbsence(int $studentUserId, string $courseTitle, int $consecutiveAbsences, int $courseId): void
+    public static function repeatedAbsence(int $studentUserId, string $courseTitle, int $consecutiveAbsences, int $courseId, ?string $idempotencyKey = null): void
     {
         self::send($studentUserId, 'attendance_repeated_absence',
             'غياب متكرر',
@@ -1208,7 +1209,7 @@ class NotificationService
                 'entity_type' => 'course', 'entity_id' => $courseId,
                 'action_url'  => '/dashboard/student/attendance',
                 'icon' => 'exclamation-triangle', 'color' => 'red',
-            ]
+            ] + ($idempotencyKey !== null ? ['idempotency_key' => $idempotencyKey] : [])
         );
     }
 
@@ -1220,7 +1221,7 @@ class NotificationService
      * fires just because attendance is currently fine (that would spam a
      * student who was never at risk).
      */
-    public static function attendanceRecovered(int $studentUserId, string $courseTitle, int $newPercentage, int $courseId): void
+    public static function attendanceRecovered(int $studentUserId, string $courseTitle, int $newPercentage, int $courseId, ?string $idempotencyKey = null): void
     {
         self::send($studentUserId, 'attendance_recovered',
             'تحسّنت نسبة حضورك',
@@ -1229,7 +1230,7 @@ class NotificationService
                 'entity_type' => 'course', 'entity_id' => $courseId,
                 'action_url'  => '/dashboard/student/attendance',
                 'icon' => 'check-circle', 'color' => 'green',
-            ]
+            ] + ($idempotencyKey !== null ? ['idempotency_key' => $idempotencyKey] : [])
         );
     }
 
@@ -1239,7 +1240,7 @@ class NotificationService
      * Triggered by: SessionAttendanceController::update() only on the FIRST
      * save that creates the AttendanceLock, not on subsequent admin edits.
      */
-    public static function classAttendanceCompleted(int $instructorUserId, string $courseTitle, string $sessionTitle, int $presentCount, int $totalCount, int $courseId): void
+    public static function classAttendanceCompleted(int $instructorUserId, string $courseTitle, string $sessionTitle, int $presentCount, int $totalCount, int $courseId, ?string $idempotencyKey = null): void
     {
         self::send($instructorUserId, 'class_attendance_completed',
             'تم إنهاء تسجيل الحضور',
@@ -1248,7 +1249,7 @@ class NotificationService
                 'entity_type' => 'course', 'entity_id' => $courseId,
                 'action_url'  => '/dashboard/instructor/attendance',
                 'icon' => 'clipboard-check', 'color' => 'blue',
-            ]
+            ] + ($idempotencyKey !== null ? ['idempotency_key' => $idempotencyKey] : [])
         );
     }
 
@@ -1257,7 +1258,7 @@ class NotificationService
      * dropped below the platform's warning threshold.
      * Triggered by: SessionAttendanceController::update().
      */
-    public static function lowAttendanceWarning(int $studentUserId, string $courseTitle, int $attendancePercentage, int $courseId): void
+    public static function lowAttendanceWarning(int $studentUserId, string $courseTitle, int $attendancePercentage, int $courseId, ?string $idempotencyKey = null): void
     {
         self::send($studentUserId, 'attendance_low_warning',
             'تحذير: نسبة حضور منخفضة',
@@ -1266,7 +1267,7 @@ class NotificationService
                 'entity_type' => 'course', 'entity_id' => $courseId,
                 'action_url'  => '/dashboard/student/attendance',
                 'icon' => 'exclamation-circle', 'color' => 'orange',
-            ]
+            ] + ($idempotencyKey !== null ? ['idempotency_key' => $idempotencyKey] : [])
         );
     }
 
@@ -2064,6 +2065,54 @@ class NotificationService
                 .($url ? ' اضغط لمراجعتها.' : ''),
             // Class A — one invitation is completed once; the key is stable per invitation.
             self::assignmentExtra('course', $courseId, NotificationIdempotencyKey::forEntity('instructor_invitation_completed', $invitationId), $url, 'check-circle', 'green', null)
+        );
+    }
+
+    // ── Program journey: the schedule notice in the bell ─────────────────────
+    //
+    // ProgramLifecycle::deliverOne writes ONE of these per ledger row (program_notifications), next to the mail. `$ledgerKey` is the
+    // row's dedupe_key (versioned: confirm:{course}:{user}:v{n} / update:{course}:u{user}:v{n} / reg:{registration}), so a retry, the
+    // reconcile command or a second delivery job finds the notice already there, while a later announced version is a new notice.
+    // `$when` is already worked out in the RECIPIENT's zone; `$url` is the EMC program page, never the external meeting link. The
+    // personal email choice and the central email pause do not apply here (they are email-only).
+
+    /** The schedule of a program was confirmed (the instructor, or a participant who registered before the confirmation). */
+    public static function programScheduleConfirmed(int $userId, int $courseId, string $courseTitle, string $kindLabel, string $when, string $ledgerKey, string $url, bool $forInstructor = false): void
+    {
+        $title = self::shortTitle($courseTitle);
+
+        self::send($userId, 'program_schedule_confirmed',
+            $forInstructor ? 'اعتُمد جدول برنامجك' : 'تأكيد موعد البرنامج',
+            ($forInstructor ? "تم اعتماد {$kindLabel} \"{$title}\". " : "تم تأكيد موعد {$kindLabel} \"{$title}\" الذي سجّلت فيه. ").$when,
+            [
+                'entity_type'     => 'course',
+                'entity_id'       => $courseId,
+                // Class C — one per announced version and recipient: the key is the ledger row's own versioned key.
+                'idempotency_key' => NotificationIdempotencyKey::fromComponents('program_schedule_confirmed', [$ledgerKey]),
+                'action_url'      => $url,
+                'icon'            => 'calendar-check',
+                'color'           => 'green',
+            ]
+        );
+    }
+
+    /** The schedule of a confirmed program changed (the instructor and every active registrant who does not already hold it). */
+    public static function programScheduleUpdated(int $userId, int $courseId, string $courseTitle, string $kindLabel, string $when, string $ledgerKey, string $url): void
+    {
+        $title = self::shortTitle($courseTitle);
+
+        self::send($userId, 'program_schedule_updated',
+            'تغيّر موعد البرنامج',
+            "تغيّر موعد {$kindLabel} \"{$title}\". ".$when,
+            [
+                'entity_type'     => 'course',
+                'entity_id'       => $courseId,
+                // Class C — one per announced version and recipient (A -> B -> A -> B is three distinct notices).
+                'idempotency_key' => NotificationIdempotencyKey::fromComponents('program_schedule_updated', [$ledgerKey]),
+                'action_url'      => $url,
+                'icon'            => 'calendar-clock',
+                'color'           => 'amber',
+            ]
         );
     }
 

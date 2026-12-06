@@ -14,6 +14,11 @@ use Illuminate\Support\Facades\DB;
  * emailed link; only its SHA-256 is stored, so the lookup is by hash (an unknown token and a wrong one are indistinguishable).
  *
  * Answers are validated against the invitation's own questions_snapshot, never against the current template.
+ *
+ * `state` of an invitation, in the order it is judged: answered (stored for good, whatever happens to the program afterwards) ->
+ * expired -> unavailable -> open -> (a link nobody issued) invalid. UNAVAILABLE means the program was cancelled, deleted or is
+ * unpublished RIGHT NOW: an unanswered invitation does not work while that lasts (inspect shows no questions, submit writes nothing);
+ * nothing is deleted, so republishing the program makes the same link work again until it expires.
  */
 class ProgramEvaluationAnswerService
 {
@@ -21,6 +26,9 @@ class ProgramEvaluationAnswerService
     public const ANSWERED = 'answered';
     public const EXPIRED  = 'expired';
     public const INVALID  = 'invalid';
+    public const UNAVAILABLE = 'unavailable';
+
+    public const UNAVAILABLE_MESSAGE_AR = 'هذا التقييم غير متاح حاليًا لأن البرنامج أُلغي أو أُوقف. إن أُعيد نشر البرنامج يعمل الرابط نفسه من جديد حتى تنتهي صلاحيته.';
 
     public const DEFAULT_TEXT_LIMIT = 2000;
 
@@ -44,6 +52,9 @@ class ProgramEvaluationAnswerService
         }
         if ($invitation->expires_at !== null && $invitation->expires_at->lessThanOrEqualTo(now())) {
             return self::EXPIRED;
+        }
+        if (ProgramEvaluationService::unavailableReason(Course::withTrashed()->find($invitation->course_id)) !== null) {
+            return self::UNAVAILABLE;
         }
 
         return self::OPEN;
@@ -70,14 +81,14 @@ class ProgramEvaluationAnswerService
             'code'      => $state === self::OPEN ? null : strtoupper($state),
             'program'   => $course ? ['title' => (string) $course->title, 'kind' => ProgramEvaluationService::kindOf($course)] : null,
             'questions' => $state === self::OPEN ? $this->publicQuestions($invitation) : [],
-        ];
+        ] + ($state === self::UNAVAILABLE ? ['message_ar' => self::UNAVAILABLE_MESSAGE_AR] : []);
     }
 
     /**
      * Validate and store the single response.
      *
      * @param  array<string, mixed>  $answers
-     * @return array{status: 'created'|'invalid'|'answered'|'expired'|'rejected', errors?: array<string, list<string>>}
+     * @return array{status: 'created'|'invalid'|'answered'|'expired'|'unavailable'|'rejected', errors?: array<string, list<string>>}
      */
     public function submit(string $token, array $answers): array
     {

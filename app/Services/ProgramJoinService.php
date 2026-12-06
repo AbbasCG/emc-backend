@@ -104,6 +104,18 @@ class ProgramJoinService
             throw new ProgramJourneyException('NOT_ENROLLED', 'لا يوجد تسجيل فعّال لحسابك في هذا البرنامج. سجّل أولًا ثم عد للانضمام.', 403);
         }
 
+        // a meeting that is not for everybody enrolled stays closed to the others: a hidden curriculum session, and a class-scoped one for
+        // a participant who is not an active member of that class (the old live-session payload enforced this; the shared join path must too)
+        $session = $occurrence->courseSession;
+        if ($session !== null) {
+            if ($session->is_visible === false) {
+                throw new ProgramJourneyException('NOT_AVAILABLE', 'هذا اللقاء غير متاح حاليًا.', 404);
+            }
+            if ($session->class_group_id !== null && ! \App\Models\ClassGroupStudent::query()->where('class_group_id', $session->class_group_id)->where('user_id', $user->id)->whereIn('status', \App\Models\ClassGroupStudent::ACTIVE_STATUSES)->exists()) {
+                throw new ProgramJourneyException('NOT_ENROLLED', 'هذا اللقاء مخصّص لصف آخر.', 403);
+            }
+        }
+
         if ($occurrence->isCancelled()) {
             throw new ProgramJourneyException('CANCELLED', 'أُلغي هذا اللقاء.', 409);
         }

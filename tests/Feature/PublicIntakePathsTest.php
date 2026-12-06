@@ -63,5 +63,8 @@ class PublicIntakePathsTest extends TestCase
         $this->postJson('/api/contact', [], $spa)->assertStatus(422);              // exempt: reaches validation
         $this->postJson('/api/volunteer-requests', [], $spa)->assertStatus(422);
         $this->postJson('/api/forms/does-not-exist/submit', [], $spa)->assertNotFound();
+        // the emailed evaluation link is opened by a person with no session: a CSRF 419 there would make the link unusable
+        $this->postJson('/api/program-evaluations/inspect', [], $spa)->assertStatus(422);
+        $this->postJson('/api/program-evaluations/submit', [], $spa)->assertStatus(422);
     }
 }

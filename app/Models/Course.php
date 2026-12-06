@@ -54,7 +54,7 @@ class Course extends Model
     {
         $changed = fn (string $field): bool => $created ? filled($this->{$field}) : $this->wasChanged($field);
 
-        if ($changed('status') && $this->status === 'published') {
+        if ($changed('status') && \App\Support\ProgramPublication::isPublished($this->status)) {
             return \App\Services\ProgramLifecycle::CAUSE_PUBLISH;
         }
         if ($changed('finance_approval_status') && $this->finance_approval_status === 'approved') {
@@ -97,7 +97,7 @@ class Course extends Model
         static::created(function (Course $course) {
             $occurrences = app(\App\Services\ProgramOccurrenceService::class);
             $occurrences->guard(fn () => $occurrences->syncFromCourse($course));
-            if ($course->status === 'published') {
+            if (\App\Support\ProgramPublication::isPublished($course->status)) {
                 \App\Services\ProgramLifecycle::dispatchCourseChanged($course, $course->journeyCause(created: true));
             }
         });

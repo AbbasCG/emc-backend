@@ -183,7 +183,7 @@ class ProgramAccessHardeningTest extends TestCase
 
     // ── SEC-H2 / BUG-1: the raw link only where it is allowed ────────────────
 
-    public function test_a_registration_that_does_not_grant_access_never_carries_the_meeting_link_and_a_workshops_link_is_concealed(): void
+    public function test_a_registration_that_does_not_grant_access_never_carries_the_meeting_link_and_no_programs_link_is_handed_out(): void
     {
         $course = $this->course();
         $workshop = $this->workshop();
@@ -197,11 +197,11 @@ class ProgramAccessHardeningTest extends TestCase
         $this->assertNull($rows[$workshop->id]['course']['meeting_link'], 'a one-session workshop: only the join POST hands the link out');
         $this->assertSame(rtrim(config('program_journey.frontend_url'), '/').'/programs/'.$workshop->slug, $rows[$workshop->id]['course']['join_url']);
 
-        // a multi-meeting course keeps its legacy payload once enrollment is active
+        // a multi-meeting course is concealed the same way once enrollment is active: only the join page, never the raw link
         Registration::query()->where('course_id', $course->id)->update(['status' => 'registered']);
         $rows = collect($this->getJson('/api/student/registrations')->json('data'))->keyBy('course_id');
-        $this->assertSame(self::LINK, $rows[$course->id]['course']['meeting_link']);
-        $this->assertNull($rows[$course->id]['course']['join_url']);
+        $this->assertNull($rows[$course->id]['course']['meeting_link']);
+        $this->assertSame(rtrim(config('program_journey.frontend_url'), '/').'/programs/'.$course->slug, $rows[$course->id]['course']['join_url']);
     }
 
     // ── attendance: one truth, one identity rule ─────────────────────────────
@@ -282,9 +282,10 @@ class ProgramAccessHardeningTest extends TestCase
         $this->assertSame('present', ProgramAttendance::query()->where('occurrence_id', $occ->id)->where('user_id', $student->id)->value('status'), 'program_attendances is the truth');
         $this->assertSame(1, Attendance::query()->where('course_session_id', $session->id)->where('user_id', $student->id)->count(), 'mirrored once into the legacy table');
 
-        // the first legacy save locked the session: the program save of a non-manager is refused with the same rule
+        // the first legacy save after the start locked the session AND approved its sheet: the program save of a non-manager is refused
+        $this->assertSame(ProgramAttendanceSheet::APPROVED, ProgramAttendanceSheet::query()->where('occurrence_id', $occ->id)->value('status'));
         $this->putJson($this->url('instructor', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'absent']]])
-            ->assertStatus(423)->assertJsonPath('code', 'ATTENDANCE_LOCKED');
+            ->assertStatus(423)->assertJsonPath('code', 'ATTENDANCE_SHEET_APPROVED');
         // a manager still edits
         Sanctum::actingAs($this->user('programs_manager'));
         $this->putJson($this->url('admin', $course, $occ), ['rows' => [['user_id' => $student->id, 'status' => 'absent']]])->assertOk();

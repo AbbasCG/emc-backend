@@ -211,9 +211,9 @@ class SessionAttendanceController extends Controller
 
         [$courseId, $sessionId, $courseSessionId] = $this->sessionMeta($session);
 
-        // Instructors cannot re-edit once locked; admins bypass.
+        // Instructors cannot re-edit once locked; admins and the programs team (managers) bypass.
         $user = $request->user();
-        if (! $user->isSuperAdmin() && ! $user->isAdmin()) {
+        if (! $user->isSuperAdmin() && ! $user->isAdmin() && ! ProgramAccess::canManage($user)) {
             $existingLock = $this->findLock($sessionId, $courseSessionId);
             if ($existingLock) {
                 return response()->json([
@@ -309,7 +309,7 @@ class SessionAttendanceController extends Controller
         // writes anything, so the notification loop below can detect an
         // actual threshold crossing rather than just the current state.
         $attendanceStatsBefore = [];
-        if ($courseId) {
+        if ($courseId && $occurrence === null) {
             $statsService = app(AttendanceStatisticsService::class);
             foreach ($validated['rows'] as $row) {
                 $attendanceStatsBefore[$row['user_id']] = $statsService->forStudent((int) $row['user_id'], $courseId);
@@ -355,9 +355,13 @@ class SessionAttendanceController extends Controller
         });
 
         // Create lock on first save (instructors cannot re-edit; admins skip lock creation too).
+        // A journey meeting that has not started yet: an early save keeps the data ONLY (no lock, no approval), so the instructor or the
+        // programs team can still enter and correct it before the sheet becomes final.
+        $earlyJourneySave = $occurrence !== null && $occurrence->starts_at !== null && $occurrence->starts_at->isFuture();
+
         $lock = $this->findLock($sessionId, $courseSessionId);
-        $justFinalized = ! $lock;
-        if (! $lock) {
+        $justFinalized = ! $lock && ! $earlyJourneySave;
+        if ($justFinalized) {
             $lock = AttendanceLock::create([
                 'session_id'        => $sessionId,
                 'course_session_id' => $courseSessionId,
@@ -367,11 +371,26 @@ class SessionAttendanceController extends Controller
             $lock->load('lockedBy:id,name');
         }
 
+        // On the legacy screen the first save of a STARTED meeting is the final one (it creates the lock above), so for a journey meeting it
+        // also approves the sheet: that is the moment the students are told (once) and the evaluation may become due. An early save never
+        // gets here ($justFinalized is false), whoever saves it.
+        if ($occurrence !== null && $justFinalized) {
+            try {
+                app(ProgramAttendanceService::class)->approve($occurrence, $user, ProgramAccess::canManage($user));
+            } catch (\App\Exceptions\ProgramJourneyException) {
+                // not startable / not approvable yet: the draft sheet and the legacy lock remain
+            }
+        }
+
+        // A meeting of the program journey sends its attendance notices ONCE, when its sheet is approved
+        // (ProgramAttendanceService::approve), never per save or per correction: nothing is sent from here for it.
+        $legacyNotices = $occurrence === null ? $validated['rows'] : [];
+
         // Notify each student of their recorded attendance status.
         $courseTitle  = $session->course?->title ?? 'الدورة';
         $sessionTitle = $session->title ?? 'الجلسة';
 
-        foreach ($validated['rows'] as $row) {
+        foreach ($legacyNotices as $row) {
             NotificationService::attendanceMarked(
                 studentUserId: $row['user_id'],
                 courseTitle:   $courseTitle,
@@ -430,7 +449,7 @@ class SessionAttendanceController extends Controller
 
         // Ticket 6: fires exactly once — only on the save that creates the
         // lock, never on subsequent admin edits of already-finalized attendance.
-        if ($justFinalized && $courseId) {
+        if ($justFinalized && $courseId && $occurrence === null) {
             $instructorUserId = $session->course?->instructor?->user_id;
             if ($instructorUserId) {
                 $finalCounts = Attendance::where(function ($q) use ($sessionId, $courseSessionId) {
@@ -462,9 +481,9 @@ class SessionAttendanceController extends Controller
             'data'       => [
                 'session_id'  => $session->id,
                 'attendances' => AttendanceResource::collection($attendances),
-                'is_locked'   => true,
-                'locked_at'   => $lock->locked_at?->toIso8601String(),
-                'locked_by'   => $lock->lockedBy?->name,
+                'is_locked'   => $lock !== null,   // false after an early save of a journey meeting: it can still be corrected
+                'locked_at'   => $lock?->locked_at?->toIso8601String(),
+                'locked_by'   => $lock?->lockedBy?->name,
             ],
         ]);
     }
@@ -486,7 +505,8 @@ class SessionAttendanceController extends Controller
     {
         $user = $request->user();
 
-        if ($user->isSuperAdmin() || $user->isAdmin()) {
+        // admins and the programs team review and correct the attendance of every program (a workshop's and a course's)
+        if ($user->isSuperAdmin() || $user->isAdmin() || ProgramAccess::canManage($user)) {
             return;
         }
 

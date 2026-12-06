@@ -9,6 +9,8 @@ use App\Models\NotificationLog;
 use App\Models\Registration;
 use App\Models\User;
 use App\Services\EmailService;
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 
@@ -44,14 +46,14 @@ class SendSessionRemindersCommand extends Command
                     continue;
                 }
 
-                $enrolledUserIds = Registration::where('course_id', $session->course_id)
-                    ->whereIn('status', ['confirmed', 'active', 'approved'])
-                    ->pluck('user_id')
-                    ->unique()
-                    ->all();
+                if (in_array($session->status, ['cancelled', 'archived'], true)) {
+                    continue;
+                }
 
-                $students = User::whereIn('id', $enrolledUserIds)->whereNotNull('email')->get();
+                $students = $this->enrolledStudents((int) $session->course_id);
                 $startsAt = $session->start_at?->format('Y-m-d H:i');
+                // the participant gets the EMC page of the meeting, never the external link: that one is only released by «انضمام»
+                $joinPage = ProgramLinks::joinPageUrl($session->course, ProgramLinks::occurrenceCodes('course_session', [$session->id])[(int) $session->id] ?? null);
 
                 foreach ($students as $student) {
                     if ($this->alreadySent($student->email, $session->id, 'course_session', $windowKey)) {
@@ -68,7 +70,7 @@ class SendSessionRemindersCommand extends Command
                             $session->title,
                             $session->course->title ?? '',
                             $startsAt ?? '',
-                            $session->meeting_link,
+                            $joinPage,
                             $hoursAhead
                         ),
                         "تذكير بجلستك: {$session->title}",
@@ -99,14 +101,18 @@ class SendSessionRemindersCommand extends Command
                     continue;
                 }
 
-                $enrolledUserIds = Registration::where('course_id', $courseId)
-                    ->whereIn('status', ['confirmed', 'active', 'approved'])
-                    ->pluck('user_id')
-                    ->unique()
-                    ->all();
+                if (in_array($session->status, ['cancelled', 'archived'], true)) {
+                    continue;
+                }
 
-                $students = User::whereIn('id', $enrolledUserIds)->whereNotNull('email')->get();
+                $joinCourse = ProgramAccess::courseOfLmsSession($session);
+                if ($joinCourse === null) {
+                    continue;
+                }
+
+                $students = $this->enrolledStudents((int) $courseId);
                 $startsAt = $session->session_date->format('Y-m-d') . ' ' . $session->start_time;
+                $joinPage = ProgramLinks::joinPageUrl($joinCourse, ProgramLinks::occurrenceCodes('lms_session', [$session->id])[(int) $session->id] ?? null);
 
                 foreach ($students as $student) {
                     if ($this->alreadySent($student->email, $session->id, 'lms_session', $windowKey)) {
@@ -123,7 +129,7 @@ class SendSessionRemindersCommand extends Command
                             $session->title,
                             $session->course?->title ?? '',
                             $startsAt,
-                            $session->meeting_url,
+                            $joinPage,
                             $hoursAhead
                         ),
                         "تذكير بجلستك: {$session->title}",
@@ -136,6 +142,21 @@ class SendSessionRemindersCommand extends Command
 
         $this->info("Session reminder emails dispatched: {$sent}");
         return self::SUCCESS;
+    }
+
+    /**
+     * The accounts that hold an enrollment granting access (the platform's one definition, RegistrationStatus::activeEnrollment): a
+     * registration waiting for payment, cancelled or no-show gets no reminder. A guest registration counts through the verified account
+     * that has its email.
+     *
+     * @return \Illuminate\Support\Collection<int, User>
+     */
+    private function enrolledStudents(int $courseId): \Illuminate\Support\Collection
+    {
+        $registrations = Registration::query()->where('course_id', $courseId)->activeEnrollment()->get(['id', 'user_id', 'email']);
+        $userIds       = collect(ProgramAccess::effectiveUserIds($registrations))->filter()->unique()->values()->all();
+
+        return User::whereIn('id', $userIds)->whereNotNull('email')->get();
     }
 
     private function alreadySent(string $email, int $sessionId, string $sessionType, string $window): bool

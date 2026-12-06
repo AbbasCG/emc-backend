@@ -261,6 +261,7 @@ class InstructorCourseContentController extends Controller
         $this->authoriseByCourse($request, $session->course_id);
 
         $data = $this->validateSession($request, required: false);
+        $this->refuseMovingAHeldMeetingForward($request, $session, $data);
         $session->update($data);
 
         $fresh = $session->fresh();
@@ -749,6 +750,39 @@ class InstructorCourseContentController extends Controller
         }
 
         return $data;
+    }
+
+    /**
+     * A program meeting that has already started and has attendance recorded cannot be moved into the future by its instructor: the
+     * attendance screen treats a meeting that has not started as an early save (data only, never locked or approved), so moving a held
+     * meeting forward would keep its sheet open indefinitely. Programs management may still reschedule it.
+     */
+    private function refuseMovingAHeldMeetingForward(Request $request, CourseSession $session, array $data): void
+    {
+        if (\App\Support\ProgramAccess::canManage($request->user())) {
+            return;
+        }
+
+        $movesForward = collect(['start_at', 'end_at'])->contains(
+            fn (string $field) => ! empty($data[$field]) && \Illuminate\Support\Carbon::parse((string) $data[$field], 'UTC')->isFuture()
+        );
+        if (! $movesForward) {
+            return;
+        }
+
+        $occurrence = \App\Models\ProgramOccurrence::query()->where('course_session_id', $session->id)->first();
+        if ($occurrence === null || $occurrence->starts_at === null || $occurrence->starts_at->isFuture()) {
+            return;
+        }
+
+        $held = \App\Models\ProgramAttendance::query()->where('occurrence_id', $occurrence->id)->exists()
+            || \App\Models\Attendance::query()->where('course_session_id', $session->id)->exists();
+
+        if ($held) {
+            throw ValidationException::withMessages([
+                'start_at' => ['لا يمكن نقل لقاء بدأ وسُجّل حضوره إلى موعد لاحق. تواصل مع إدارة البرامج لتعديل الموعد.'],
+            ]);
+        }
     }
 
     /** The program journey after a session was written here (already UTC, so no wall-clock conversion): its meeting and the lifecycle. */

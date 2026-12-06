@@ -225,6 +225,20 @@ class ProgramCalendarTest extends TestCase
         $this->get(URL::signedRoute('programs.occurrence.ics', ['course' => $paid->id, 'occurrence' => $this->occurrence($paid)->id]))->assertNotFound();
     }
 
+    public function test_a_program_published_under_the_legacy_active_status_has_its_calendar_links(): void
+    {
+        $c = $this->workshop(['instructor_id' => $this->instructor()->id, 'status' => 'active']);
+        $o = $this->occurrence($c);
+
+        $this->get(URL::signedRoute('programs.occurrence.ics', ['course' => $c->id, 'occurrence' => $o->id]))->assertOk()->assertSee('BEGIN:VEVENT', false);
+
+        // an archived / cancelled one is still not public
+        foreach (['archived', 'cancelled'] as $status) {
+            $c->update(['status' => $status]);
+            $this->get(URL::signedRoute('programs.occurrence.ics', ['course' => $c->id, 'occurrence' => $o->id]))->assertNotFound();
+        }
+    }
+
     // ── preview command ──────────────────────────────────────────────────────
 
     public function test_the_preview_command_renders_each_message_and_sends_nothing(): void

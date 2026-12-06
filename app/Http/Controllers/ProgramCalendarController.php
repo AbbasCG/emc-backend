@@ -7,6 +7,7 @@ use App\Models\ProgramOccurrence;
 use App\Models\ProgramScheduleState;
 use App\Services\CalendarService;
 use App\Services\ProgramMailBuilder;
+use App\Support\ProgramPublication;
 use Illuminate\Http\Response;
 
 /**
@@ -42,7 +43,7 @@ class ProgramCalendarController extends Controller
 
     private function publicProgram(int $id): Course
     {
-        $program = Course::query()->whereKey($id)->where('status', 'published')->financeApprovedForPublic()->first();
+        $program = Course::query()->whereKey($id)->whereIn('status', ProgramPublication::PUBLISHED_STATUSES)->financeApprovedForPublic()->first();
         abort_if($program === null, 404);
 
         return $program;

@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Course;
 use App\Services\ProgramLifecycle;
+use App\Support\ProgramPublication;
 use Illuminate\Console\Command;
 
 /**
@@ -31,7 +32,7 @@ class SeedProgramScheduleStatesCommand extends Command
         $counts = ['seeded' => 0, 'would_seed' => 0, 'already' => 0, 'skipped' => 0];
         $reasons = [];
 
-        Course::query()->where('status', 'published')->orderBy('id')->each(function (Course $course) use ($lifecycle, $dryRun, &$counts, &$reasons) {
+        Course::query()->whereIn('status', ProgramPublication::PUBLISHED_STATUSES)->orderBy('id')->each(function (Course $course) use ($lifecycle, $dryRun, &$counts, &$reasons) {
             $result = $lifecycle->seedConfirmedState($course, $dryRun);
             if (str_starts_with($result, 'skipped')) {
                 $counts['skipped']++;

@@ -84,7 +84,7 @@ class StudentRegistrationsController extends Controller
                 'timezone'         => 'Europe/Amsterdam',
                 'location_type'=> $reg->course->location_type,
                 // the raw link only for an enrollment that grants access: never for pending_payment / failed / refunded
-                // (a one-session workshop's link is only returned by POST /api/programs/{slug}/join: `join_url` is its program page)
+                // (a program's external link is only returned by POST /api/programs/{slug}/join: `join_url` is its program page)
                 'meeting_link' => $this->grantsAccess($reg->status) && ! ProgramAccess::concealsMeetingLink($user, $reg->course) ? $reg->course->meeting_link : null,
                 'join_url'     => ProgramAccess::joinUrl($user, $reg->course),
                 'track'        => $reg->course->track
@@ -193,7 +193,7 @@ class StudentRegistrationsController extends Controller
                 'course_id'                => $reg->course_id,
                 'title'                    => $course?->title,
                 'slug'                     => $course?->slug,
-                'description'              => $course?->description,
+                'description'              => ProgramAccess::visibleText($user, $course, $course?->description, null, 'description'),
                 'type'                     => $course?->type,
                 'level'                    => $course?->level,
                 'thumbnail'                => $course?->course_image,
@@ -260,7 +260,7 @@ class StudentRegistrationsController extends Controller
                     'schedule_day'    => $cg->schedule_day,
                     'schedule_time'   => $cg->schedule_time ? substr($cg->schedule_time, 0, 5) : null,
                     'location_type'   => $cg->location_type,
-                    'meeting_link'    => $cg->meeting_link,
+                    'meeting_link'    => $cg->meeting_link,   // a class group has no join path (no program occurrence): its link stays as it was
                     'start_date'      => $cg->start_date?->format('Y-m-d'),
                     'instructor_name' => $cg->instructor?->user?->name ?? $cg->instructor?->name,
                     'assigned_at'     => $cgs->assigned_at?->toIso8601String(),
@@ -356,7 +356,7 @@ class StudentRegistrationsController extends Controller
                 'id'                  => $c->id,
                 'title'               => $c->title,
                 'slug'                => $c->slug,
-                'description'         => $c->description,
+                'description'         => ProgramAccess::visibleText($request->user(), $c, $c->description, null, 'description'),
                 'short_description'   => $c->short_description,
                 'type'                => $c->type,
                 'price'               => (float) $c->price,
@@ -406,7 +406,8 @@ class StudentRegistrationsController extends Controller
                     'start_time'   => $session->start_time,
                     'end_time'     => $session->end_time,
                     'status'       => $session->status,
-                    'location'     => $session->location,
+                    // a pasted meeting link in the free text is the link too: only staff / the course's instructor read it
+                    'location'     => ProgramAccess::visibleText(request()->user(), (int) $cid, $session->location),
                 ];
             }
         }
