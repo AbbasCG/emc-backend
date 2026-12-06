@@ -11,6 +11,7 @@ use App\Models\ProgramSuggestionView;
 use App\Models\Registration;
 use App\Models\User;
 use App\Support\ProgramAccess;
+use App\Support\ProgramEmailCheck;
 use App\Support\ProgramPublication;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -335,7 +336,7 @@ class ProgramDashboardService
      * under review): course id => [active, pending, no_show].
      *
      * @param  list<int>  $courseIds
-     * @return array<int, array{active?: bool, pending?: bool, no_show?: bool}>
+     * @return array<int, array{active?: bool, pending?: bool, no_show?: bool, guest?: bool}>
      */
     private function registrationState(User $user, array $courseIds): array
     {
@@ -364,6 +365,15 @@ class ProgramDashboardService
                 $out[(int) $id]['pending'] = true;
             });
 
+        // an unverified account (the legacy grace) with an earlier GUEST registration of its address: it cannot claim it and cannot
+        // register again (409) until it verifies its e-mail (one more query, for unverified accounts only)
+        if ($user->email_verified_at === null) {
+            Registration::query()->unclaimedGuestOf($user)->whereIn('course_id', $courseIds)->distinct()->pluck('course_id')
+                ->each(function ($id) use (&$out) {
+                    $out[(int) $id]['guest'] = true;
+                });
+        }
+
         return $out;
     }
 
@@ -371,7 +381,7 @@ class ProgramDashboardService
      * The item of a candidate for this user, or null when the user cannot be offered it: enrolled, a no-show of it (registration answers
      * «already registered»), teaches it, a learning-path course, or registration refused by the program's own rules.
      *
-     * @param  array{active?: bool, pending?: bool, no_show?: bool}  $state
+     * @param  array{active?: bool, pending?: bool, no_show?: bool, guest?: bool}  $state
      */
     private function eligibleItem(User $user, Course $course, ProgramOccurrence $occurrence, CarbonImmutable $now, array $state, bool $preview): ?array
     {
@@ -394,6 +404,7 @@ class ProgramDashboardService
         $paid    = $course->type === 'paid' || (bool) ($course->is_paid ?? false);   // RegistrationController / CheckoutController
         $mode    = $paid ? 'payment' : 'instant';
         $pending = (bool) ($state['pending'] ?? false);
+        $guest   = ! $pending && (bool) ($state['guest'] ?? false);
 
         $opensAt  = $this->join->opensAt($occurrence);
         $starts   = CarbonImmutable::instance($occurrence->starts_at)->utc();
@@ -403,10 +414,13 @@ class ProgramDashboardService
 
         $cta = match (true) {
             $pending                 => 'pending',
+            // an earlier guest registration of its unverified address: verifying the e-mail links it (registering again is a 409)
+            $guest                   => 'verify_email',
             $preview                 => 'details_and_register',   // a preview never gets a one-click register / pay
             $mode === 'payment'      => 'pay',
-            // register-and-join in one click needs: no registration code, an account that may join (verified e-mail), and a link to join
-            $joinOpen && ! $course->requires_registration_code && $user->email_verified_at !== null
+            // register-and-join in one click needs: no registration code, an account that may join (verified e-mail or the legacy grace,
+            // ProgramEmailCheck — the same answer join() gives), and a link to join
+            $joinOpen && ! $course->requires_registration_code && ProgramEmailCheck::passes($user)
                 && $this->join->meetingUrl($occurrence, $course) !== null => 'register_and_join',
             default                  => 'details_and_register',
         };
@@ -435,6 +449,7 @@ class ProgramDashboardService
                 'status'   => $pending ? 'pending' : 'none',
             ],
             'cta'    => $cta,
+            'reason_ar' => $guest ? ProgramShareService::VERIFY_TO_LINK_AR : null,
             '_track' => $course->track_id !== null ? (int) $course->track_id : 0,
         ];
     }

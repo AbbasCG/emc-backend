@@ -15,10 +15,29 @@ return [
     'join_opens_minutes_before' => (int) env('PROGRAM_JOIN_OPENS_MINUTES_BEFORE', 10),
 
     /*
+     | E-mail verification shipped on this day (Y-m-d, the start of that day in Europe/Amsterdam). An account created BEFORE it that is
+     | still unverified (it never got a verification mail) may use the program journey (share page, join, join card): see
+     | App\Support\ProgramEmailCheck. Matching a guest registration by e-mail still needs a verified e-mail. Empty / invalid = no grace.
+     */
+    'email_verification_required_since' => (string) env('PROGRAM_EMAIL_VERIFICATION_REQUIRED_SINCE', '2026-10-13'),
+
+    /*
      | The dashboard join card (GET /api/student/program-join-cards) lists a meeting whose «انضمام» opens within this many hours (and
      | until it ends).
      */
     'dashboard_join_horizon_hours' => (int) env('PROGRAM_DASHBOARD_JOIN_HORIZON_HOURS', 24),
+
+    /*
+     | PMD-1: the programs manager dashboard («يحتاج متابعة») flags a meeting without an effective join link when it starts within this
+     | many hours (high when under 24 hours).
+     */
+    'dashboard_link_warning_hours' => (int) env('PROGRAM_DASHBOARD_LINK_WARNING_HOURS', 72),
+
+    /*
+     | PMD-1: «يحتاج متابعة» lists a course meeting whose attendance sheet is not approved only when it ended within this many days, so
+     | old history (e.g. meetings backfilled by programs:backfill-occurrences) never floods the list.
+     */
+    'dashboard_sheet_lookback_days' => (int) env('PROGRAM_DASHBOARD_SHEET_LOOKBACK_DAYS', 30),
 
     /*
      | Round 8: a registration counts as «اقتراح اللوحة» (acquisition_source dashboard_suggestion) only when the SAME account clicked an

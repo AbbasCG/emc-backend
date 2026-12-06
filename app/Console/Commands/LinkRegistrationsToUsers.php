@@ -3,14 +3,14 @@
 namespace App\Console\Commands;
 
 use App\Models\Registration;
-use App\Models\User;
+use App\Support\ProgramAccess;
 use Illuminate\Console\Command;
 
 class LinkRegistrationsToUsers extends Command
 {
     protected $signature = 'registrations:link-users';
 
-    protected $description = 'Backfill registration.user_id from users.email where user_id is null';
+    protected $description = 'Backfill registration.user_id from the VERIFIED users.email where user_id is null';
 
     public function handle(): int
     {
@@ -23,17 +23,12 @@ class LinkRegistrationsToUsers extends Command
             ->orderBy('id')
             ->chunkById(200, function ($chunk) use (&$updated) {
                 foreach ($chunk as $registration) {
-                    $emailNorm = mb_strtolower(trim((string) $registration->email));
-                    if ($emailNorm === '') {
-                        continue;
-                    }
+                    // only an account that PROVED it owns the address claims a guest registration of it; an unverified account keeps
+                    // only the registrations made under its own user_id
+                    $userId = ProgramAccess::verifiedAccountIdForEmail($registration->email);
 
-                    $user = User::query()
-                        ->whereRaw('LOWER(TRIM(email)) = ?', [$emailNorm])
-                        ->first();
-
-                    if ($user) {
-                        $registration->forceFill(['user_id' => $user->id])->save();
+                    if ($userId !== null) {
+                        $registration->forceFill(['user_id' => $userId])->save();
                         $updated++;
                     }
                 }

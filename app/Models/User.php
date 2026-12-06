@@ -45,6 +45,15 @@ class User extends Authenticatable implements MustVerifyEmail
     {
         // defence in depth: an erased (anonymized) account is never brought back, whatever path tries it
         static::restoring(fn (User $user) => $user->anonymized_at === null);
+
+        // the sign-in address changed to a DIFFERENT one (not a case / spacing edit): remembered for ProgramEmailCheck, whose legacy
+        // grace never covers an address that was not proven (every Eloquent path goes through here, so none can forget it)
+        static::updating(function (User $user) {
+            if ($user->isDirty('email')
+                && mb_strtolower(trim((string) $user->getOriginal('email'))) !== mb_strtolower(trim((string) $user->email))) {
+                $user->email_changed_at = now();
+            }
+        });
     }
 
     /** Full public URL for the avatar, or null if not set. */
@@ -67,6 +76,7 @@ class User extends Authenticatable implements MustVerifyEmail
     {
         return [
             'email_verified_at'     => 'datetime',
+            'email_changed_at'      => 'datetime',
             'last_login_at'         => 'datetime',
             'timezone_confirmed_at' => 'datetime',
             'is_active'             => 'boolean',

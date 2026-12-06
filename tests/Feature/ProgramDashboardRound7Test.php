@@ -200,6 +200,9 @@ class ProgramDashboardRound7Test extends TestCase
         $this->assertSame([], $this->getJson(self::CARDS)->json('items'));
 
         // an unverified account still sees its meeting, blocked
+        // an account created AFTER e-mail verification launched (this test's clock is before the real 2026-10-13 launch, so the launch
+        // day is moved before it): no legacy grace (ProgramEmailCheck)
+        config(['program_journey.email_verification_required_since' => '2026-09-01']);
         $unverified = $this->user(['email_verified_at' => null]);
         $this->enroll($unverified, $noLink);
         Sanctum::actingAs($unverified);

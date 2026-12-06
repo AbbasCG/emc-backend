@@ -6,6 +6,7 @@ use App\Enums\RegistrationStatus;
 use App\Models\Registration;
 use App\Models\StudentProgress;
 use App\Models\User;
+use App\Support\ProgramAccess;
 use Illuminate\Console\Command;
 
 class RepairEnrollmentsCommand extends Command
@@ -46,9 +47,12 @@ class RepairEnrollmentsCommand extends Command
             ->whereNotNull('email')
             ->whereNotIn('status', [RegistrationStatus::CANCELLED->value])
             ->when($this->option('course'), fn ($q) => $q->where('course_id', $this->option('course')))
-            ->chunk(200, function ($registrations) use (&$linked, $dryRun) {
+            // by id: linking a row takes it out of this whereNull('user_id') set, which would make an offset-based chunk() skip rows
+            ->chunkById(200, function ($registrations) use (&$linked, $dryRun) {
                 foreach ($registrations as $reg) {
-                    $user = User::where('email', strtolower(trim((string) $reg->email)))->first();
+                    // only an account that PROVED it owns the address claims a guest registration of it (ProgramAccess)
+                    $userId = ProgramAccess::verifiedAccountIdForEmail($reg->email);
+                    $user = $userId !== null ? User::query()->find($userId) : null;
 
                     if (! $user) {
                         continue;

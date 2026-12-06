@@ -5,6 +5,7 @@
 use App\Http\Controllers\Admin\ProgramAttendanceOverviewController;
 use App\Http\Controllers\Admin\ProgramEvaluationControlController;
 use App\Http\Controllers\Admin\ProgramOverviewController;
+use App\Http\Controllers\Admin\ProgramsManagerDashboardController;
 use App\Support\Permissions;
 use App\Support\ProgramAccess;
 use Illuminate\Support\Facades\Route;
@@ -46,4 +47,13 @@ Route::middleware(['auth:sanctum', 'role.or.permission:manage_programs,'.implode
     ->prefix('admin/programs-attendance')
     ->group(function () {
         Route::get('overview', [ProgramAttendanceOverviewController::class, 'overview']);
+    });
+
+// ─── PMD-1: the programs manager dashboard (quick cards, now / next, attention, last finished, per-program performance) ───
+// Exactly the gate of the attendance overview above; read-only, no e-mail / phone. Actions stay on their own endpoints and gates.
+Route::middleware(['auth:sanctum', 'role.or.permission:manage_programs,'.implode(',', ProgramAccess::MANAGER_ROLES), 'throttle:120,1'])
+    ->prefix('admin/programs-dashboard')
+    ->group(function () {
+        Route::get('summary', [ProgramsManagerDashboardController::class, 'summary']);
+        Route::get('programs/{course}/performance', [ProgramsManagerDashboardController::class, 'performance'])->where('course', '[0-9]+');
     });
