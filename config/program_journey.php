@@ -21,6 +21,18 @@ return [
     'dashboard_join_horizon_hours' => (int) env('PROGRAM_DASHBOARD_JOIN_HORIZON_HOURS', 24),
 
     /*
+     | PMD-1: the programs manager dashboard («يحتاج متابعة») flags a meeting without an effective join link when it starts within this
+     | many hours (high when under 24 hours).
+     */
+    'dashboard_link_warning_hours' => (int) env('PROGRAM_DASHBOARD_LINK_WARNING_HOURS', 72),
+
+    /*
+     | PMD-1: «يحتاج متابعة» lists a course meeting whose attendance sheet is not approved only when it ended within this many days, so
+     | old history (e.g. meetings backfilled by programs:backfill-occurrences) never floods the list.
+     */
+    'dashboard_sheet_lookback_days' => (int) env('PROGRAM_DASHBOARD_SHEET_LOOKBACK_DAYS', 30),
+
+    /*
      | Round 8: a registration counts as «اقتراح اللوحة» (acquisition_source dashboard_suggestion) only when the SAME account clicked an
      | action of that workshop's suggestion card (recorded by the server, POST /api/student/workshop-suggestions/{course}/engage) at most
      | this many days before registering. 0 = never attributed. See App\Support\RegistrationSource::resolve().

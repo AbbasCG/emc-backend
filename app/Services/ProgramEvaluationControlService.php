@@ -56,6 +56,15 @@ class ProgramEvaluationControlService
     public const STATE_OPEN      = 'open';
     public const STATE_WAITING   = 'scheduled_waiting';
 
+    /** The Arabic name of each effective state (the words of the frontend's evaluation control card, EFFECTIVE_STATE_AR). */
+    public const STATE_LABELS_AR = [
+        self::STATE_WAITING   => 'بانتظار الموعد',
+        self::STATE_OPEN      => 'مفتوح',
+        self::STATE_PAUSED    => 'موقوف مؤقتًا',
+        self::STATE_EXPIRED   => 'منتهي',
+        self::STATE_CANCELLED => 'ملغى',
+    ];
+
     public const ACTION_OPEN      = 'open';
     public const ACTION_PAUSE     = 'pause';
     public const ACTION_REOPEN    = 'reopen';

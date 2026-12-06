@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Services\ProgramDetails\ProgramAttendanceOverviewService;
+use App\Support\ProgramDashboardPeriod;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -16,8 +17,10 @@ class ProgramAttendanceOverviewController extends Controller
     public function overview(Request $request, ProgramAttendanceOverviewService $service): JsonResponse
     {
         $filters = $request->validate([
-            'from'          => 'nullable|date_format:Y-m-d',
-            'to'            => 'nullable|date_format:Y-m-d|after_or_equal:from',
+            'from'          => ProgramDashboardPeriod::FROM_RULE,
+            'to'            => ProgramDashboardPeriod::TO_RULE,
+            // PMD-1: from / to are local days of this IANA timezone (Europe/Amsterdam when absent; echoed in filters.tz when sent)
+            'tz'            => ProgramDashboardPeriod::TZ_RULE,
             'program_type'  => 'nullable|in:'.implode(',', ProgramAttendanceOverviewService::TYPES),
             'instructor_id' => 'nullable|integer|min:1',
             'page'          => 'nullable|integer|min:1',

@@ -61,12 +61,19 @@ class ProgramJoinService
      */
     public function meetingUrl(ProgramOccurrence $occurrence, Course $course): ?string
     {
-        $candidates = [
+        return self::effectiveUrl(
             $occurrence->courseSession?->meeting_link,
             $occurrence->lms_session_id !== null ? LmsSession::query()->whereKey($occurrence->lms_session_id)->value('meeting_url') : null,
             $course->meeting_link,
-        ];
+        );
+    }
 
+    /**
+     * The rule of meetingUrl() over candidates already read (the curriculum session's link, the legacy live session's, the program's, in
+     * that order): the first http(s) address. Lets a list (the programs manager dashboard) check many meetings with grouped queries.
+     */
+    public static function effectiveUrl(mixed ...$candidates): ?string
+    {
         foreach ($candidates as $candidate) {
             $url = trim((string) $candidate);
             if ($url !== '' && preg_match('#^https?://#i', $url) === 1 && filter_var($url, FILTER_VALIDATE_URL) !== false) {

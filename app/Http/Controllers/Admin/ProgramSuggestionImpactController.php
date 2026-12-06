@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Services\ProgramDetails\ProgramSuggestionImpactService;
+use App\Support\ProgramDashboardPeriod;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -16,8 +17,12 @@ class ProgramSuggestionImpactController extends Controller
     public function overview(Request $request, ProgramSuggestionImpactService $service): JsonResponse
     {
         $filters = $request->validate([
-            'from'     => 'nullable|date_format:Y-m-d',
-            'to'       => 'nullable|date_format:Y-m-d|after_or_equal:from',
+            'from'     => ProgramDashboardPeriod::FROM_RULE,
+            'to'       => ProgramDashboardPeriod::TO_RULE,
+            // PMD-1: local days of this IANA timezone (Europe/Amsterdam when absent) and the attendance overview's instructor filter;
+            // each is echoed in `filters` only when sent, so a request without them gets exactly the old payload
+            'tz'            => ProgramDashboardPeriod::TZ_RULE,
+            'instructor_id' => 'nullable|integer|min:1',
             'page'     => 'nullable|integer|min:1',
             'per_page' => 'nullable|integer|min:1|max:'.ProgramSuggestionImpactService::MAX_PER_PAGE,
         ]);

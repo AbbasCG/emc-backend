@@ -9,6 +9,7 @@ use App\Models\ProgramAttendanceSheet;
 use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Support\ProgramAccess;
+use App\Support\ProgramDashboardPeriod;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -22,7 +23,8 @@ use Illuminate\Support\Facades\DB;
  * breakdown is two more queries over the courses of the current page only. Nothing is queried per program or per meeting.
  *
  * Meaning (r4 contract, decisions 1–3):
- *   - a program is listed when it has at least one non-cancelled meeting starting inside [from 00:00, to 23:59:59] Europe/Amsterdam;
+ *   - a program is listed when it has at least one non-cancelled meeting starting inside [from 00:00, to 23:59:59] of the local days of
+ *     `tz` (PMD-1; Europe/Amsterdam when no tz is sent);
  *   - `registered` = active enrollments, people counted through the roster's effective-user mapping (ProgramAccess::effectiveUserIds);
  *   - `present` = registered effective users present / late in at least one non-cancelled meeting (never above `registered`);
  *   - `not_joined` (workshops only) = registered effective users with no present / late row;
@@ -44,43 +46,29 @@ final class ProgramAttendanceOverviewService
      *   not_joined  = a workshop with not_joined > 0
      *   absences    = a course with at least one absent row in a non-cancelled meeting (= a meeting with absent > 0)
      *   evaluations = evaluations.sent > 0
+     *   upcoming    = (PMD-1) at least one non-cancelled meeting starting after now (the dashboard's «برامج قادمة» card)
      * The totals are computed from ALL programs matching from / to / program_type / instructor_id: never from the focus or the page.
      */
-    public const FOCUSES = ['pending', 'not_joined', 'absences', 'evaluations'];
+    public const FOCUSES = ['pending', 'not_joined', 'absences', 'evaluations', 'upcoming'];
 
     /**
-     * @param  array{from?: ?string, to?: ?string, program_type?: ?string, instructor_id?: int|string|null, page?: int|string|null, focus?: ?string}  $filters
+     * @param  array{from?: ?string, to?: ?string, tz?: ?string, program_type?: ?string, instructor_id?: int|string|null, page?: int|string|null, focus?: ?string}  $filters
      */
     public function overview(array $filters): array
     {
-        $from         = $filters['from'] ?? null;
-        $to           = $filters['to'] ?? null;
-        $type         = $filters['program_type'] ?? null;
-        $instructorId = isset($filters['instructor_id']) && $filters['instructor_id'] !== null ? (int) $filters['instructor_id'] : null;
-        $page         = max(1, (int) ($filters['page'] ?? 1));
-        $focus        = isset($filters['focus']) && in_array($filters['focus'], self::FOCUSES, true) ? $filters['focus'] : null;
-        $now          = CarbonImmutable::now('UTC');
+        $page  = max(1, (int) ($filters['page'] ?? 1));
+        $focus = isset($filters['focus']) && in_array($filters['focus'], self::FOCUSES, true) ? $filters['focus'] : null;
 
-        $candidates = $this->candidates($from, $to, $instructorId);
-
-        $ids       = $candidates->keys()->all();
-        $workshops = array_flip(ProgramAccess::oneSessionCourseIds($ids, $candidates->all()));
-        if ($type !== null) {
-            $candidates = $candidates->filter(fn (Course $c) => isset($workshops[(int) $c->id]) === ($type === 'workshop'));
-            $ids        = $candidates->keys()->all();
-        }
-        $courseIds   = array_values(array_filter($ids, fn ($id) => ! isset($workshops[$id])));
-        $workshopIds = array_values(array_filter($ids, fn ($id) => isset($workshops[$id])));
-
-        $registered = $this->registered($ids);
-        $attendance = $this->attendance($ids);
-        [$presentBy, $notJoined] = $this->presence($ids, $workshopIds, $registered, $attendance);
-        $pending    = $this->pendingSheets($courseIds, $now);
-        $evaluation = $this->evaluations($ids);
+        $a = $this->aggregate($filters);
+        [
+            'from' => $from, 'to' => $to, 'program_type' => $type, 'instructor_id' => $instructorId, 'now' => $now,
+            'candidates' => $candidates, 'workshops' => $workshops, 'registered' => $registered, 'attendance' => $attendance,
+            'present' => $presentBy, 'not_joined' => $notJoined, 'pending' => $pending, 'evaluation' => $evaluation, 'upcoming' => $upcoming,
+        ] = $a;
         $instructors = $this->instructors();
 
         // the focus narrows the LIST only (the totals below stay those of every match); pure PHP over the grouped results above
-        $listed = $focus === null ? $candidates : $candidates->filter(function (Course $c) use ($focus, $workshops, $pending, $notJoined, $attendance, $evaluation) {
+        $listed = $focus === null ? $candidates : $candidates->filter(function (Course $c) use ($focus, $workshops, $pending, $notJoined, $attendance, $evaluation, $upcoming) {
             $id = (int) $c->id;
 
             return match ($focus) {
@@ -88,6 +76,7 @@ final class ProgramAttendanceOverviewService
                 'not_joined'  => isset($workshops[$id]) && (int) ($notJoined[$id] ?? 0) > 0,
                 'absences'    => ! isset($workshops[$id]) && (int) ($attendance[$id]['absences'] ?? 0) > 0,
                 'evaluations' => (int) ($evaluation[$id]['sent'] ?? 0) > 0,
+                'upcoming'    => isset($upcoming[$id]),
             };
         });
 
@@ -128,6 +117,71 @@ final class ProgramAttendanceOverviewService
             ];
         })->all();
 
+        $echo = [
+            'from'          => $from,
+            'to'            => $to,
+            'program_type'  => $type,
+            'instructor_id' => $instructorId,
+            'focus'         => $focus,
+        ];
+        // PMD-1: the viewer's timezone is echoed only when it was sent, so a request without it gets exactly the old payload
+        if ($a['tz'] !== null) {
+            $echo['tz'] = $a['tz'];
+        }
+
+        return [
+            'filters'     => $echo,
+            'instructors' => collect($instructors)->map(fn ($name, $id) => ['id' => (int) $id, 'name' => $name])->values()->all(),
+            'totals'      => $a['totals'],
+            'programs'   => $programs,
+            'pagination' => ['page' => $page, 'per_page' => self::PER_PAGE, 'total' => $total, 'last_page' => $lastPage],
+        ];
+    }
+
+    /**
+     * THE code path behind the overview's totals, shared with the programs manager dashboard (PMD-1 §2: its quick cards must equal these
+     * totals for the same filters): the programs matching from / to (local days in `tz`, Europe/Amsterdam without it) / program_type /
+     * instructor_id and every grouped per-program figure the totals are summed from. A fixed number of grouped queries.
+     *
+     * `upcoming` = programs of the set with at least one non-cancelled meeting starting after `now` (id => true).
+     *
+     * @param  array{from?: ?string, to?: ?string, tz?: ?string, program_type?: ?string, instructor_id?: int|string|null}  $filters
+     * @return array<string, mixed>
+     */
+    public function aggregate(array $filters, ?CarbonImmutable $now = null): array
+    {
+        $from         = $filters['from'] ?? null;
+        $to           = $filters['to'] ?? null;
+        $tz           = isset($filters['tz']) && $filters['tz'] !== '' ? (string) $filters['tz'] : null;
+        $type         = $filters['program_type'] ?? null;
+        $instructorId = isset($filters['instructor_id']) && $filters['instructor_id'] !== null ? (int) $filters['instructor_id'] : null;
+        $now        ??= CarbonImmutable::now('UTC');
+
+        $candidates = $this->candidates($from, $to, $tz, $instructorId);
+
+        $ids       = $candidates->keys()->all();
+        $workshops = array_flip(ProgramAccess::oneSessionCourseIds($ids, $candidates->all()));
+        if ($type !== null) {
+            $candidates = $candidates->filter(fn (Course $c) => isset($workshops[(int) $c->id]) === ($type === 'workshop'));
+            $ids        = $candidates->keys()->all();
+        }
+        $courseIds   = array_values(array_filter($ids, fn ($id) => ! isset($workshops[$id])));
+        $workshopIds = array_values(array_filter($ids, fn ($id) => isset($workshops[$id])));
+
+        $registered = $this->registered($ids);
+        $attendance = $this->attendance($ids);
+        [$presentBy, $notJoined] = $this->presence($ids, $workshopIds, $registered, $attendance);
+        $pending    = $this->pendingSheets($courseIds, $now);
+        $evaluation = $this->evaluations($ids);
+
+        $upcoming = [];
+        foreach ($candidates as $id => $c) {
+            $last = $this->utc($c->last_starts_at);
+            if ($last !== null && $last->greaterThan($now)) {
+                $upcoming[(int) $id] = true;
+            }
+        }
+
         $sum = fn (array $rows, string $key, ?array $only = null) => array_sum(array_map(
             fn ($row) => (int) ($row[$key] ?? 0),
             $only === null ? $rows : array_intersect_key($rows, array_flip($only)),
@@ -139,15 +193,23 @@ final class ProgramAttendanceOverviewService
         $totAnswered   = $sum($evaluation, 'answered');
 
         return [
-            'filters' => [
-                'from'          => $from,
-                'to'            => $to,
-                'program_type'  => $type,
-                'instructor_id' => $instructorId,
-                'focus'         => $focus,
-            ],
-            'instructors' => collect($instructors)->map(fn ($name, $id) => ['id' => (int) $id, 'name' => $name])->values()->all(),
-            'totals'      => [
+            'from'          => $from,
+            'to'            => $to,
+            'tz'            => $tz,
+            'program_type'  => $type,
+            'instructor_id' => $instructorId,
+            'now'           => $now,
+            'candidates'    => $candidates,
+            'ids'           => $ids,
+            'workshops'     => $workshops,
+            'registered'    => $registered,
+            'attendance'    => $attendance,
+            'present'       => $presentBy,
+            'not_joined'    => $notJoined,
+            'pending'       => $pending,
+            'evaluation'    => $evaluation,
+            'upcoming'      => $upcoming,
+            'totals'        => [
                 'programs'             => count($ids),
                 'registered'           => $totRegistered,
                 'present'              => $totPresent,
@@ -159,9 +221,24 @@ final class ProgramAttendanceOverviewService
                 'evaluations_answered' => $totAnswered,
                 'response_rate'        => $this->rate($totAnswered, $totSent),
             ],
-            'programs'   => $programs,
-            'pagination' => ['page' => $page, 'per_page' => self::PER_PAGE, 'total' => $total, 'last_page' => $lastPage],
         ];
+    }
+
+    /**
+     * Registered / present / not-joined of a few given programs with exactly the overview's definitions (the dashboard's «الآن والقادم»
+     * and per-program report). Three grouped queries whatever the number of ids.
+     *
+     * @param  list<int>  $ids
+     * @param  list<int>  $workshopIds
+     * @return array{registered: array, attendance: array, present: array<int, int>, not_joined: array<int, int>}
+     */
+    public function programCounts(array $ids, array $workshopIds): array
+    {
+        $registered = $this->registered($ids);
+        $attendance = $this->attendance($ids);
+        [$present, $notJoined] = $this->presence($ids, $workshopIds, $registered, $attendance);
+
+        return ['registered' => $registered, 'attendance' => $attendance, 'present' => $present, 'not_joined' => $notJoined];
     }
 
     /**
@@ -170,20 +247,21 @@ final class ProgramAttendanceOverviewService
      *
      * @return Collection<int, Course>
      */
-    private function candidates(?string $from, ?string $to, ?int $instructorId): Collection
+    private function candidates(?string $from, ?string $to, ?string $tz, ?int $instructorId): Collection
     {
         $window = DB::table('program_occurrences')
             ->where('status', '!=', ProgramOccurrence::STATUS_CANCELLED)
             ->groupBy('course_id')
-            ->selectRaw('course_id, MIN(starts_at) as first_starts_at, MAX(ends_at) as last_ends_at');
+            ->selectRaw('course_id, MIN(starts_at) as first_starts_at, MAX(ends_at) as last_ends_at, MAX(starts_at) as last_starts_at');
 
         $query = Course::query()
             ->joinSub($window, 'pw', 'pw.course_id', '=', 'courses.id')
-            ->select(['courses.id', 'courses.title', 'courses.program_type', 'courses.session_format', 'courses.instructor_id', 'pw.first_starts_at', 'pw.last_ends_at']);
+            ->select(['courses.id', 'courses.title', 'courses.slug', 'courses.status', 'courses.program_type', 'courses.session_format', 'courses.instructor_id', 'pw.first_starts_at', 'pw.last_ends_at', 'pw.last_starts_at']);
 
         if ($from !== null || $to !== null) {
-            $start = $from !== null ? CarbonImmutable::createFromFormat('Y-m-d', $from, self::TIMEZONE)->startOfDay()->utc()->format('Y-m-d H:i:s') : null;
-            $end   = $to !== null ? CarbonImmutable::createFromFormat('Y-m-d', $to, self::TIMEZONE)->endOfDay()->utc()->format('Y-m-d H:i:s') : null;
+            // local days of the viewer's timezone (PMD-1 §1; Europe/Amsterdam without one), compared as UTC instants
+            $start = ProgramDashboardPeriod::start($from, $tz)?->format('Y-m-d H:i:s');
+            $end   = ProgramDashboardPeriod::end($to, $tz)?->format('Y-m-d H:i:s');
             $query->whereExists(function ($q) use ($start, $end) {
                 $q->selectRaw('1')->from('program_occurrences as po')
                     ->whereColumn('po.course_id', 'courses.id')
@@ -206,7 +284,7 @@ final class ProgramAttendanceOverviewService
      * that map to no account), `with_account` (distinct effective users) and `users` (effective user id => true). One registrations
      * query for every program, plus at most one users query for the e-mail-only rows; nothing per program.
      */
-    private function registered(array $ids): array
+    public function registered(array $ids): array
     {
         if ($ids === []) {
             return [];
@@ -388,7 +466,7 @@ final class ProgramAttendanceOverviewService
     }
 
     /** Instructors of every program that has a non-cancelled meeting (the filter list), id => display name. One query. */
-    private function instructors(): array
+    public function instructors(): array
     {
         return DB::table('instructors as i')
             ->leftJoin('users as u', 'u.id', '=', 'i.user_id')
