@@ -102,14 +102,26 @@ class RegistrationController extends Controller
                         $q->whereRaw('LOWER(TRIM(email)) = ?', [$emailNorm]);
                     }
                 })
+                // the caller's own row first (then the oldest), so an owner always gets its own registration back, never another match
+                ->when($authUser, fn ($q) => $q->orderByRaw('CASE WHEN user_id = ? THEN 0 ELSE 1 END', [$authUser->id]))
+                ->orderBy('id')
                 ->first();
 
             if ($existing) {
-                return response()->json([
-                    'success'        => false,
-                    'message'        => 'أنت مسجل بالفعل في هذه الدورة',
-                    'registration'   => new RegistrationResource($existing->loadMissing('course', 'payments')),
-                ], 409);
+                // the registration is shown only to its owner: the account it belongs to, or a VERIFIED account of its address (the
+                // rule of Registration::scopeForStudentVerified). Anyone else (a guest typing an address, an unverified account) gets a
+                // bare answer: the row holds another person's name, phone, city, notes and payments.
+                $own = $authUser !== null && (
+                    ($existing->user_id !== null && (int) $existing->user_id === (int) $authUser->id)
+                    || ($existing->user_id === null && $authUser->email_verified_at !== null
+                        && mb_strtolower(trim((string) $existing->email)) === mb_strtolower(trim((string) $authUser->email)))
+                );
+
+                return response()->json(array_merge([
+                    'success' => false,
+                    'code'    => 'ALREADY_REGISTERED',
+                    'message' => 'أنت مسجل بالفعل في هذه الدورة',
+                ], $own ? ['registration' => new RegistrationResource($existing->loadMissing('course', 'payments'))] : []), 409);
             }
 
             // A NEW registration needs an open, published, not-ended, not-full program: the same rules for free and paid enrollment
@@ -265,7 +277,7 @@ class RegistrationController extends Controller
                     'type'           => 'paid',
                     'message'        => 'تم بدء التسجيل — أكمل الدفع لإتمام طلبك.',
                     'registration'   => new RegistrationResource($registration),
-                    'course'         => new CourseResource($course),
+                    'course'         => (new CourseResource($course))->withoutInstructorEmail(),   // learner-facing: no instructor e-mail
                     'payment'        => new PaymentResource($payment),
                     'checkout_url'   => $payment->checkout_url,
                 ], 201);
@@ -302,7 +314,7 @@ class RegistrationController extends Controller
                 'type'           => 'free',
                 'message'        => 'تم التسجيل بنجاح',
                 'registration'   => new RegistrationResource($freeRegistration),
-                'course'         => new CourseResource($course),
+                'course'         => (new CourseResource($course))->withoutInstructorEmail(),   // learner-facing: no instructor e-mail
             ], 201);
         } catch (InstructorEnrollmentConflictException|EnrollmentUnavailableException $exception) {
             return $exception->render();

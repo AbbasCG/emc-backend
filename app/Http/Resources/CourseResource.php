@@ -9,6 +9,16 @@ use Illuminate\Http\Resources\Json\JsonResource;
 
 class CourseResource extends JsonResource
 {
+    /** Leave the instructor's account e-mail out (a learner-facing answer, e.g. the registration response). */
+    private bool $withoutInstructorEmail = false;
+
+    public function withoutInstructorEmail(): static
+    {
+        $this->withoutInstructorEmail = true;
+
+        return $this;
+    }
+
     /** A list asks once which of its programs have a meeting to join (concealsProgramLink / programJoinUrl), not once per row. */
     public static function collection($resource)
     {
@@ -182,7 +192,7 @@ class CourseResource extends JsonResource
             'id'                => $profile->id,
             'user_id'           => $profile->user_id,
             'name'              => $user?->name ?? $profile->name,
-            'email'             => $user?->email,
+            'email'             => $this->withoutInstructorEmail ? null : $user?->email,
             'role'              => $user?->role ?? 'instructor',
             'title'             => $profile->title,
             'bio'               => $profile->bio,

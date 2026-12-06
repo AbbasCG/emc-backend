@@ -34,7 +34,9 @@ class RegistrationResource extends JsonResource
                 'email' => $this->user->email,
                 'phone' => $this->user->phone ?? null,
             ] : null),
-            'course'        => $this->whenLoaded('course', fn () => new CourseResource($this->course)),
+            // the registration is shown to its learner too: its course never carries the instructor's account e-mail, even if
+            // course.instructor.user is loaded one day
+            'course'        => $this->whenLoaded('course', fn () => (new CourseResource($this->course))->withoutInstructorEmail()),
             'payments'      => PaymentResource::collection($this->whenLoaded('payments')),
         ];
     }
