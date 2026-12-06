@@ -25,6 +25,13 @@ class ProgramOccurrence extends Model
         'starts_at', 'ends_at', 'schedule_timezone', 'status', 'revision',
     ];
 
+    protected static function booted(): void
+    {
+        // the per-request link memo (ProgramLinks::occurrenceCodes) must never outlive a write of a meeting
+        static::saved(fn () => \App\Support\ProgramLinks::forgetMemo());
+        static::deleted(fn () => \App\Support\ProgramLinks::forgetMemo());
+    }
+
     protected function casts(): array
     {
         return [

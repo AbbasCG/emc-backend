@@ -915,6 +915,62 @@ class ProgramJourneyEndToEndTest extends TestCase
         return [$id, $slug, $codes, $sessions, $manager, $instUser, $inst];
     }
 
+    /** Every schedule notice a person received inside the platform (the legacy one and the journey's). */
+    private function scheduleNotices(User $user): Collection
+    {
+        return \App\Models\PlatformNotification::query()->where('user_id', $user->id)
+            ->whereIn('type', ['session_scheduled', 'program_schedule_updated', 'program_schedule_confirmed', 'program_registration_confirmed'])
+            ->orderBy('id')->pluck('type');
+    }
+
+    public function test_moving_a_meeting_of_a_confirmed_course_from_the_session_screen_sends_one_message_not_two(): void
+    {
+        [$id, , , $sessions, , $instUser] = $this->confirmedCourse('E2E One Notice Course');
+        $member = $this->student('مشارك واحد', 'Asia/Riyadh');
+        $this->register($member, $id);
+        $this->forgetMail();
+        $before = $this->scheduleNotices($member)->all();
+
+        // the assigned instructor moves meeting 1 one hour later from the legacy session screen
+        $this->api($instUser, 'PUT', "/api/instructor/sessions/{$sessions[0]}", ['start_at' => '2026-12-14T19:00', 'end_at' => '2026-12-14T21:00'])->assertOk();
+
+        $new = array_slice($this->scheduleNotices($member)->all(), count($before));
+        $this->assertSame(['program_schedule_updated'], $new, 'one notice inside the platform: the journey update, not also the legacy «session scheduled»');
+        $this->assertCount(1, $this->sent(ProgramScheduleUpdatedMail::class, $member), 'one mail');
+        $this->assertCount(1, $this->allProgramMail()->filter(fn ($m) => $m->hasTo($member->email)), 'and no other program mail');
+
+        // a title-only edit moves no time: the journey announces nothing, so the legacy notice stays the one message (as before the journey)
+        $this->api($instUser, 'PUT', "/api/instructor/sessions/{$sessions[0]}", ['title' => 'اللقاء الأول (معدّل)'])->assertOk();
+        $this->assertSame(['program_schedule_updated', 'session_scheduled'], array_slice($this->scheduleNotices($member)->all(), count($before)));
+        $this->assertCount(1, $this->sent(ProgramScheduleUpdatedMail::class, $member), 'no second journey mail');
+    }
+
+    public function test_a_session_of_a_program_the_journey_does_not_announce_keeps_the_legacy_notice(): void
+    {
+        // a draft course (not confirmed: the journey announces nothing) with an enrolled learner
+        $manager = $this->manager();
+        [$instUser, $inst] = $this->instructor('Asia/Riyadh', 'مدرّب المسودة');
+        $id = (int) $this->api($manager, 'POST', '/api/admin/courses', [
+            'title' => 'E2E Draft Course', 'description' => 'وصف', 'short_description' => 'نبذة', 'program_type' => 'course', 'session_format' => 'online',
+            'type' => 'free', 'location_type' => 'online', 'start_date' => '2026-12-14', 'end_date' => '2026-12-28', 'capacity' => 30, 'status' => 'draft',
+        ])->assertCreated()->json('data.id');
+        $this->assign($manager, $id, $inst);
+        $member = $this->student('متعلم المسودة');
+        Registration::withoutEvents(fn () => Registration::query()->create([
+            'user_id' => $member->id, 'course_id' => $id, 'full_name' => $member->name, 'email' => $member->email, 'phone' => '0500000000', 'status' => 'registered',
+        ]));
+        $this->forgetMail();
+
+        $session = (int) $this->api($instUser, 'POST', "/api/instructor/courses/{$id}/sessions", [
+            'title' => 'لقاء', 'start_at' => '2026-12-14T18:00', 'end_at' => '2026-12-14T20:00', 'status' => 'scheduled', 'location_type' => 'online',
+        ])->assertCreated()->json('data.id');
+        $this->api($instUser, 'PUT', "/api/instructor/sessions/{$session}", ['start_at' => '2026-12-14T19:00', 'end_at' => '2026-12-14T21:00'])->assertOk();
+
+        $this->assertNull(ProgramScheduleState::query()->where('course_id', $id)->value('confirmed_at'), 'not confirmed');
+        $this->assertSame(['session_scheduled', 'session_scheduled'], $this->scheduleNotices($member)->all(), 'the created and the moved session, once each');
+        $this->assertCount(0, $this->allProgramMail(), 'and no journey mail');
+    }
+
     public function test_a_three_meeting_course_runs_per_meeting_attendance_and_one_evaluation_after_the_last_approved_sheet(): void
     {
         [$id, $slug, $codes, $sessions, $manager, $instUser, $inst] = $this->confirmedCourse('E2E Three Meeting Course');

@@ -51,16 +51,24 @@ class StudentSessionOpenLinkTest extends TestCase
         ], $overrides));
     }
 
+    /** The program meeting of a curriculum session: what makes the session joinable through EMC. */
+    private function occurrenceFor(Course $course, CourseSession $session, int $sequence = 1): string
+    {
+        $code = app(ProgramOccurrenceService::class)->newCode();
+        ProgramOccurrence::query()->create([
+            'course_id' => $course->id, 'code' => $code, 'sequence' => $sequence, 'course_session_id' => $session->id,
+            'starts_at' => now()->addHour(), 'ends_at' => now()->addHours(2), 'schedule_timezone' => 'Europe/Amsterdam', 'status' => 'scheduled', 'revision' => 0,
+        ]);
+
+        return $code;
+    }
+
     public function test_an_enrolled_student_is_sent_to_the_program_join_page_and_never_gets_the_link_or_a_link_open_row(): void
     {
         $course  = $this->course();
         $student = $this->enrolledStudent($course);
         $session = $this->courseSession($course);
-        $code    = app(ProgramOccurrenceService::class)->newCode();
-        ProgramOccurrence::query()->create([
-            'course_id' => $course->id, 'code' => $code, 'sequence' => 1, 'course_session_id' => $session->id,
-            'starts_at' => now()->addHour(), 'ends_at' => now()->addHours(2), 'schedule_timezone' => 'Europe/Amsterdam', 'status' => 'scheduled', 'revision' => 0,
-        ]);
+        $code    = $this->occurrenceFor($course, $session);
 
         Sanctum::actingAs($student);
         foreach ([1, 2] as $_) {
@@ -81,6 +89,7 @@ class StudentSessionOpenLinkTest extends TestCase
         $course  = $this->course();
         $student = $this->enrolledStudent($course);
         $session = $this->courseSession($course);
+        $this->occurrenceFor($course, $session);
         $course->delete();
         $this->assertNull($session->fresh()->course, 'the relation is blank for a soft-deleted course: the guard must not rely on it');
 
@@ -91,15 +100,18 @@ class StudentSessionOpenLinkTest extends TestCase
         $this->assertDatabaseCount('session_link_opens', 0);
     }
 
-    public function test_without_an_occurrence_the_join_page_is_the_program_page(): void
+    public function test_a_session_with_no_program_meeting_keeps_its_open_link_for_the_enrolled_student(): void
     {
+        // no EMC join path (never backfilled, or the backfill could not link it): the eligible participant keeps the way in they had
         $course  = $this->course();
         $student = $this->enrolledStudent($course);
         $session = $this->courseSession($course);
 
         Sanctum::actingAs($student);
         $this->postJson("/api/student/sessions/{$session->id}/open-link")
-            ->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN')->assertJsonPath('join_url', ProgramLinks::programUrl($course));
+            ->assertOk()->assertJson(['success' => true, 'meeting_url' => 'https://meet.example.test/room-1']);
+        $this->assertDatabaseHas('session_link_opens', ['session_id' => $session->id, 'user_id' => $student->id]);
+        $this->assertDatabaseCount('program_join_attempts', 0);   // not an EMC join: it has no program meeting to count against
     }
 
     public function test_the_endpoint_stays_about_course_sessions_even_when_an_lms_session_has_the_same_id(): void
@@ -118,6 +130,10 @@ class StudentSessionOpenLinkTest extends TestCase
         $lms->save();
 
         Sanctum::actingAs($student);
+        // resolved as the CURRICULUM session (its own link), not as the live session that shares the id
+        $this->postJson("/api/student/sessions/{$session->id}/open-link")
+            ->assertOk()->assertJsonPath('meeting_url', 'https://meet.example.test/room-1');
+        $this->occurrenceFor($course, $session);
         $this->postJson("/api/student/sessions/{$session->id}/open-link")
             ->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
     }
@@ -142,8 +158,17 @@ class StudentSessionOpenLinkTest extends TestCase
         $noLink    = $this->courseSession($course, ['meeting_link' => null]);
 
         Sanctum::actingAs($student);
+        // without a program meeting: the legacy guards (cancelled 409, no link 422), and still no link in the body
+        $r = $this->postJson("/api/student/sessions/{$cancelled->id}/open-link")->assertStatus(409);
+        $this->assertStringNotContainsString('meet.example.test', $r->getContent());
+        $this->postJson("/api/student/sessions/{$noLink->id}/open-link")->assertStatus(422);
+
+        // with one: the EMC join page
+        $this->occurrenceFor($course, $cancelled, 1);
+        $this->occurrenceFor($course, $noLink, 2);
         $this->postJson("/api/student/sessions/{$cancelled->id}/open-link")->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
         $this->postJson("/api/student/sessions/{$noLink->id}/open-link")->assertStatus(409)->assertJsonPath('code', 'USE_PROGRAM_JOIN');
+        $this->assertDatabaseCount('session_link_opens', 0);
     }
 
     public function test_programs_staff_who_is_enrolled_keeps_the_legacy_behaviour_with_its_guards(): void

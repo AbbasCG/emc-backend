@@ -268,6 +268,7 @@ class ProgramMeetingLinkUnificationTest extends TestCase
         $lms = $this->lmsSession(['course_id' => $course->id, 'instructor_id' => null]);
         $this->occurrence($course, now()->addDay()->toDateTimeString(), now()->addDay()->addHour()->toDateTimeString(), ['lms_session_id' => $lms->id]);
         $session = $this->courseSession($course);
+        $this->occurrence($course, now()->addDays(2)->toDateTimeString(), now()->addDays(2)->addHour()->toDateTimeString(), ['course_session_id' => $session->id]);
         $range = '?start_date='.now()->toDateString().'&end_date='.now()->addDays(10)->toDateString();
 
         // (the calendar's non-admin branch never listed other programs' links for a programs manager: unchanged)
@@ -299,6 +300,8 @@ class ProgramMeetingLinkUnificationTest extends TestCase
         $lms = $this->lmsSession(['course_id' => $course->id, 'location' => self::LMS_LINK]);
         $session = $this->courseSession($course);
         $occ = $this->occurrence($course, now()->addDay()->toDateTimeString(), now()->addDay()->addHour()->toDateTimeString(), ['lms_session_id' => $lms->id]);
+        $sessionOcc = $this->occurrence($course, now()->addDays(2)->toDateTimeString(), now()->addDays(2)->addHour()->toDateTimeString(), ['course_session_id' => $session->id]);
+        $this->occurrence($workshopCourse, now()->addDay()->toDateTimeString(), now()->addDay()->addHours(2)->toDateTimeString());   // the workshop's one meeting
 
         Sanctum::actingAs($student);
         $range = '?start_date='.now()->toDateString().'&end_date='.now()->addDays(10)->toDateString();
@@ -312,7 +315,7 @@ class ProgramMeetingLinkUnificationTest extends TestCase
         $this->assertSame(ProgramLinks::programUrl($course).'/sessions/'.$occ->code, $event['join_url']);
         $this->assertNull($event['location'], 'a free-text location that is the external link is withheld');
         $this->assertNull($events["course_session_{$session->id}"]['meeting_link']);
-        $this->assertSame(ProgramLinks::programUrl($course), $events["course_session_{$session->id}"]['join_url']);
+        $this->assertSame(ProgramLinks::programUrl($course).'/sessions/'.$sessionOcc->code, $events["course_session_{$session->id}"]['join_url']);
         $this->assertNull($events["workshop_{$workshop->id}"]['meeting_link']);
         $this->assertSame(ProgramLinks::programUrl($workshopCourse), $events["workshop_{$workshop->id}"]['join_url']);
         $this->assertNull($events["program-{$course->id}"]['meeting_link']);
@@ -366,6 +369,7 @@ class ProgramMeetingLinkUnificationTest extends TestCase
         $this->enroll($student, $course, 'registered');
         $start = now()->addHour();
         $this->lmsSession(['workshop_id' => $workshop->id, 'course_id' => null, 'session_date' => $start->toDateString(), 'start_time' => $start->format('H:i'), 'end_time' => $start->copy()->addHour()->format('H:i')]);
+        $this->occurrence($course, $start->toDateTimeString(), $start->copy()->addHour()->toDateTimeString());   // the workshop's one meeting
 
         $this->artisan('emc:send-session-reminders')->assertSuccessful();
 

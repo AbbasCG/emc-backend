@@ -187,6 +187,9 @@ class ProgramMeetingLinkTextLeakTest extends TestCase
             'meeting_link' => 'https://meet.example.test/cs-secret', 'status' => 'scheduled', 'is_visible' => true,
             'location' => self::MEET_LOCATION, 'description' => self::ZOOM_DESC,
         ]);
+        // the same for a curriculum session: concealed once it has its program meeting (one the journey could not link keeps its text)
+        \App\Models\ProgramOccurrence::query()->create(['course_id' => $course->id, 'code' => app(\App\Services\ProgramOccurrenceService::class)->newCode(), 'sequence' => 2, 'course_session_id' => $session->id,
+            'starts_at' => now()->addDays(2)->format('Y-m-d H:i:s'), 'ends_at' => now()->addDays(2)->addHour()->format('Y-m-d H:i:s'), 'schedule_timezone' => 'Europe/Amsterdam', 'status' => 'scheduled', 'revision' => 0]);
 
         Sanctum::actingAs($student);
         $range = '?start_date='.now()->toDateString().'&end_date='.now()->addDays(10)->toDateString();

@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Http\Middleware\RoleMiddleware;
+use App\Models\ClassGroupStudent;
 use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\Instructor;
@@ -54,10 +55,11 @@ final class ProgramAccess
     }
 
     /**
-     * Whether the raw external meeting link of this program must be withheld from this viewer. ONE rule for workshops AND courses:
-     * a participant NEVER receives the external link in a list, a detail, a calendar or a mail; it leaves the server only in the 200
-     * response of POST /api/programs/{slug}/join (and .../sessions/{code}/join), after the verified email, active enrollment, window and
-     * cancel checks of ProgramJoinService. Only staff keep seeing it (see seesRawMeetingLink). No course = no program = legacy payload.
+     * Whether this viewer is outside the link's owners (staff and the assigned instructor, see seesRawMeetingLink). ONE rule for
+     * workshops AND courses. Once a meeting has an EMC join path, a participant never receives its external link in a list, a detail, a
+     * calendar or a mail: it leaves the server only in the 200 response of POST /api/programs/{slug}/join (and .../sessions/{code}/join),
+     * after the checks of ProgramJoinService. A meeting with NO join path (concealsCourseSessionLink / concealsLmsSessionLink /
+     * concealsProgramLink) keeps its legacy link for its own audience only. No course = no program = legacy payload.
      *
      * Decided by the viewer and the course id alone, never by which course columns happened to be eager-loaded.
      */
@@ -97,15 +99,108 @@ final class ProgramAccess
      */
     private static function hasJoinPath(LmsSession $session): bool
     {
-        if (\App\Models\ProgramOccurrence::query()->where('lms_session_id', (int) $session->getKey())->exists()) {
+        $course = self::courseOfLmsSession($session);
+
+        return self::joinPathExists('lms_session', (int) $session->getKey(), $course);
+    }
+
+    /**
+     * The curriculum-session rule: concealed for a participant only when the session has an EMC join path (its program meeting, or the
+     * program page of a one-session program). A session the journey could not link (no or invalid times, never backfilled) keeps the
+     * access it had: its link for the participant the surface already admits.
+     */
+    public static function concealsCourseSessionLink(?User $viewer, ?int $courseId, int $sessionId): bool
+    {
+        if ($courseId === null || ! self::concealsMeetingLinkOfCourseId($viewer, $courseId)) {
+            return false;
+        }
+
+        return self::joinPathExists('course_session', $sessionId, self::courseById($courseId));
+    }
+
+    /**
+     * A curriculum session with no EMC join path keeps its legacy link, but only for its own audience: a hidden session, or one scoped
+     * to a class group the viewer is not an active member of, never hands its link (nor a link pasted in its free text) to a participant.
+     * Staff and the instructor assigned to the course are never withheld. No course = no program = not decided here.
+     */
+    public static function withholdsSessionFromAudience(?User $viewer, ?int $courseId, ?int $classGroupId, mixed $visible): bool
+    {
+        if ($courseId === null || ! self::concealsMeetingLinkOfCourseId($viewer, $courseId)) {
+            return false;
+        }
+        if ($visible !== null && ! (bool) $visible) {   // NULL = visible (the content lists treat it so)
             return true;
         }
 
-        $course = self::courseOfLmsSession($session);
+        return $classGroupId !== null && ! in_array($classGroupId, self::activeClassGroupIds($viewer), true);
+    }
 
-        return $course !== null && self::isOneSession($course)
-            && \App\Models\ProgramOccurrence::query()->where('course_id', (int) $course->getKey())
-                ->whereNull('course_session_id')->whereNull('lms_session_id')->exists();
+    /** @return list<int> the class groups the viewer is an active member of (one query per viewer per request) */
+    private static function activeClassGroupIds(?User $viewer): array
+    {
+        if ($viewer === null) {
+            return [];
+        }
+
+        return self::memo('class_groups', $viewer, fn () => ClassGroupStudent::query()
+            ->where('user_id', $viewer->id)
+            ->whereIn('status', ClassGroupStudent::ACTIVE_STATUSES)
+            ->pluck('class_group_id')
+            ->map(fn ($id) => (int) $id)
+            ->all());
+    }
+
+    /** Batched (ProgramLinks memo): the session's own program meeting, else the program-level meeting of a one-session program. */
+    private static function joinPathExists(string $kind, int $sessionId, ?Course $course): bool
+    {
+        if (isset(ProgramLinks::occurrenceCodes($kind, [$sessionId])[$sessionId])) {
+            return true;
+        }
+
+        if ($course === null) {
+            return false;
+        }
+        $id = (int) $course->getKey();
+
+        // the (batched) program-level meeting first: only a course that has one needs the one-session test, read once per request
+        if (! (ProgramLinks::programLevelMeetings([$id])[$id] ?? false)) {
+            return false;
+        }
+        $bag  = request()->attributes;
+        $name = 'program_access.one_session.'.$id;
+        if (! $bag->has($name)) {
+            $bag->set($name, self::isOneSession($course));
+        }
+
+        return (bool) $bag->get($name);
+    }
+
+    /** Loads every course of a list in ONE query into the per-request course memo (courseById then reads it). */
+    public static function primeCourses(iterable $courseIds): void
+    {
+        $bag     = request()->attributes;
+        $missing = collect($courseIds)->filter()->map(fn ($id) => (int) $id)->unique()
+            ->reject(fn (int $id) => $bag->has('program_access.course.'.$id))->values();
+        if ($missing->isEmpty()) {
+            return;
+        }
+        $found = Course::withTrashed()->whereIn('id', $missing->all())->get()->keyBy(fn (Course $c) => (int) $c->id);
+        foreach ($missing as $id) {
+            $bag->set('program_access.course.'.$id, $found->get($id));
+        }
+    }
+
+    /** Primes the course memo and the join-path lookups of a list of meetings in a fixed number of queries, whatever its length. */
+    public static function primeJoinPaths(string $kind, iterable $sessions): void
+    {
+        $rows = collect($sessions);
+        if ($rows->isEmpty()) {
+            return;
+        }
+        $courseIds = $rows->map(fn ($s) => $s->course_id ?? null)->filter()->values();
+        self::primeCourses($courseIds);
+        ProgramLinks::occurrenceCodes($kind, $rows->pluck('id'));
+        ProgramLinks::programLevelMeetings($courseIds);
     }
 
     /** The program a legacy live session belongs to: its course, else its workshop's course (read once per request). */
@@ -253,6 +348,23 @@ final class ProgramAccess
             : Course::withTrashed()->whereKey($course->id)->value('instructor_id');
 
         return $id === null ? null : (int) $id;
+    }
+
+    /**
+     * A program's OWN link (the course-level one) on a participant's enrolled-course card: concealed only once the program has a meeting
+     * in the journey, i.e. something its EMC page can let the learner join. A program the journey does not know yet (never backfilled)
+     * keeps the access it had, so nobody loses their way in before the deploy-time backfill runs.
+     */
+    public static function concealsProgramLink(?User $viewer, ?Course $course): bool
+    {
+        return $course !== null && self::concealsMeetingLink($viewer, $course)
+            && (ProgramLinks::programMeetings([(int) $course->getKey()])[(int) $course->getKey()] ?? false);
+    }
+
+    /** The EMC program page for that card, or null when the program's own link is not concealed (see concealsProgramLink). */
+    public static function programJoinUrl(?User $viewer, ?Course $course): ?string
+    {
+        return $course !== null && self::concealsProgramLink($viewer, $course) ? ProgramLinks::programUrl($course) : null;
     }
 
     /**

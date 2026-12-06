@@ -9,11 +9,24 @@ use Illuminate\Http\Resources\Json\JsonResource;
 
 class CourseSessionResource extends JsonResource
 {
+    /** Primes the join-path lookups of the whole list once, so a row costs no query of its own. */
+    public static function collection($resource)
+    {
+        if (is_iterable($resource)) {
+            ProgramAccess::primeJoinPaths('course_session', $resource instanceof \Illuminate\Pagination\AbstractPaginator ? $resource->getCollection() : $resource);
+        }
+
+        return parent::collection($resource);
+    }
+
     public function toArray(Request $request): array
     {
         // A course meeting's external link is never part of a participant payload: the EMC join page replaces it (staff keep the link)
-        $concealed    = ProgramAccess::concealsMeetingLinkOfCourseId($request->user(), $this->course_id !== null ? (int) $this->course_id : null);
-        $meetingLink  = ! $concealed && $this->canSeeMeetingLink($request) ? $this->meeting_link : null;
+        $concealed    = ProgramAccess::concealsCourseSessionLink($request->user(), $this->course_id !== null ? (int) $this->course_id : null, (int) $this->id);   // only with an EMC join path
+        $canSee       = ! $concealed && $this->canSeeMeetingLink($request);
+        $meetingLink  = $canSee ? $this->meeting_link : null;
+        // free text may hold a pasted link: a viewer who does not get the link column does not get it there either (program sessions)
+        $hideText     = $concealed || ($this->course_id !== null && ! $canSee);
         $joinUrl      = null;
         if ($concealed && ($joinCourse = ProgramAccess::courseById((int) $this->course_id)) !== null) {
             $joinUrl = ProgramLinks::joinPageUrl($joinCourse, ProgramLinks::occurrenceCodes('course_session', [$this->id])[(int) $this->id] ?? null);
@@ -49,7 +62,7 @@ class CourseSessionResource extends JsonResource
             'course_id'     => $this->course_id,
             'module_id'     => $this->module_id,
             'title'         => $this->title,
-            'description'   => $concealed ? ProgramAccess::concealText($this->description, 'description') : $this->description,
+            'description'   => $hideText ? ProgramAccess::concealText($this->description, 'description') : $this->description,
             // ISO datetime
             'start_at'      => $startAt?->toISOString(),
             'end_at'        => $endAt?->toISOString(),
@@ -70,7 +83,7 @@ class CourseSessionResource extends JsonResource
             'end_time'      => $endAt?->format('H:i'),
             // Location
             'location_type' => $this->location_type,
-            'location'      => $concealed ? ProgramAccess::concealText($this->location, 'location') : $this->location,
+            'location'      => $hideText ? ProgramAccess::concealText($this->location, 'location') : $this->location,
             // Meeting (gated)
             'meeting_link'  => $meetingLink,
             'meeting_url'   => $meetingLink,
@@ -124,13 +137,24 @@ class CourseSessionResource extends JsonResource
         if (! $user) {
             return false;
         }
-        if ($user->hasAnyRole(['admin', 'super_admin', 'tech_admin', 'executive_admin', 'instructor', 'teacher', 'programs_manager'])) {
+        $courseId = $this->course_id !== null ? (int) $this->course_id : null;
+        // Staff and the instructor assigned to THIS course (being an instructor elsewhere grants nothing)
+        if (ProgramAccess::seesRawMeetingLink($user, ProgramAccess::courseById($courseId))) {
             return true;
         }
-        // Enrolled learners (whatever their role) see the meeting link of what they are enrolled in.
-        return $user->registrations()
-            ->where('course_id', $this->course_id)
-            ->whereIn('status', ['active', 'registered', 'enrolled', 'completed'])
-            ->exists();
+        // A learner outside the session's audience (hidden session, another class group) never gets its link
+        if ($courseId === null || ProgramAccess::withholdsSessionFromAudience($user, $courseId, $this->class_group_id !== null ? (int) $this->class_group_id : null, $this->is_visible)) {
+            return false;
+        }
+        // Enrolled learners (whatever their role) whose registration grants access (asked once per course per request).
+        $key = 'course_session_resource.enrolled.'.$user->id.'.'.$courseId;
+        if (! $request->attributes->has($key)) {
+            $request->attributes->set($key, $user->registrations()
+                ->where('course_id', $courseId)
+                ->whereIn('status', \App\Enums\RegistrationStatus::activeEnrollment())
+                ->exists());
+        }
+
+        return (bool) $request->attributes->get($key);
     }
 }

@@ -15,6 +15,7 @@ use App\Services\CourseAccessEligibilityService;
 use App\Services\PlacementProgressService;
 use App\Support\CourseComputedStatus;
 use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -46,6 +47,7 @@ class StudentRegistrationsController extends Controller
         $courseIds       = $registrations->pluck('course_id')->unique()->filter()->values();
         $nextSessionsMap = $this->nextSessionsForCourses($courseIds->all());
 
+        ProgramLinks::programMeetings($registrations->pluck('course_id')->filter());   // one query for the program-link rule of every row
         $data = $registrations->map(fn ($reg) => [
             'id'             => $reg->id,
             'user_id'        => $reg->user_id,
@@ -85,8 +87,8 @@ class StudentRegistrationsController extends Controller
                 'location_type'=> $reg->course->location_type,
                 // the raw link only for an enrollment that grants access: never for pending_payment / failed / refunded
                 // (a program's external link is only returned by POST /api/programs/{slug}/join: `join_url` is its program page)
-                'meeting_link' => $this->grantsAccess($reg->status) && ! ProgramAccess::concealsMeetingLink($user, $reg->course) ? $reg->course->meeting_link : null,
-                'join_url'     => ProgramAccess::joinUrl($user, $reg->course),
+                'meeting_link' => $this->grantsAccess($reg->status) && ! ProgramAccess::concealsProgramLink($user, $reg->course) ? $reg->course->meeting_link : null,
+                'join_url'     => ProgramAccess::programJoinUrl($user, $reg->course),
                 'track'        => $reg->course->track
                     ? ['id' => $reg->course->track->id, 'name' => $reg->course->track->title]
                     : null,
@@ -175,6 +177,7 @@ class StudentRegistrationsController extends Controller
             ->filter(fn ($cgs) => $cgs->classGroup !== null)
             ->keyBy(fn ($cgs) => $cgs->classGroup->course_id);
 
+        ProgramLinks::programMeetings($registrations->pluck('course_id')->filter());
         $data = $registrations->map(function ($reg) use (
             $user, $progressMap, $certificateMap, $nextSessionsMap, $attemptMap, $bookingMap, $classAssignmentMap
         ) {
@@ -198,8 +201,8 @@ class StudentRegistrationsController extends Controller
                 'level'                    => $course?->level,
                 'thumbnail'                => $course?->course_image,
                 'location_type'            => $course?->location_type,
-                'meeting_link'             => ProgramAccess::concealsMeetingLink($user, $course) ? null : $course?->meeting_link,
-                'join_url'                 => ProgramAccess::joinUrl($user, $course),
+                'meeting_link'             => ProgramAccess::concealsProgramLink($user, $course) ? null : $course?->meeting_link,
+                'join_url'                 => ProgramAccess::programJoinUrl($user, $course),
                 'start_date'               => $course?->start_date,
                 'start_time'               => $course?->start_time,
                 'end_date'                 => $course?->end_date,

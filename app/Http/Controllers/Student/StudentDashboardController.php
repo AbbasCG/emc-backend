@@ -90,6 +90,7 @@ class StudentDashboardController extends Controller
         $activeStatuses    = RegistrationStatus::activeEnrollment();
         $completedStatuses = ['attended', 'Attended'];
 
+        \App\Support\ProgramLinks::programMeetings($registrations->pluck('course_id')->filter());   // one query for the program-link rule of every row
         $currentCourses = $registrations->map(function (Registration $reg) use (
             $progressKeyed, $attemptMap, $bookingMap, $classAssignmentMap, $placement,
             $activeStatuses, $completedStatuses, $user
@@ -140,8 +141,10 @@ class StudentDashboardController extends Controller
                 'status'                  => $reg->status,
                 'start_date'              => $c?->start_date?->format('Y-m-d'),
                 'start_time'              => $c?->start_time,
-                'meeting_link'            => \App\Support\ProgramAccess::concealsMeetingLink($user, $c) ? null : $c?->meeting_link,
-                'join_url'                => \App\Support\ProgramAccess::joinUrl($user, $c),
+                // the legacy link (no meeting to join yet) only for a registration that grants access: never pending payment / no-show / refunded
+                'meeting_link'            => in_array($reg->status instanceof \BackedEnum ? (string) $reg->status->value : (string) $reg->status, \App\Enums\RegistrationStatus::activeEnrollment(), true)
+                    && ! \App\Support\ProgramAccess::concealsProgramLink($user, $c) ? $c?->meeting_link : null,
+                'join_url'                => \App\Support\ProgramAccess::programJoinUrl($user, $c),
                 'course_image'            => $c?->course_image,
                 'requires_placement_test' => $requiresPlacement,
                 'placement_progress'      => $placementProgress,
@@ -178,6 +181,8 @@ class StudentDashboardController extends Controller
                     ->orWhereHas('workshop', fn ($w) => $w->whereIn('course_id', $courseIds));
             })
             ->whereNotIn('status', ['cancelled', 'archived'])
+            // a live session scoped to a class group is that group's (as on /api/student/sessions)
+            ->visibleToClassGroupIn($enrollment->classGroupIdsByCourse($user)->values())
             ->where(function ($q) use ($nowDate) {
                 // Include sessions from last 2 days so "ended" group has data
                 $q->where('session_date', '>=', now()->subDays(2)->toDateString());
@@ -187,6 +192,7 @@ class StudentDashboardController extends Controller
             ->take(20)
             ->get();
 
+        \App\Support\ProgramAccess::primeJoinPaths('lms_session', $dashboardSessions);
         $sessionCodes = \App\Support\ProgramLinks::occurrenceCodes('lms_session', $dashboardSessions->pluck('id'));
 
         $allEnrolledSessions = $dashboardSessions

@@ -11,6 +11,7 @@ use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\LmsSession;
 use App\Models\ProgramOccurrence;
+use App\Models\ProgramAttendanceSheet;
 use App\Models\Registration;
 use App\Services\AttendanceSettingsService;
 use App\Services\AttendanceStatisticsService;
@@ -19,6 +20,7 @@ use App\Services\NotificationService;
 use App\Models\Workshop;
 use App\Support\AttendanceStatus;
 use App\Support\ProgramAccess;
+use App\Support\ProgramAttendanceSignal;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -165,8 +167,44 @@ class SessionAttendanceController extends Controller
                 'is_locked'     => $lock !== null,
                 'locked_at'     => $lock?->locked_at?->toIso8601String(),
                 'locked_by'     => $lock?->lockedBy?->name,
+                'program_sheet' => $this->programSheetHint($request->user(), $session),
             ],
         ]);
+    }
+
+    /**
+     * Where this meeting's attendance is approved in the program journey (null: not a journey meeting). Lets the old screen point the
+     * caller to the new sheet, notably for a sheet it locked earlier that still waits for its approval («اعتماد الكشف»).
+     * `can_approve` follows the agreement: a course sheet = its assigned instructor or programs management; a workshop sheet =
+     * programs management only.
+     *
+     * @return array{occurrence_id: int, course_id: int, kind: string, status: string, legacy_locked: bool, can_approve: bool}|null
+     */
+    private function programSheetHint(?\App\Models\User $user, $session): ?array
+    {
+        $occurrence = $this->journeyOccurrence($session);
+        if ($occurrence === null || $user === null) {
+            return null;
+        }
+        $sheet   = app(ProgramAttendanceService::class)->sheetPayload($occurrence);
+        $kind    = ProgramAttendanceSignal::kinds([(int) $occurrence->course_id])[(int) $occurrence->course_id] ?? ProgramAttendanceSignal::KIND_COURSE;
+        $manager = ProgramAccess::canManage($user);
+        // the very policy the approve routes apply (it also admits the instructor of the legacy live session), and the service's own
+        // gates: an approved sheet is not approved again, and only a manager signs off a meeting that has not started
+        $canApprove = $sheet['status'] !== ProgramAttendanceSheet::APPROVED
+            && \Illuminate\Support\Facades\Gate::forUser($user)->allows('approveAttendance', $occurrence)
+            && ($manager || $occurrence->starts_at === null || ! $occurrence->starts_at->isFuture());
+
+        return [
+            'occurrence_id' => (int) $occurrence->id,
+            'course_id'     => (int) $occurrence->course_id,
+            'kind'          => $kind,
+            'status'        => $sheet['status'],
+            'legacy_locked' => $sheet['legacy_locked'],
+            'can_approve'   => $canApprove,
+            // where the approval happens: programs management approves from the program page, the assigned instructor from his own
+            'approver'      => $canApprove ? ($manager ? 'manager' : 'instructor') : null,
+        ];
     }
 
     // ─── PUT /api/instructor/attendance/{session} ─────────────────────────────

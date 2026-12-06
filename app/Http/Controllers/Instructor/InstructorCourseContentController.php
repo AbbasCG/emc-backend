@@ -14,6 +14,8 @@ use App\Models\CourseMaterial;
 use App\Models\CourseModule;
 use App\Models\CourseSession;
 use App\Models\Lesson;
+use App\Models\ProgramOccurrence;
+use App\Models\ProgramScheduleState;
 use App\Services\ContentReorderService;
 use App\Services\CourseAssignmentBridgeService;
 use App\Services\NotificationService;
@@ -232,16 +234,19 @@ class InstructorCourseContentController extends Controller
 
         $session = CourseSession::create($data);
 
+        $announcedBefore = $this->journeyAnnouncedProgram((int) $course->id);
         $this->syncJourney($session, $course);
 
-        // Notify enrolled students about the new session.
-        NotificationService::sessionScheduled(
-            courseId:     $course->id,
-            courseTitle:  $course->title,
-            sessionTitle: $session->title,
-            startsAt:     $session->start_at?->toIso8601String(),
-            isUpdate:     false,
-        );
+        // Notify enrolled students about the new session, unless the program journey already tells them (one message, not two).
+        if (! $this->journeyAnnouncesSession($session, $announcedBefore, null)) {
+            NotificationService::sessionScheduled(
+                courseId:     $course->id,
+                courseTitle:  $course->title,
+                sessionTitle: $session->title,
+                startsAt:     $session->start_at?->toIso8601String(),
+                isUpdate:     false,
+            );
+        }
 
         return response()->json([
             'success' => true,
@@ -266,17 +271,21 @@ class InstructorCourseContentController extends Controller
 
         $fresh = $session->fresh();
 
+        $announcedBefore = $this->journeyAnnouncedProgram((int) $session->course_id);
+        $timesBefore     = $this->meetingTimes($fresh);
         $this->syncJourney($fresh, Course::find($session->course_id), instantsWritten: array_key_exists('start_at', $data) || array_key_exists('end_at', $data));
 
-        // Notify enrolled students about the session update.
-        $courseTitle = Course::where('id', $session->course_id)->value('title') ?? 'الدورة';
-        NotificationService::sessionScheduled(
-            courseId:     $session->course_id,
-            courseTitle:  $courseTitle,
-            sessionTitle: $fresh->title,
-            startsAt:     $fresh->start_at?->toIso8601String(),
-            isUpdate:     true,
-        );
+        // Notify enrolled students about the session update, unless the program journey already tells them (one message, not two).
+        if (! $this->journeyAnnouncesSession($fresh, $announcedBefore, $timesBefore)) {
+            $courseTitle = Course::where('id', $session->course_id)->value('title') ?? 'الدورة';
+            NotificationService::sessionScheduled(
+                courseId:     $session->course_id,
+                courseTitle:  $courseTitle,
+                sessionTitle: $fresh->title,
+                startsAt:     $fresh->start_at?->toIso8601String(),
+                isUpdate:     true,
+            );
+        }
 
         return response()->json([
             'success' => true,
@@ -783,6 +792,52 @@ class InstructorCourseContentController extends Controller
                 'start_at' => ['لا يمكن نقل لقاء بدأ وسُجّل حضوره إلى موعد لاحق. تواصل مع إدارة البرامج لتعديل الموعد.'],
             ]);
         }
+    }
+
+    /** Whether the journey had already announced this program's confirmed schedule to its people (read BEFORE a save is reported). */
+    private function journeyAnnouncedProgram(int $courseId): bool
+    {
+        return ProgramScheduleState::query()->where('course_id', $courseId)->whereNotNull('confirmed_at')->where('announced_version', '>', 0)->exists();
+    }
+
+    /**
+     * The program journey is the one that tells people about this meeting (bell + push + mail: `program_schedule_updated`, or the first
+     * confirmation) when the meeting is one of the program's meetings AND, after this save, the program is confirmed and either:
+     *   - its schedule had already been announced before the save (the change goes out as an update), or
+     *   - its first announcement is now pending (announced_version 0: the confirmation carries the whole schedule).
+     * Then the legacy `session_scheduled` notice would be a second message about the same change. Otherwise (no program meeting, a program
+     * that is not confirmed, or one the journey just recorded silently as already running) the legacy notice stays the only one.
+     *
+     * An update of an already-announced schedule goes out only when the meeting's own time moved (or it was just created) and it is not
+     * over before and after the move (ProgramLifecycle::meaningfulChange): an edit of the title, the place or the link, or moving a past
+     * meeting, is announced by nobody else, so the legacy notice stays.
+     *
+     * @param  array{0: int, 1: int}|null  $timesBefore  the meeting's [starts_at, ends_at] timestamps before the save (null = none yet)
+     */
+    private function journeyAnnouncesSession(CourseSession $session, bool $announcedBefore, ?array $timesBefore): bool
+    {
+        $timesAfter = $this->meetingTimes($session);
+        if ($session->course_id === null || $timesAfter === null) {
+            return false;
+        }
+        $state = ProgramScheduleState::query()->where('course_id', $session->course_id)->first();
+        if ($state === null || $state->confirmed_at === null) {
+            return false;
+        }
+
+        if (! $announcedBefore) {
+            return (int) $state->announced_version === 0;   // the first confirmation carries the whole schedule
+        }
+
+        return $timesBefore !== $timesAfter && max($timesBefore[1] ?? 0, $timesAfter[1]) > now()->getTimestamp();
+    }
+
+    /** @return array{0: int, 1: int}|null the [starts_at, ends_at] timestamps of this session's program meeting (null = it has none) */
+    private function meetingTimes(CourseSession $session): ?array
+    {
+        $row = ProgramOccurrence::query()->where('course_session_id', $session->id)->first(['starts_at', 'ends_at']);
+
+        return $row === null ? null : [(int) $row->starts_at?->getTimestamp(), (int) $row->ends_at?->getTimestamp()];
     }
 
     /** The program journey after a session was written here (already UTC, so no wall-clock conversion): its meeting and the lifecycle. */

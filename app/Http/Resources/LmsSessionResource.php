@@ -10,6 +10,16 @@ use Illuminate\Http\Resources\Json\JsonResource;
 
 class LmsSessionResource extends JsonResource
 {
+    /** Primes the join-path lookups of the whole list once, so a row costs no query of its own. */
+    public static function collection($resource)
+    {
+        if (is_iterable($resource)) {
+            ProgramAccess::primeJoinPaths('lms_session', $resource instanceof \Illuminate\Pagination\AbstractPaginator ? $resource->getCollection() : $resource);
+        }
+
+        return parent::collection($resource);
+    }
+
     public function toArray(Request $request): array
     {
         $date     = $this->session_date?->toDateString();

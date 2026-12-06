@@ -23,6 +23,11 @@ use Illuminate\Console\Command;
  *   verdict `unknown`       no session has usable evidence: pick by inspecting a few sessions with their real-world time, using the
  *                           table below (it prints each session under both readings in Amsterdam time)
  *
+ * KNOWN APPOINTMENTS (`--known`, repeatable): «session id = the real start in Amsterdam time», taken from an invitation, an announcement
+ * or the instructor's own calendar, e.g. `--known="123=2025-03-10 18:00"`. For each, the stored start_at is read both ways and compared
+ * with the real time; a session matches `wall`, `utc` or `neither` (a wrong id / time). Known appointments count in the verdict next to
+ * the link-open evidence, so a verdict can be reached even where nobody opened a link.
+ *
  * The two readings differ by 1-2 hours (Amsterdam is UTC+1/+2) and the window is narrower than one hour (lead + tail < 60), so one
  * opening can never fit both readings of a session by more than the overlap; an opening late after the start fits neither and is
  * ignored. Writes nothing.
@@ -32,7 +37,8 @@ class ProbeProgramSessionConventionCommand extends Command
     protected $signature = 'programs:probe-session-convention
                             {--lead=15 : Minutes before the start an opening is still plausible}
                             {--tail=40 : Minutes after the start an opening is still plausible (lead + tail must stay under 60)}
-                            {--limit=25 : How many sessions to print}';
+                            {--limit=25 : How many sessions to print}
+                            {--known=* : A known real appointment: "<course session id>=<YYYY-MM-DD HH:MM in Amsterdam time>" (repeatable)}';
 
     protected $description = 'Read-only: decide whether legacy course sessions were stored as Amsterdam wall clock or as UTC, from real link-open times.';
 
@@ -96,18 +102,37 @@ class ProbeProgramSessionConventionCommand extends Command
                 ];
             });
 
+        // known real appointments: each one is decisive on its own (it is the truth, not a plausibility window)
+        $known = $this->checkKnown((array) $this->option('known'));
+        if ($known === null) {
+            return self::INVALID;
+        }
+        $knownTally = ['wall' => 0, 'utc' => 0, 'neither' => 0];
+        foreach ($known as $row) {
+            $knownTally[$row[5]]++;
+        }
+        $wall = $tally['wall'] + $knownTally['wall'];
+        $utc  = $tally['utc'] + $knownTally['utc'];
+
         $verdict = match (true) {
-            $tally['wall'] > 0 && $tally['utc'] > 0 => 'mixed',
-            $tally['wall'] > 0                      => 'wall',
-            $tally['utc'] > 0                       => 'utc',
-            default                                 => 'unknown',
+            $wall > 0 && $utc > 0 => 'mixed',
+            $wall > 0             => 'wall',
+            $utc > 0              => 'utc',
+            default               => 'unknown',
         };
 
         $this->table(['session', 'course', 'stored start_at', 'Amsterdam start if wall', 'Amsterdam start if utc', 'opens', 'fits'], array_slice($rows, 0, $limit));
+        if ($known !== []) {
+            $this->line('Known appointments (real Amsterdam start given with --known):');
+            $this->table(['session', 'stored start_at', 'Amsterdam start if wall', 'Amsterdam start if utc', 'real (known)', 'matches'], $known);
+        }
         $this->line(sprintf(
             'Sessions: decisive wall %d, decisive utc %d, fit both %d, fit neither %d, no link-open evidence %d, invalid wall time %d',
             $tally['wall'], $tally['utc'], $tally['both'], $tally['neither'], $tally['noevidence'], $tally['invalid'],
         ));
+        if ($known !== []) {
+            $this->line(sprintf('Known appointments: wall %d, utc %d, match neither %d (check the id / time)', $knownTally['wall'], $knownTally['utc'], $knownTally['neither']));
+        }
         $this->line('VERDICT: '.$verdict);
         $this->line(match ($verdict) {
             'wall'    => 'Run: php artisan programs:backfill-occurrences --convention=wall --dry-run   (then without --dry-run)',
@@ -117,5 +142,43 @@ class ProbeProgramSessionConventionCommand extends Command
         });
 
         return self::SUCCESS;
+    }
+
+    /**
+     * @param  list<string>  $values  "<id>=<YYYY-MM-DD HH:MM>"
+     * @return list<array{0: int, 1: string, 2: string, 3: string, 4: string, 5: string}>|null  null = a malformed value (reported)
+     */
+    private function checkKnown(array $values): ?array
+    {
+        $out = [];
+        foreach ($values as $value) {
+            if (! preg_match('/^\s*(\d+)\s*=\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})\s*$/', (string) $value, $m)) {
+                $this->error("--known \"{$value}\": expected <course session id>=<YYYY-MM-DD HH:MM> (Amsterdam time).");
+
+                return null;
+            }
+            $session = CourseSession::query()->find((int) $m[1]);
+            if ($session === null || $session->start_at === null) {
+                $this->error("--known: course session #{$m[1]} does not exist or has no start_at.");
+
+                return null;
+            }
+            $real   = str_replace('T', ' ', $m[2]);
+            $stored = $session->start_at->format('Y-m-d H:i:s');
+            try {
+                $ifWall = AmsterdamWallClock::toLocal(AmsterdamWallClock::toUtc($stored))->format('Y-m-d H:i');
+            } catch (\Throwable) {
+                $ifWall = 'invalid';
+            }
+            $ifUtc = AmsterdamWallClock::toLocal(CarbonImmutable::parse($stored, 'UTC'))->format('Y-m-d H:i');
+
+            $out[] = [(int) $session->id, $stored, $ifWall.' (if wall)', $ifUtc.' (if utc)', $real, match (true) {
+                $ifWall === $real && $ifUtc !== $real => 'wall',
+                $ifUtc === $real && $ifWall !== $real => 'utc',
+                default                               => 'neither',
+            }];
+        }
+
+        return $out;
     }
 }

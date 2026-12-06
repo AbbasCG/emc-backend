@@ -402,6 +402,12 @@ class UniversalLearnerEnrollmentTest extends TestCase
         $enrolled = $this->userWithRole($role);
         $outsider = $this->userWithRole('student');
         $course = $this->course(['meeting_link' => 'https://meet.example/room-1', 'is_online' => true]);
+        // the program has its meeting, so the EMC page is the way in (a program with none keeps its link for those it admits)
+        \App\Models\ProgramOccurrence::query()->create([
+            'course_id' => $course->id, 'code' => app(\App\Services\ProgramOccurrenceService::class)->newCode(), 'sequence' => 1,
+            'starts_at' => now()->addDay()->format('Y-m-d H:i:s'), 'ends_at' => now()->addDay()->addHour()->format('Y-m-d H:i:s'),
+            'schedule_timezone' => 'Europe/Amsterdam', 'status' => 'scheduled', 'revision' => 0,
+        ]);
         $staff = in_array($role, ['admin', 'super_admin', 'tech_admin', 'executive_admin', 'programs_manager', 'department_manager'], true);
 
         $this->assertNull($this->linkSeenBy($outsider, $course));

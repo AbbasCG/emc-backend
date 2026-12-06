@@ -121,7 +121,13 @@ class StudentLearnController extends Controller
             ? ProgramLinks::occurrenceCodes('course_session', $course->modules->flatMap(fn ($m) => $m->sessions->pluck('id')))
             : [];
 
-        $modulesData = $course->modules->map(function ($mod) use ($user, $bridge, $progressSvc, $moduleSubmissions, $concealLinks, $course, $moduleSessionCodes) {
+        // a session is concealed only when it has an EMC join path (its program meeting); one the journey could not link keeps its link
+        $viaJoinPage = fn ($s): bool => $concealLinks && ProgramAccess::concealsCourseSessionLink($user, (int) $course->id, (int) $s->id);
+        // ...and a session with no join path keeps its link only for its own audience (not another class group's session)
+        $hideLink = fn ($s): bool => $viaJoinPage($s)
+            || ($concealLinks && ProgramAccess::withholdsSessionFromAudience($user, (int) $course->id, $s->class_group_id !== null ? (int) $s->class_group_id : null, $s->is_visible));
+
+        $modulesData = $course->modules->map(function ($mod) use ($user, $bridge, $progressSvc, $moduleSubmissions, $concealLinks, $course, $moduleSessionCodes, $hideLink, $viaJoinPage) {
             $progress = $progressSvc->computeForModule($mod, $user);
 
             $lessons = $mod->lessons->map(fn ($l) => [
@@ -157,13 +163,13 @@ class StudentLearnController extends Controller
                 'course_id'     => $s->course_id,
                 'module_id'     => $s->module_id,
                 'title'         => $s->title,
-                'description'   => $concealLinks ? ProgramAccess::concealText($s->description, 'description') : $s->description,
+                'description'   => $hideLink($s) ? ProgramAccess::concealText($s->description, 'description') : $s->description,
                 'start_at'      => $s->start_at?->toISOString(),
                 'end_at'        => $s->end_at?->toISOString(),
                 'location_type' => $s->location_type,
-                'location'      => $concealLinks ? ProgramAccess::concealText($s->location, 'location') : $s->location,
-                'meeting_link'  => $concealLinks ? null : $s->meeting_link,
-                'join_url'      => $concealLinks ? ProgramLinks::joinPageUrl($course, $moduleSessionCodes[(int) $s->id] ?? null) : null,
+                'location'      => $hideLink($s) ? ProgramAccess::concealText($s->location, 'location') : $s->location,
+                'meeting_link'  => $hideLink($s) ? null : $s->meeting_link,
+                'join_url'      => $viaJoinPage($s) ? ProgramLinks::joinPageUrl($course, $moduleSessionCodes[(int) $s->id] ?? null) : null,
                 'sort_order'    => (int) $s->sort_order,
                 'status'        => $s->status,
                 'is_visible'    => $s->is_visible,

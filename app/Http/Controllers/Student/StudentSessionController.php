@@ -122,6 +122,7 @@ class StudentSessionController extends Controller
             ->when($statusFilter, fn ($q) => $q->where('status', $statusFilter))
             ->when(! $statusFilter, fn ($q) => $q->whereNotIn('status', ['cancelled', 'archived']))
             ->get();
+        ProgramAccess::primeJoinPaths('lms_session', $lmsSessions);   // a fixed number of queries for the whole list, not per row
         $lmsCodes = ProgramLinks::occurrenceCodes('lms_session', $lmsSessions->pluck('id'));
         $lmsSessions = $lmsSessions->map(fn (LmsSession $s) => $this->formatLmsSession($s, $lmsCodes));
 
@@ -133,6 +134,7 @@ class StudentSessionController extends Controller
             ->when($statusFilter, fn ($q) => $q->where('status', $statusFilter))
             ->when(! $statusFilter, fn ($q) => $q->whereNotIn('status', ['cancelled', 'archived']))
             ->get();
+        ProgramAccess::primeJoinPaths('course_session', $courseSessions);
         $courseCodes = ProgramLinks::occurrenceCodes('course_session', $courseSessions->pluck('id'));
         $courseSessions = $courseSessions->map(fn (CourseSession $s) => $this->formatCourseSession($s, $courseCodes));
 
@@ -173,12 +175,18 @@ class StudentSessionController extends Controller
             ], 403);
         }
 
-        // Every program meeting (workshop or course) is joined from its EMC page (window + verified email + enrollment enforced, the
-        // attempt recorded in program_join_attempts): this endpoint never returns the external link and never writes a link-open row
-        // for it. Only a session that belongs to no program (no course) keeps the legacy behaviour below.
-        // Decided by the course id (withTrashed): a soft-deleted program's meeting is still a program meeting, `->course` would be null.
+        // A program meeting with an EMC join path (its occurrence, or a one-session program's page) is joined from that page (window +
+        // verified email + enrollment enforced, the attempt recorded in program_join_attempts): this endpoint never returns its external
+        // link and never writes a link-open row for it. A session with no join path keeps the legacy open-link below, for its own
+        // audience only. Decided by the course id (withTrashed): a soft-deleted program's meeting is still a program meeting.
         $courseId = $courseSession->course_id !== null ? (int) $courseSession->course_id : null;
-        if ($courseId !== null && ProgramAccess::concealsMeetingLinkOfCourseId($user, $courseId)) {
+        if (ProgramAccess::withholdsSessionFromAudience($user, $courseId, $courseSession->class_group_id !== null ? (int) $courseSession->class_group_id : null, $courseSession->is_visible)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'هذه الجلسة غير متاحة لك.',
+            ], 403);
+        }
+        if ($courseId !== null && ProgramAccess::concealsCourseSessionLink($user, $courseId, (int) $courseSession->id)) {   // no program meeting = no EMC join path: legacy open-link below
             $code   = ProgramLinks::occurrenceCodes('course_session', [$courseSession->id])[(int) $courseSession->id] ?? null;
             $course = ProgramAccess::courseById($courseId);
 
@@ -277,7 +285,7 @@ class StudentSessionController extends Controller
     {
         $startsAt = $s->start_at?->toIso8601String();
         $endsAt   = $s->end_at?->toIso8601String();
-        $hide     = ProgramAccess::concealsMeetingLinkOfCourseId(request()->user(), $s->course_id !== null ? (int) $s->course_id : null);
+        $hide     = ProgramAccess::concealsCourseSessionLink(request()->user(), $s->course_id !== null ? (int) $s->course_id : null, (int) $s->id);
         $joinCourse = $hide ? ProgramAccess::courseById((int) $s->course_id) : null;
 
         return [

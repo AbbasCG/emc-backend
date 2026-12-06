@@ -126,15 +126,22 @@ class ProgramAttendanceService
         ];
     }
 
-    /** @return array{status: string, approved_at: string|null, approved_by: array{id: int, name: string}|null} */
+    /**
+     * `legacy_locked`: a DRAFT sheet whose rows were already saved (and locked) by the old instructor attendance screen. Its rows can no
+     * longer be edited except by programs management; what is left to do is to review and approve it («اعتماد الكشف»).
+     *
+     * @return array{status: string, approved_at: string|null, approved_by: array{id: int, name: string}|null, legacy_locked: bool}
+     */
     public function sheetPayload(ProgramOccurrence $occurrence): array
     {
-        $sheet = ProgramAttendanceSheet::query()->with('approver:id,name')->where('occurrence_id', $occurrence->id)->first();
+        $sheet  = ProgramAttendanceSheet::query()->with('approver:id,name')->where('occurrence_id', $occurrence->id)->first();
+        $status = $sheet?->status ?? ProgramAttendanceSheet::DRAFT;
 
         return [
-            'status'      => $sheet?->status ?? ProgramAttendanceSheet::DRAFT,
-            'approved_at' => $sheet?->approved_at?->clone()->utc()->toIso8601ZuluString(),
-            'approved_by' => $sheet?->approver ? ['id' => (int) $sheet->approver->id, 'name' => (string) $sheet->approver->name] : null,
+            'status'        => $status,
+            'approved_at'   => $sheet?->approved_at?->clone()->utc()->toIso8601ZuluString(),
+            'approved_by'   => $sheet?->approver ? ['id' => (int) $sheet->approver->id, 'name' => (string) $sheet->approver->name] : null,
+            'legacy_locked' => $status !== ProgramAttendanceSheet::APPROVED && $this->isLegacyLocked($occurrence),
         ];
     }
 
@@ -234,11 +241,17 @@ class ProgramAttendanceService
                 }
             }
 
+            // a sheet the old screen saved and locked BEFORE this meeting entered the journey (a backfilled meeting) was already announced
+            // by that screen at the time («تم تسجيل حضورك» per save): approving it now records the decision and tells nobody again
+            $announcedByTheOldScreen = $this->lockedBeforeTheJourney($occurrence);
+
             $sheet->forceFill(['status' => ProgramAttendanceSheet::APPROVED, 'approved_by' => $actor->id, 'approved_at' => now()])->save();
             $this->lockLegacy($occurrence, $actor);
             // after the approval is COMMITTED: a notice must never describe an approval that a later failure rolls back
             // (announceApproval swallows and logs its own failures, so it cannot break the request after the commit either)
-            DB::afterCommit(fn () => $this->announceApproval($occurrence, $actor));
+            if (! $announcedByTheOldScreen) {
+                DB::afterCommit(fn () => $this->announceApproval($occurrence, $actor));
+            }
 
             return $sheet;
         });
@@ -552,6 +565,23 @@ class ProgramAttendanceService
                 $q->orWhere('session_id', $occurrence->lms_session_id);
             }
         })->exists();
+    }
+
+    /** The old screen's lock of this meeting is older than the meeting's place in the journey (the occurrence was backfilled after it). */
+    private function lockedBeforeTheJourney(ProgramOccurrence $occurrence): bool
+    {
+        if ($occurrence->created_at === null || ($occurrence->course_session_id === null && $occurrence->lms_session_id === null)) {
+            return false;
+        }
+
+        return AttendanceLock::query()->where(function ($q) use ($occurrence) {
+            if ($occurrence->course_session_id !== null) {
+                $q->where('course_session_id', $occurrence->course_session_id);
+            }
+            if ($occurrence->lms_session_id !== null) {
+                $q->orWhere('session_id', $occurrence->lms_session_id);
+            }
+        })->where('locked_at', '<', $occurrence->created_at)->exists();
     }
 
     /** An approved sheet also locks the legacy instructor screen of that curriculum / live session (it would otherwise diverge from the sheet). */

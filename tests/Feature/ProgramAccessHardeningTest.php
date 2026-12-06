@@ -190,6 +190,8 @@ class ProgramAccessHardeningTest extends TestCase
         $student = $this->user();
         $this->enroll($student, $course, 'pending_payment');
         $this->enroll($student, $workshop, 'registered');
+        $this->occurrence($workshop);   // each program has its meeting (a program with none has no EMC way in and keeps its link)
+        $this->occurrence($course);
         Sanctum::actingAs($student);
 
         $rows = collect($this->getJson('/api/student/registrations')->assertOk()->json('data'))->keyBy('course_id');

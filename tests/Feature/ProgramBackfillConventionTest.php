@@ -56,6 +56,35 @@ class ProgramBackfillConventionTest extends TestCase
         $this->assertStringContainsString('--convention=wall', $out);
     }
 
+    public function test_known_real_appointments_decide_the_convention_without_any_link_open(): void
+    {
+        // winter (CET, UTC+1) and summer (CEST, UTC+2): stored «18:00», really held at 18:00 Amsterdam = wall clock
+        $winter = $this->legacySession('2025-12-15 18:00:00', '2025-12-15 20:00:00');
+        $summer = $this->legacySession('2025-06-16 18:00:00', '2025-06-16 20:00:00');
+        Artisan::call('programs:probe-session-convention', ['--known' => ["{$winter->id}=2025-12-15 18:00", "{$summer->id}=2025-06-16 18:00"]]);
+        $out = Artisan::output();
+        $this->assertStringContainsString('Known appointments', $out);
+        $this->assertStringContainsString('VERDICT: wall', $out);
+        $this->assertSame(0, ProgramOccurrence::query()->count(), 'read-only');
+
+        // the same stored value really held at 19:00 Amsterdam in winter = a real UTC instant (18:00 UTC)
+        Artisan::call('programs:probe-session-convention', ['--known' => ["{$winter->id}=2025-12-15 19:00"]]);
+        $this->assertStringContainsString('VERDICT: utc', Artisan::output());
+
+        // one known appointment says wall and another says utc: no single flag
+        Artisan::call('programs:probe-session-convention', ['--known' => ["{$winter->id}=2025-12-15 19:00", "{$summer->id}=2025-06-16 18:00"]]);
+        $this->assertStringContainsString('VERDICT: mixed', Artisan::output());
+
+        // a time that matches neither reading is reported, not counted as evidence for either
+        Artisan::call('programs:probe-session-convention', ['--known' => ["{$winter->id}=2025-12-15 09:00"]]);
+        $out = Artisan::output();
+        $this->assertStringContainsString('neither', $out);
+        $this->assertStringContainsString('VERDICT: unknown', $out);
+
+        // a malformed value is refused
+        $this->assertSame(\Illuminate\Console\Command::INVALID, Artisan::call('programs:probe-session-convention', ['--known' => ['abc']]));
+    }
+
     public function test_the_probe_recognises_utc_storage_from_real_link_opens(): void
     {
         // stored «19:00» and really 19:00 UTC (= 20:00 Amsterdam): the student opened at 18:50 UTC
