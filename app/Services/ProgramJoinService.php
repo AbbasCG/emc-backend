@@ -10,6 +10,7 @@ use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Models\User;
 use App\Support\ProgramAccess;
+use App\Support\ProgramJoinability;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -95,18 +96,23 @@ class ProgramJoinService
     }
 
     /**
-     * @return string  the external meeting URL
-     *
-     * @throws ProgramJourneyException
+     * EVERY join check, evaluated together, in the order join() reports them (join() throws the first; the dashboard join card reads all
+     * of them, so the card and join can never disagree):
+     *   EMAIL_NOT_VERIFIED, NOT_ENROLLED (no active enrollment / its instructor), NOT_AVAILABLE (hidden session) or NOT_ENROLLED (another
+     *   class group), CANCELLED, ENDED or NOT_YET_OPEN, NO_LINK.
+     * Pure read: records nothing.
      */
-    public function join(User $user, Course $course, ProgramOccurrence $occurrence): string
+    public function joinability(User $user, Course $course, ProgramOccurrence $occurrence, ?CarbonImmutable $now = null): ProgramJoinability
     {
+        $now ??= CarbonImmutable::now('UTC');
+        $failures = [];
+
         if ($user->email_verified_at === null) {
-            throw new ProgramJourneyException('EMAIL_NOT_VERIFIED', 'وثّق بريدك الإلكتروني أولًا ثم عد للانضمام.', 403);
+            $failures[] = new ProgramJourneyException('EMAIL_NOT_VERIFIED', 'وثّق بريدك الإلكتروني أولًا ثم عد للانضمام.', 403);
         }
 
         if (! $this->hasActiveEnrollment($user, $course) || $this->guard->teachesCourse($user, $course)) {
-            throw new ProgramJourneyException('NOT_ENROLLED', 'لا يوجد تسجيل فعّال لحسابك في هذا البرنامج. سجّل أولًا ثم عد للانضمام.', 403);
+            $failures[] = new ProgramJourneyException('NOT_ENROLLED', 'لا يوجد تسجيل فعّال لحسابك في هذا البرنامج. سجّل أولًا ثم عد للانضمام.', 403);
         }
 
         // a meeting that is not for everybody enrolled stays closed to the others: a hidden curriculum session, and a class-scoped one for
@@ -114,25 +120,21 @@ class ProgramJoinService
         $session = $occurrence->courseSession;
         if ($session !== null) {
             if ($session->is_visible === false) {
-                throw new ProgramJourneyException('NOT_AVAILABLE', 'هذا اللقاء غير متاح حاليًا.', 404);
-            }
-            if ($session->class_group_id !== null && ! \App\Models\ClassGroupStudent::query()->where('class_group_id', $session->class_group_id)->where('user_id', $user->id)->whereIn('status', \App\Models\ClassGroupStudent::ACTIVE_STATUSES)->exists()) {
-                throw new ProgramJourneyException('NOT_ENROLLED', 'هذا اللقاء مخصّص لصف آخر.', 403);
+                $failures[] = new ProgramJourneyException('NOT_AVAILABLE', 'هذا اللقاء غير متاح حاليًا.', 404);
+            } elseif ($session->class_group_id !== null && ! \App\Models\ClassGroupStudent::query()->where('class_group_id', $session->class_group_id)->where('user_id', $user->id)->whereIn('status', \App\Models\ClassGroupStudent::ACTIVE_STATUSES)->exists()) {
+                $failures[] = new ProgramJourneyException('NOT_ENROLLED', 'هذا اللقاء مخصّص لصف آخر.', 403);
             }
         }
 
         if ($occurrence->isCancelled()) {
-            throw new ProgramJourneyException('CANCELLED', 'أُلغي هذا اللقاء.', 409);
-        }
-
-        $now = CarbonImmutable::now('UTC');
-        if ($now->greaterThan($occurrence->ends_at)) {
-            throw new ProgramJourneyException('ENDED', 'انتهى هذا اللقاء، ولم يعد الانضمام متاحًا.', 409);
+            $failures[] = new ProgramJourneyException('CANCELLED', 'أُلغي هذا اللقاء.', 409);
         }
 
         $opensAt = $this->opensAt($occurrence);
-        if ($now->lessThan($opensAt)) {
-            throw new ProgramJourneyException(
+        if ($now->greaterThan($occurrence->ends_at)) {
+            $failures[] = new ProgramJourneyException('ENDED', 'انتهى هذا اللقاء، ولم يعد الانضمام متاحًا.', 409);
+        } elseif ($now->lessThan($opensAt)) {
+            $failures[] = new ProgramJourneyException(
                 'NOT_YET_OPEN',
                 'لم يفتح الانضمام بعد، يفتح قبل موعد اللقاء بـ '.$this->opensMinutesBefore().' دقائق.',
                 409,
@@ -142,8 +144,25 @@ class ProgramJoinService
 
         $url = $this->meetingUrl($occurrence, $course);
         if ($url === null) {
-            throw new ProgramJourneyException('NO_LINK', 'لم يُضَف رابط اللقاء بعد. سيصلك إشعار حين يتوفر، أو تواصل مع فريق البرامج.', 409);
+            $failures[] = new ProgramJourneyException('NO_LINK', 'لم يُضَف رابط اللقاء بعد. سيصلك إشعار حين يتوفر، أو تواصل مع فريق البرامج.', 409);
         }
+
+        return new ProgramJoinability($failures, $url, $opensAt);
+    }
+
+    /**
+     * @return string  the external meeting URL
+     *
+     * @throws ProgramJourneyException  the first failed check of joinability()
+     */
+    public function join(User $user, Course $course, ProgramOccurrence $occurrence): string
+    {
+        $now   = CarbonImmutable::now('UTC');
+        $check = $this->joinability($user, $course, $occurrence, $now);
+        if (! $check->allowed()) {
+            throw $check->first();
+        }
+        $url = (string) $check->url;
 
         $workshop = ProgramAccess::isOneSession($course);
 

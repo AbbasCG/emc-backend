@@ -230,6 +230,10 @@ final class AccountErasureService
         if (Schema::hasTable('program_join_attempts')) {
             DB::table('program_join_attempts')->where('user_id', $userId)->delete();
         }
+        // round 7: the dashboard suggestion views are product measurement about this person, nothing to keep
+        if (Schema::hasTable('program_suggestion_views')) {
+            DB::table('program_suggestion_views')->where('user_id', $userId)->delete();
+        }
         if (Schema::hasTable('program_evaluation_invitations')) {
             $invitationIds = DB::table('program_evaluation_invitations')->where('user_id', $userId)->pluck('id')->all();
             if ($invitationIds !== []) {

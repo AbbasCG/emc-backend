@@ -79,6 +79,8 @@ final class PersonalDataExportService
             // staff confirmed for them and the evaluation they were invited to / answered
             'program_notifications' => $this->rows('program_notifications', ['recipient_user_id' => $id], ['id', 'course_id', 'type', 'recipient_email', 'status', 'sent_at', 'created_at']),
             'program_join_attempts' => $this->rows('program_join_attempts', ['user_id' => $id], ['id', 'occurrence_id', 'first_attempt_at', 'last_attempt_at', 'attempts_count']),
+            // round 7: the workshop suggestions this account saw on its dashboard
+            'program_suggestion_views' => $this->rows('program_suggestion_views', ['user_id' => $id], ['id', 'course_id', 'first_seen_at', 'last_seen_at', 'times']),
             'program_attendances' => $this->rows('program_attendances', ['user_id' => $id], ['id', 'occurrence_id', 'status', 'source', 'confirmed_at', 'notes']),
             'program_evaluation_invitations' => $this->rows('program_evaluation_invitations', ['user_id' => $id], ['id', 'course_id', 'sent_at', 'expires_at', 'answered_at']),
             'program_evaluation_responses' => $this->programEvaluationResponses($id),

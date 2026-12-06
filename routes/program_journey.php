@@ -13,8 +13,9 @@
 |   attendance  confirmed attendance, sheets, approval (admin + instructor)
 |   evaluation  public evaluation form + results
 |   admin       the program details page (overview, participants, evaluations, notifications)
+|   dashboard   round 7: the user's join cards + workshop suggestions, and the admin «أثر اقتراحات الورش»
 */
 
-foreach (['mail', 'join', 'attendance', 'evaluation', 'admin'] as $concern) {
+foreach (['mail', 'join', 'attendance', 'evaluation', 'admin', 'dashboard'] as $concern) {
     require __DIR__.'/program_journey/'.$concern.'.php';
 }

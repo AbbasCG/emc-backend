@@ -255,6 +255,12 @@ class ProgramShareService
 
     private function imageUrl(?string $path): ?string
     {
+        return self::coverUrl($path);
+    }
+
+    /** The public URL of a program image (the share page's cover), shared with the dashboard cards. */
+    public static function coverUrl(?string $path): ?string
+    {
         if (! $path) {
             return null;
         }

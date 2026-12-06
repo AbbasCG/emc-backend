@@ -21,6 +21,7 @@ use App\Services\NotificationService;
 use App\Services\PaymentGatewayService;
 use App\Support\CourseComputedStatus;
 use App\Support\PaymentStatuses;
+use App\Support\RegistrationSource;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -128,7 +129,7 @@ class RegistrationController extends Controller
                 // arrives next waits for this registration (see GuardsInstructorAssignment).
                 app(LearnerEnrollmentGuard::class)->assertCanEnroll($authUser, $locked, $validated['email'] ?? null);
 
-                $registration = Registration::create([
+                $attributes = [
                     'course_id'          => $validated['course_id'],
                     'user_id'            => $authUser?->id,
                     'full_name'          => $authUser?->name ?? $validated['full_name'],
@@ -141,12 +142,37 @@ class RegistrationController extends Controller
                     'gender'             => $validated['gender'] ?? null,
                     'notes'              => $validated['notes'] ?? null,
                     'status'             => $courseIsPaid ? RegistrationStatus::PENDING_PAYMENT->value : RegistrationStatus::REGISTERED->value,
-                ]);
+                ];
+                // round 7: where it came from (not fillable; a guest cannot claim the signed-in dashboard)
+                $source = RegistrationSource::normalize($validated['source'] ?? null, $authUser !== null);
+
+                // `registrations` is UNIQUE on (user_id, course_id), soft-deleted rows included: an account whose earlier registration
+                // was CANCELLED, or SOFT-DELETED whatever its status (the duplicate check above does not see trashed rows), registers again
+                // on that same row (as CheckoutController does) instead of inserting a second one and failing on the unique key. The row
+                // is restored and takes the new status; its source is kept if it had one (written once, never overwritten).
+                $registration = $authUser ? Registration::withTrashed()
+                    ->where('user_id', $authUser->id)->where('course_id', $course->id)
+                    ->where(fn ($q) => $q->whereIn('status', [RegistrationStatus::CANCELLED->value, 'Cancelled'])->orWhereNotNull('deleted_at'))
+                    ->lockForUpdate()->first() : null;
+
+                if ($registration !== null) {
+                    if ($registration->trashed()) {
+                        $registration->deleted_at = null;
+                    }
+                    $registration->fill($attributes);
+                } else {
+                    $registration = new Registration($attributes);
+                }
+                if ($registration->acquisition_source === null) {
+                    $registration->acquisition_source = $source;
+                }
+                $registration->save();
 
                 if (! $courseIsPaid) {
-                    // Ensure student_progress exists for authenticated users
+                    // Ensure student_progress exists for authenticated users; an existing row (a re-registration on a reused
+                    // registration) keeps the progress already made, it is never zeroed
                     if ($authUser) {
-                        StudentProgress::updateOrCreate(
+                        StudentProgress::firstOrCreate(
                             ['user_id' => $authUser->id, 'course_id' => $course->id],
                             [
                                 'progress_percentage'              => 0,

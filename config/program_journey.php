@@ -15,6 +15,12 @@ return [
     'join_opens_minutes_before' => (int) env('PROGRAM_JOIN_OPENS_MINUTES_BEFORE', 10),
 
     /*
+     | The dashboard join card (GET /api/student/program-join-cards) lists a meeting whose «انضمام» opens within this many hours (and
+     | until it ends).
+     */
+    'dashboard_join_horizon_hours' => (int) env('PROGRAM_DASHBOARD_JOIN_HORIZON_HOURS', 24),
+
+    /*
      | The evaluation invitation goes out this many minutes AFTER the program's last meeting ends (and only once its attendance sheets
      | are approved).
      */
