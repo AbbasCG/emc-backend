@@ -90,9 +90,10 @@ class StudentDashboardController extends Controller
         $activeStatuses    = RegistrationStatus::activeEnrollment();
         $completedStatuses = ['attended', 'Attended'];
 
+        \App\Support\ProgramLinks::programMeetings($registrations->pluck('course_id')->filter());   // one query for the program-link rule of every row
         $currentCourses = $registrations->map(function (Registration $reg) use (
             $progressKeyed, $attemptMap, $bookingMap, $classAssignmentMap, $placement,
-            $activeStatuses, $completedStatuses
+            $activeStatuses, $completedStatuses, $user
         ) {
             $c   = $reg->course;
             $p   = $progressKeyed->get($reg->course_id);
@@ -140,7 +141,10 @@ class StudentDashboardController extends Controller
                 'status'                  => $reg->status,
                 'start_date'              => $c?->start_date?->format('Y-m-d'),
                 'start_time'              => $c?->start_time,
-                'meeting_link'            => $c?->meeting_link,
+                // the legacy link (no meeting to join yet) only for a registration that grants access: never pending payment / no-show / refunded
+                'meeting_link'            => in_array($reg->status instanceof \BackedEnum ? (string) $reg->status->value : (string) $reg->status, \App\Enums\RegistrationStatus::activeEnrollment(), true)
+                    && ! \App\Support\ProgramAccess::concealsProgramLink($user, $c) ? $c?->meeting_link : null,
+                'join_url'                => \App\Support\ProgramAccess::programJoinUrl($user, $c),
                 'course_image'            => $c?->course_image,
                 'requires_placement_test' => $requiresPlacement,
                 'placement_progress'      => $placementProgress,
@@ -153,7 +157,7 @@ class StudentDashboardController extends Controller
                     'schedule_day'    => $cg->schedule_day,
                     'schedule_time'   => $cg->schedule_time ? substr($cg->schedule_time, 0, 5) : null,
                     'location_type'   => $cg->location_type,
-                    'meeting_link'    => $cg->meeting_link,
+                    'meeting_link'    => $cg->meeting_link,   // a class group has no join path (no program occurrence): its link stays as it was
                     'start_date'      => $cg->start_date?->format('Y-m-d'),
                     'instructor_name' => $cg->instructor?->user?->name ?? $cg->instructor?->name,
                     'assigned_at'     => $cgs->assigned_at?->toIso8601String(),
@@ -170,13 +174,15 @@ class StudentDashboardController extends Controller
         $nowDate = now()->toDateString();
         $nowTime = now()->format('H:i:s');
 
-        $allEnrolledSessions = LmsSession::query()
+        $dashboardSessions = LmsSession::query()
             ->with(['course:id,title,slug', 'instructor.user'])
             ->where(function ($q) use ($courseIds) {
                 $q->whereIn('course_id', $courseIds)
                     ->orWhereHas('workshop', fn ($w) => $w->whereIn('course_id', $courseIds));
             })
             ->whereNotIn('status', ['cancelled', 'archived'])
+            // a live session scoped to a class group is that group's (as on /api/student/sessions)
+            ->visibleToClassGroupIn($enrollment->classGroupIdsByCourse($user)->values())
             ->where(function ($q) use ($nowDate) {
                 // Include sessions from last 2 days so "ended" group has data
                 $q->where('session_date', '>=', now()->subDays(2)->toDateString());
@@ -184,8 +190,15 @@ class StudentDashboardController extends Controller
             ->orderBy('session_date')
             ->orderBy('start_time')
             ->take(20)
-            ->get()
-            ->map(function (LmsSession $s) use ($nowDate, $nowTime) {
+            ->get();
+
+        \App\Support\ProgramAccess::primeJoinPaths('lms_session', $dashboardSessions);
+        $sessionCodes = \App\Support\ProgramLinks::occurrenceCodes('lms_session', $dashboardSessions->pluck('id'));
+
+        $allEnrolledSessions = $dashboardSessions
+            ->map(function (LmsSession $s) use ($nowDate, $nowTime, $user, $sessionCodes) {
+                // every program meeting (course or workshop) is joined from its EMC page; the external link is staff-only
+                $concealed = \App\Support\ProgramAccess::concealsLmsSessionLink($user, $s);
                 $date      = $s->session_date?->toDateString();
                 $startTime = $s->start_time;
                 $endTime   = $s->end_time;
@@ -214,10 +227,13 @@ class StudentDashboardController extends Controller
                     'end_time'         => $endTime,
                     'starts_at'        => $startsAt,
                     'ends_at'          => $endsAt,
-                    'meeting_url'      => $s->meeting_url,
-                    'meeting_link'     => $s->meeting_url,
+                    'meeting_url'      => $concealed ? null : $s->meeting_url,
+                    'meeting_link'     => $concealed ? null : $s->meeting_url,
+                    'join_url'         => $concealed && ($joinCourse = \App\Support\ProgramAccess::courseOfLmsSession($s)) !== null
+                        ? \App\Support\ProgramLinks::joinPageUrl($joinCourse, $sessionCodes[(int) $s->id] ?? null)
+                        : null,
                     'recording_url'    => $s->recording_url,
-                    'location'         => $s->location,
+                    'location'         => $concealed ? \App\Support\ProgramAccess::concealText($s->location, 'location') : $s->location,
                     'status'           => $computed,   // computed real-time status
                     'db_status'        => $s->status,  // raw DB status for reference
                     'instructor_name'  => $s->instructor?->user?->name ?? $s->instructor?->name,

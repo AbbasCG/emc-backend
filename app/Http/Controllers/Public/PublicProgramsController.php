@@ -11,6 +11,7 @@ use App\Models\LearningPathEnrollment;
 use App\Models\Registration;
 use App\Models\Track;
 use App\Models\Workshop;
+use App\Support\ProgramAccess;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -198,13 +199,13 @@ class PublicProgramsController extends Controller
 
                 'featured_learning_paths' => LearningPathResource::collection($featuredLPs)->resolve(),
 
-                'courses'    => CourseResource::collection($courses)->resolve(),
+                'courses'    => $this->withoutMeetingLinks(CourseResource::collection($courses)->resolve()),
 
                 'workshops'  => $workshops->map(fn (Workshop $w) => $this->formatWorkshop($w))->values(),
 
                 'learning_paths' => LearningPathResource::collection($allLPs)->resolve(),
 
-                'latest_programs' => CourseResource::collection($latestCourses)->resolve(),
+                'latest_programs' => $this->withoutMeetingLinks(CourseResource::collection($latestCourses)->resolve()),
             ],
             'meta' => [
                 'courses' => [
@@ -254,6 +255,28 @@ class PublicProgramsController extends Controller
         });
     }
 
+    /**
+     * The catalog is public: the external meeting link of a program is never part of it (not even for a signed-in viewer who could see it
+     * elsewhere). Participants get it from POST /api/programs/{slug}/join, after the server's checks.
+     *
+     * @param  array<int, array<string, mixed>>  $rows
+     * @return array<int, array<string, mixed>>
+     */
+    private function withoutMeetingLinks(array $rows): array
+    {
+        return array_map(function (array $row) {
+            $row = array_diff_key($row, ['meeting_link' => true, 'meeting_url' => true]);
+            // a link pasted into the free text is the link too: the public catalog never shows it
+            foreach (['location' => 'location', 'description' => 'description'] as $field => $kind) {
+                if (array_key_exists($field, $row) && is_string($row[$field])) {
+                    $row[$field] = ProgramAccess::concealText($row[$field], $kind);
+                }
+            }
+
+            return $row;
+        }, $rows);
+    }
+
     private function formatWorkshop(Workshop $w): array
     {
         $course = $w->course;
@@ -270,7 +293,7 @@ class PublicProgramsController extends Controller
             'id'               => $w->id,
             'title'            => $w->title ?? $course?->title,
             'slug'             => $w->slug ?? $course?->slug,
-            'short_description' => $w->description ?? $course?->short_description,
+            'short_description' => ProgramAccess::concealText($w->description, 'description') ?? $course?->short_description,
             'image_url'        => $this->resolveImageUrl($course?->course_image),
             'price'            => $course?->price !== null ? (float) $course->price : null,
             'is_free'          => (bool) ($course?->is_free ?? ($course?->price == 0)),
@@ -281,7 +304,6 @@ class PublicProgramsController extends Controller
             'start_date'       => $w->start_date?->format('Y-m-d'),
             'end_date'         => $w->end_date?->format('Y-m-d'),
             'start_time'       => $w->start_time,
-            'meeting_link'     => $w->meeting_link,
             'level'            => $course?->level,
             'language'         => $course?->language,
             'certificate'      => (bool) ($course?->certificate_available ?? false),

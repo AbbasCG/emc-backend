@@ -119,8 +119,11 @@ final class AccountErasureService
             }
 
             // events off: the Auditable trait would otherwise copy the old name and email into the audit log
-            User::withoutEvents(function () use ($user) {
-                $user->forceFill([
+            // the saved time zone is personal data too (it says where the person lives)
+            $zone = Schema::hasColumn('users', 'timezone') ? ['timezone' => null, 'timezone_confirmed_at' => null] : [];
+
+            User::withoutEvents(function () use ($user, $zone) {
+                $user->forceFill($zone + [
                     'name'                      => self::DELETED_NAME,
                     // the reserved .invalid TLD never resolves; the random part keeps the unique index happy and lets the person register again later
                     'email'                     => 'deleted-'.$user->id.'-'.Str::lower(Str::random(10)).'@'.self::DELETED_DOMAIN,
@@ -174,6 +177,8 @@ final class AccountErasureService
                 // a registration with a payment keeps only the payer's name and email (the legal record); phone, place and notes go
                 DB::table('registrations')->where('user_id', $user->id)->where('full_name', '!=', self::DELETED_NAME)->update(['phone' => null, 'city' => null, 'notes' => null]);
             }
+            $this->scrubProgramJourney($user->id, $oldEmail);
+
             if (Schema::hasTable('certificates') && Schema::hasColumn('certificates', 'recipient_email')) {
                 // the certificate stays verifiable by its code (with the holder's name); the holder's email address does not
                 DB::table('certificates')->where('user_id', $user->id)->update(['recipient_email' => null]);
@@ -205,6 +210,43 @@ final class AccountErasureService
         }
 
         return $blocked;
+    }
+
+    /**
+     * The program journey's traces of the person:
+     *   - the mail ledger keeps WHAT was sent and when (the exactly-once dedupe keys carry only ids), but not to whom: the address, the
+     *     account link, the schedule snapshot and any error text go;
+     *   - «حاولوا الانضمام» (join attempts) is telemetry about the person: deleted;
+     *   - the evaluation invitation (it is the link between the person and what they answered) and the answers with it: deleted;
+     *   - confirmed attendance stays as a record of the meeting (like the legacy attendance rows) minus its free-text note.
+     */
+    private function scrubProgramJourney(int $userId, string $oldEmail): void
+    {
+        if (Schema::hasTable('program_notifications')) {
+            DB::table('program_notifications')
+                ->where(fn ($q) => $q->where('recipient_user_id', $userId)->orWhere('recipient_email', $oldEmail))
+                ->update(['recipient_email' => 'deleted@'.self::DELETED_DOMAIN, 'recipient_user_id' => null, 'payload' => null, 'error' => null]);
+        }
+        if (Schema::hasTable('program_join_attempts')) {
+            DB::table('program_join_attempts')->where('user_id', $userId)->delete();
+        }
+        // round 7: the dashboard suggestion views (and, round 8, the suggestion clicks on the same rows) are product measurement about
+        // this person, nothing to keep
+        if (Schema::hasTable('program_suggestion_views')) {
+            DB::table('program_suggestion_views')->where('user_id', $userId)->delete();
+        }
+        if (Schema::hasTable('program_evaluation_invitations')) {
+            $invitationIds = DB::table('program_evaluation_invitations')->where('user_id', $userId)->pluck('id')->all();
+            if ($invitationIds !== []) {
+                if (Schema::hasTable('program_evaluation_responses')) {
+                    DB::table('program_evaluation_responses')->whereIn('invitation_id', $invitationIds)->delete();
+                }
+                DB::table('program_evaluation_invitations')->whereIn('id', $invitationIds)->delete();
+            }
+        }
+        if (Schema::hasTable('program_attendances')) {
+            DB::table('program_attendances')->where('user_id', $userId)->update(['notes' => null]);
+        }
     }
 
     /** Keys that identify a person inside the old/new values copied into an audit row. */

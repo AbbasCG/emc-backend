@@ -140,7 +140,12 @@ class CheckoutController extends Controller
         try {
             $couponRaceLost = false;
 
-            $result = DB::transaction(function () use ($user, $course, $coupon, $pricing, $existingRegistration, $availability, &$couponRaceLost) {
+            // where the registration came from; written when the row is created, or on a reused row that has none yet (never
+            // overwritten: Registration::booted keeps the first value). Round 8: dashboard_suggestion only with a server-recorded
+            // suggestion click of this account (RegistrationSource::resolve), never on the client's word alone
+            $source = \App\Support\RegistrationSource::resolve($request->input('source'), (int) $user->id, (int) $course->id);
+
+            $result = DB::transaction(function () use ($user, $course, $coupon, $pricing, $existingRegistration, $availability, $source, &$couponRaceLost) {
                 $locked = $availability->lockAndAssertOpen($course, $user->id);
                 // Re-checked under the course lock: an instructor assigned a moment ago is seen, and an assignment that arrives
                 // next waits for this registration (see GuardsInstructorAssignment).
@@ -209,6 +214,9 @@ class CheckoutController extends Controller
                 ];
 
                 if ($existingRegistration) {
+                    if ($existingRegistration->acquisition_source === null && $source !== null) {
+                        $existingRegistration->acquisition_source = $source;
+                    }
                     $existingRegistration->update($registrationAttrs);
                     $registration = $existingRegistration;
 
@@ -222,10 +230,12 @@ class CheckoutController extends Controller
                         ->where('status', CouponUsage::STATUS_RESERVED)
                         ->update(['status' => CouponUsage::STATUS_CANCELLED]);
                 } else {
-                    $registration = Registration::create(array_merge($registrationAttrs, [
+                    $registration = new Registration(array_merge($registrationAttrs, [
                         'user_id'   => $user->id,
                         'course_id' => $course->id,
                     ]));
+                    $registration->acquisition_source = $source;
+                    $registration->save();
                 }
 
                 // ── Zero-price result (Phase 13): a coupon may reduce the

@@ -28,5 +28,7 @@ final class PublicIntakePaths
         'api/ambassador-invitations/accept',
         'api/instructor-invitations/inspect',   // same: the emailed link is the credential, the visitor has no session
         'api/instructor-invitations/accept',
+        // NOT api/program-evaluations/*: since round 6 the evaluation link works only for its signed-in invitee (auth:sanctum), so
+        // it acts on an identity and keeps the normal CSRF check
     ];
 }

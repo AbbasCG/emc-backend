@@ -171,7 +171,7 @@ class WorkshopController extends Controller
 
             // Delivery
             'location_type'    => $c->location_type ?? 'online',
-            'meeting_link'     => $c->meeting_link,
+            // The external meeting link is never part of a public payload: participants get it from POST /api/programs/{slug}/join.
             'is_online'        => $isOnline,
 
             // Registration

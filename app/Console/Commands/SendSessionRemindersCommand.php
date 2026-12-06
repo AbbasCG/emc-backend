@@ -3,12 +3,15 @@
 namespace App\Console\Commands;
 
 use App\Mail\SessionReminderMail;
+use App\Models\ClassGroupStudent;
 use App\Models\CourseSession;
 use App\Models\LmsSession;
 use App\Models\NotificationLog;
 use App\Models\Registration;
 use App\Models\User;
 use App\Services\EmailService;
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 
@@ -44,14 +47,17 @@ class SendSessionRemindersCommand extends Command
                     continue;
                 }
 
-                $enrolledUserIds = Registration::where('course_id', $session->course_id)
-                    ->whereIn('status', ['confirmed', 'active', 'approved'])
-                    ->pluck('user_id')
-                    ->unique()
-                    ->all();
+                if (in_array($session->status, ['cancelled', 'archived'], true) || $session->is_visible === false) {   // a hidden session is not the learners' to be reminded of
+                    continue;
+                }
 
-                $students = User::whereIn('id', $enrolledUserIds)->whereNotNull('email')->get();
+                $students = $this->enrolledStudents((int) $session->course_id, $session->class_group_id !== null ? (int) $session->class_group_id : null);
                 $startsAt = $session->start_at?->format('Y-m-d H:i');
+                // a meeting with an EMC join path is reached through its EMC page (the external link is only released by «انضمام»);
+                // a session the journey could not link keeps sending its own link, as before
+                $joinPage = ProgramAccess::concealsCourseSessionLink(null, (int) $session->course_id, (int) $session->id)
+                    ? ProgramLinks::joinPageUrl($session->course, ProgramLinks::occurrenceCodes('course_session', [$session->id])[(int) $session->id] ?? null)
+                    : $session->meeting_link;
 
                 foreach ($students as $student) {
                     if ($this->alreadySent($student->email, $session->id, 'course_session', $windowKey)) {
@@ -68,7 +74,7 @@ class SendSessionRemindersCommand extends Command
                             $session->title,
                             $session->course->title ?? '',
                             $startsAt ?? '',
-                            $session->meeting_link,
+                            $joinPage,
                             $hoursAhead
                         ),
                         "تذكير بجلستك: {$session->title}",
@@ -99,14 +105,20 @@ class SendSessionRemindersCommand extends Command
                     continue;
                 }
 
-                $enrolledUserIds = Registration::where('course_id', $courseId)
-                    ->whereIn('status', ['confirmed', 'active', 'approved'])
-                    ->pluck('user_id')
-                    ->unique()
-                    ->all();
+                if (in_array($session->status, ['cancelled', 'archived'], true)) {
+                    continue;
+                }
 
-                $students = User::whereIn('id', $enrolledUserIds)->whereNotNull('email')->get();
+                $joinCourse = ProgramAccess::courseOfLmsSession($session);
+                if ($joinCourse === null) {
+                    continue;
+                }
+
+                $students = $this->enrolledStudents((int) $courseId, $session->class_group_id !== null ? (int) $session->class_group_id : null);
                 $startsAt = $session->session_date->format('Y-m-d') . ' ' . $session->start_time;
+                $joinPage = ProgramAccess::concealsLmsSessionLink(null, $session)
+                    ? ProgramLinks::joinPageUrl($joinCourse, ProgramLinks::occurrenceCodes('lms_session', [$session->id])[(int) $session->id] ?? null)
+                    : $session->meeting_url;
 
                 foreach ($students as $student) {
                     if ($this->alreadySent($student->email, $session->id, 'lms_session', $windowKey)) {
@@ -123,7 +135,7 @@ class SendSessionRemindersCommand extends Command
                             $session->title,
                             $session->course?->title ?? '',
                             $startsAt,
-                            $session->meeting_url,
+                            $joinPage,
                             $hoursAhead
                         ),
                         "تذكير بجلستك: {$session->title}",
@@ -136,6 +148,25 @@ class SendSessionRemindersCommand extends Command
 
         $this->info("Session reminder emails dispatched: {$sent}");
         return self::SUCCESS;
+    }
+
+    /**
+     * The accounts that hold an enrollment granting access (the platform's one definition, RegistrationStatus::activeEnrollment): a
+     * registration waiting for payment, cancelled or no-show gets no reminder. A guest registration counts through the verified account
+     * that has its email. A session scoped to a class group is that group's only: its active members, nobody else in the course.
+     *
+     * @return \Illuminate\Support\Collection<int, User>
+     */
+    private function enrolledStudents(int $courseId, ?int $classGroupId = null): \Illuminate\Support\Collection
+    {
+        $registrations = Registration::query()->where('course_id', $courseId)->activeEnrollment()->get(['id', 'user_id', 'email']);
+        $userIds       = collect(ProgramAccess::effectiveUserIds($registrations))->filter()->unique()->values()->all();
+        if ($classGroupId !== null) {
+            $members = ClassGroupStudent::query()->where('class_group_id', $classGroupId)->whereIn('status', ClassGroupStudent::ACTIVE_STATUSES)->pluck('user_id')->map(fn ($id) => (int) $id)->all();
+            $userIds = array_values(array_intersect(array_map('intval', $userIds), $members));
+        }
+
+        return User::whereIn('id', $userIds)->whereNotNull('email')->get();
     }
 
     private function alreadySent(string $email, int $sessionId, string $sessionType, string $window): bool

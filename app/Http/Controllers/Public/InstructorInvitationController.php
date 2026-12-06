@@ -16,7 +16,7 @@ use Illuminate\Http\JsonResponse;
  *   POST /api/instructor-invitations/inspect  {token}
  *        → {success, state: valid | expired | used | cancelled | unavailable, and for `valid` only: course_title, email_masked, expires_at,
  *           required_fields, optional_fields, limits}. Always HTTP 200, so the page decides from `state`.
- *   POST /api/instructor-invitations/accept   multipart {token, name, title, bio, image?, password, password_confirmation, terms_accepted, age_confirmed}
+ *   POST /api/instructor-invitations/accept   multipart {token, name, title, bio, country_code, city, timezone, image?, password, password_confirmation, terms_accepted, age_confirmed}
  *        → {success: true, message, login_url}, or {success: false, code, message} with code
  *          validation_failed (422) | expired | used | cancelled | unavailable (410) | needs_review (409)
  */
@@ -42,6 +42,9 @@ class InstructorInvitationController extends Controller
                 'name'     => $data['name'],
                 'title'    => $data['title'],
                 'bio'      => $data['bio'],
+                'country_code' => $data['country_code'],
+                'city'     => $data['city'],
+                'timezone' => $data['timezone'],
                 'password' => $data['password'],
             ], $request->file('image'));
         } catch (InstructorInvitationException $e) {

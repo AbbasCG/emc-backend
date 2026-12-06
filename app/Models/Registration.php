@@ -32,6 +32,41 @@ class Registration extends Model
         'levels_purchased',
     ];
 
+    protected static function booted(): void
+    {
+        // Round 7: `acquisition_source` (not fillable; see App\Support\RegistrationSource) is written once and never overwritten: a
+        // pending registration that becomes active keeps where it came from, and a later write of another value is dropped.
+        static::updating(function (Registration $registration) {
+            if ($registration->isDirty('acquisition_source') && $registration->getOriginal('acquisition_source') !== null) {
+                $registration->acquisition_source = $registration->getOriginal('acquisition_source');
+            }
+        });
+        // The program journey: a participant whose registration BECOMES active (registered, or payment confirmed: a card webhook, a manual
+        // payment, an admin action...) gets their confirmation, once. Only a change of status counts (or a row created already active),
+        // so editing a name or a note on an active registration does nothing here.
+        static::saved(function (Registration $registration) {
+            if ($registration->wasChanged('status') && self::isJourneyActive($registration)) {
+                \App\Services\ProgramLifecycle::dispatchRegistrationActivated($registration);
+            }
+        });
+        // Eloquent reports no «changes» for an INSERT: a row created already active has its own hook.
+        static::created(function (Registration $registration) {
+            if (self::isJourneyActive($registration)) {
+                \App\Services\ProgramLifecycle::dispatchRegistrationActivated($registration);
+            }
+        });
+    }
+
+    private static function isJourneyActive(Registration $registration): bool
+    {
+        $status = $registration->status instanceof \BackedEnum ? $registration->status->value : (string) $registration->status;
+
+        return in_array($status, self::JOURNEY_ACTIVE_STATUSES, true);
+    }
+
+    /** Statuses a registration enters when the participant is really in: the one that sends the participant's confirmation. */
+    public const JOURNEY_ACTIVE_STATUSES = ['registered', 'payment_confirmed', 'Registered', 'Payment Confirmed'];
+
     public function course()
     {
         return $this->belongsTo(Course::class);
@@ -69,6 +104,20 @@ class Registration extends Model
             $q->where('user_id', $user->id)
                 ->orWhere('email', $user->email);
         });
+    }
+
+    /**
+     * Round 7: the registrations of this account as the dashboard reads them: by account, and by e-mail only once the account's e-mail
+     * is verified (the rule of ProgramAccess::effectiveUserIds), so an unverified account cannot claim a guest registration of an
+     * address it does not own.
+     */
+    public function scopeForStudentVerified(Builder $query, User $user): Builder
+    {
+        if ($user->email_verified_at === null) {
+            return $query->where('user_id', $user->id);
+        }
+
+        return $this->scopeForStudent($query, $user);
     }
 
     /** Statuses that grant LMS access — must stay aligned with StudentRegistrationsController::courses. */

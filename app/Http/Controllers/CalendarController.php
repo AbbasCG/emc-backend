@@ -16,6 +16,8 @@ use App\Models\Registration;
 use App\Models\Task;
 use App\Models\Workshop;
 use App\Services\CalendarService;
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -403,6 +405,8 @@ class CalendarController extends Controller
                 ->merge($this->normalizeLmsSessions(
                     LmsSession::with(['course:id,title,slug'])
                         ->whereIn('course_id', $enrolledCourseIds)
+                        // a live session scoped to a class group is that group's (as on /api/student/sessions)
+                        ->visibleToClassGroupIn(app(\App\Services\LmsEnrollmentService::class)->classGroupIdsByCourse($user)->values())
                         ->whereIn('status', ['scheduled', 'live'])
                         ->whereBetween('session_date', [$start->toDateString(), $end->toDateString()])
                         ->get(),
@@ -484,7 +488,10 @@ class CalendarController extends Controller
                 return $e;
             }
 
-            return ['meeting_link' => null, 'can_join' => false] + $e;
+            // nor a link pasted in its free text
+            return ['meeting_link' => null, 'can_join' => false,
+                'location' => ProgramAccess::concealText($e['location'] ?? null, 'location'),
+                'description' => ProgramAccess::concealText($e['description'] ?? null, 'description')] + $e;
         });
     }
 
@@ -616,11 +623,16 @@ class CalendarController extends Controller
 
     private function normalizePrograms(Collection $courses, $user, bool $canEdit): Collection
     {
+        ProgramLinks::programMeetings($courses->pluck('id'));   // one query for the whole list
+
         return $courses->map(function (Course $course) use ($user, $canEdit) {
             $startAt = $this->courseScheduleStartAt($course);
             $endAt   = $this->courseScheduleEndAt($course);
             $type    = $this->resolveProgramCalendarType($course);
             $instructor = $course->instructor?->user;
+            // a program's external link is joined from its EMC page once it has a meeting to join; only staff (and the program's own
+            // instructor) see it. A program with no meeting yet has no EMC way in, so it keeps its link (foreign events lose it below).
+            $hide       = ProgramAccess::concealsProgramLink($user, $course);
 
             return [
                 'id'           => 'program-' . $course->id,
@@ -629,12 +641,13 @@ class CalendarController extends Controller
                 'type'         => $type,
                 'title'        => $course->title,
                 'subtitle'     => $this->programSubtitle($course),
-                'description'  => $course->description ?? $course->short_description,
+                'description'  => $this->visibleDescription($hide, $course->description ?? $course->short_description),
                 'start_at'     => $startAt?->toIso8601String(),
                 'end_at'       => $endAt?->toIso8601String(),
                 'status'       => $course->status ?? 'draft',
-                'location'     => $course->location,
-                'meeting_link' => $course->meeting_link,
+                'location'     => $this->visibleLocation($hide, $course->location),
+                'meeting_link' => $hide ? null : $course->meeting_link,
+                'join_url'     => $hide ? ProgramLinks::programUrl($course) : null,
                 'image_url'    => $this->programImageUrl($course->course_image ?? $course->course_thumbnail),
                 'instructor'   => $instructor
                     ? ['id' => $instructor->id, 'name' => $instructor->name]
@@ -658,13 +671,32 @@ class CalendarController extends Controller
 
     // ── Normalizers ───────────────────────────────────────────────────────────
 
+    /** A concealed program meeting must not leak its external link through the free-text location either. */
+    private function visibleLocation(bool $hide, ?string $location): ?string
+    {
+        return $hide ? ProgramAccess::concealText($location, 'location') : $location;
+    }
+
+    /** The same for the description: conferencing-host URLs pasted in it are the link too. */
+    private function visibleDescription(bool $hide, ?string $description): ?string
+    {
+        return $hide ? ProgramAccess::concealText($description, 'description') : $description;
+    }
+
     /**
      * LMS live/scheduled class sessions (table: lms_sessions).
      * These have session_date + start_time / end_time.
      */
     private function normalizeLmsSessions(Collection $sessions, $user, bool $canEdit): Collection
     {
-        return $sessions->map(function ($s) use ($canEdit) {
+        ProgramAccess::primeJoinPaths('lms_session', $sessions);   // a fixed number of queries for the whole list, not per row
+        $codes = ProgramLinks::occurrenceCodes('lms_session', $sessions->pluck('id'));
+
+        return $sessions->map(function ($s) use ($canEdit, $user, $codes) {
+            $hide       = ProgramAccess::concealsLmsSessionLink($user, $s);
+            $joinCourse = $hide ? ProgramAccess::courseOfLmsSession($s) : null;
+            $joinUrl    = $joinCourse ? ProgramLinks::joinPageUrl($joinCourse, $codes[(int) $s->id] ?? null) : null;
+
             $dateStr  = $s->session_date instanceof Carbon
                 ? $s->session_date->toDateString()
                 : (string) $s->session_date;
@@ -682,12 +714,13 @@ class CalendarController extends Controller
                 'type'         => 'session',
                 'title'        => $s->title,
                 'subtitle'     => $s->course?->title,
-                'description'  => $s->description,
+                'description'  => $this->visibleDescription($hide, $s->description),
                 'start_at'     => $startAt?->toIso8601String(),
                 'end_at'       => $endAt?->toIso8601String(),
                 'status'       => $s->status ?? 'scheduled',
-                'location'     => $s->location,
-                'meeting_link' => $s->meeting_url,
+                'location'     => $this->visibleLocation($hide, $s->location),
+                'meeting_link' => $hide ? null : $s->meeting_url,
+                'join_url'     => $joinUrl,
                 'course'       => $s->course
                     ? ['id' => $s->course->id, 'title' => $s->course->title, 'slug' => $s->course->slug]
                     : null,
@@ -696,7 +729,7 @@ class CalendarController extends Controller
                 'owner'        => null,
                 'visibility'   => 'all',
                 'can_edit'     => $canEdit,
-                'can_join'     => (bool) $s->meeting_url,
+                'can_join'     => ! $hide && (bool) $s->meeting_url,
             ];
         });
     }
@@ -707,32 +740,53 @@ class CalendarController extends Controller
      */
     private function normalizeCourseSessions(Collection $sessions, $user, bool $canEdit): Collection
     {
-        return $sessions->map(fn ($s) => [
-            'id'           => 'course_session_' . $s->id,
-            'type'         => 'session',
-            'title'        => $s->title,
-            'subtitle'     => $s->course?->title,
-            'description'  => $s->description,
-            'start_at'     => $this->safeCarbon($s->start_at)?->toIso8601String(),
-            'end_at'       => $this->safeCarbon($s->end_at)?->toIso8601String(),
-            'status'       => $s->status ?? 'published',
-            'location'     => $s->location,
-            'meeting_link' => $s->meeting_link,
-            'course'       => $s->course
-                ? ['id' => $s->course->id, 'title' => $s->course->title, 'slug' => $s->course->slug]
-                : null,
-            'workshop'     => null,
-            'department'   => null,
-            'owner'        => null,
-            'visibility'   => 'all',
-            'can_edit'     => $canEdit,
-            'can_join'     => (bool) $s->meeting_link,
-        ]);
+        ProgramAccess::primeJoinPaths('course_session', $sessions);
+        $codes = ProgramLinks::occurrenceCodes('course_session', $sessions->pluck('id'));
+
+        return $sessions->map(function ($s) use ($canEdit, $user, $codes) {
+            $courseId   = $s->course_id !== null ? (int) $s->course_id : null;
+            $viaJoin    = ProgramAccess::concealsCourseSessionLink($user, $courseId, (int) $s->id);   // only with an EMC join path
+            // a session with no join path keeps its link only for its own audience (not another class group's session)
+            $hide       = $viaJoin || ProgramAccess::withholdsSessionFromAudience($user, $courseId, $s->class_group_id !== null ? (int) $s->class_group_id : null, $s->is_visible);
+            $joinCourse = $viaJoin ? ProgramAccess::courseById($courseId) : null;
+
+            return [
+                'id'           => 'course_session_' . $s->id,
+                'type'         => 'session',
+                'title'        => $s->title,
+                'subtitle'     => $s->course?->title,
+                'description'  => $this->visibleDescription($hide, $s->description),
+                'start_at'     => $this->safeCarbon($s->start_at)?->toIso8601String(),
+                'end_at'       => $this->safeCarbon($s->end_at)?->toIso8601String(),
+                'status'       => $s->status ?? 'published',
+                'location'     => $this->visibleLocation($hide, $s->location),
+                'meeting_link' => $hide ? null : $s->meeting_link,
+                'join_url'     => $joinCourse ? ProgramLinks::joinPageUrl($joinCourse, $codes[(int) $s->id] ?? null) : null,
+                'course'       => $s->course
+                    ? ['id' => $s->course->id, 'title' => $s->course->title, 'slug' => $s->course->slug]
+                    : null,
+                'workshop'     => null,
+                'department'   => null,
+                'owner'        => null,
+                'visibility'   => 'all',
+                'can_edit'     => $canEdit,
+                'can_join'     => ! $hide && (bool) $s->meeting_link,
+            ];
+        });
     }
 
     private function normalizeWorkshops(Collection $workshops, $user, bool $canEdit): Collection
     {
-        return $workshops->map(function ($w) use ($canEdit) {
+        $meetings = ProgramLinks::programMeetings($workshops->pluck('course_id')->filter());   // one query for the whole list
+
+        return $workshops->map(function ($w) use ($canEdit, $user, $meetings) {
+            // a workshop is a program: its external link is joined from its EMC page once it has a meeting to join (a workshop with no
+            // course has no page: no link)
+            $hide = $w->course_id !== null
+                ? ProgramAccess::concealsMeetingLinkOfCourseId($user, (int) $w->course_id) && ($meetings[(int) $w->course_id] ?? false)
+                : ! ProgramAccess::seesRawMeetingLink($user, null);
+            $joinCourse = $hide && $w->course_id !== null ? ProgramAccess::courseById((int) $w->course_id) : null;
+
             $dateStr = $w->start_date instanceof Carbon
                 ? $w->start_date->toDateString()
                 : (string) ($w->start_date ?? '');
@@ -754,12 +808,13 @@ class CalendarController extends Controller
                 'type'         => 'workshop',
                 'title'        => $w->title,
                 'subtitle'     => $w->course?->title,
-                'description'  => $w->description,
+                'description'  => $this->visibleDescription($hide, $w->description),
                 'start_at'     => $startAt?->toIso8601String(),
                 'end_at'       => $endAt?->toIso8601String(),
                 'status'       => $w->status ?? 'published',
                 'location'     => $w->location_type,
-                'meeting_link' => $w->meeting_link,
+                'meeting_link' => $hide ? null : $w->meeting_link,
+                'join_url'     => $joinCourse ? ProgramLinks::programUrl($joinCourse) : null,
                 'course'       => $w->course
                     ? ['id' => $w->course->id, 'title' => $w->course->title, 'slug' => $w->course->slug ?? null]
                     : null,
@@ -770,7 +825,7 @@ class CalendarController extends Controller
                     : null,
                 'visibility'   => 'all',
                 'can_edit'     => $canEdit,
-                'can_join'     => (bool) $w->meeting_link,
+                'can_join'     => ! $hide && (bool) $w->meeting_link,
             ];
         });
     }
@@ -937,6 +992,13 @@ class CalendarController extends Controller
 
     // ── ICS builder for normalized events ─────────────────────────────────────
 
+    private function icsUrl(string $value): ?string
+    {
+        $clean = (string) preg_replace('/[\s\p{C}]+/u', '', $value);
+
+        return preg_match('#^https?://[^\s]+$#i', $clean) === 1 ? $clean : null;
+    }
+
     private function buildIcsFromNormalized(Collection $events): string
     {
         $esc = fn (string $t): string =>
@@ -967,11 +1029,19 @@ class CalendarController extends Controller
             if (! empty($ev['description'])) {
                 $lines[] = 'DESCRIPTION:' . $esc($ev['description']);
             }
+            // A participant's event carries the EMC join page (join_url) in LOCATION (when nothing better is known) and in URL, never the
+            // external meeting link: that one is only in the staff events, which have no join_url.
+            $joinUrl = $ev['join_url'] ?? null;
             if (! empty($ev['location'])) {
                 $lines[] = 'LOCATION:' . $esc($ev['location']);
+            } elseif (! empty($joinUrl)) {
+                $lines[] = 'LOCATION:' . $esc($joinUrl);
             }
-            if (! empty($ev['meeting_link'])) {
-                $lines[] = 'URL:' . $ev['meeting_link'];
+            // URL is a URI value, not TEXT: it is never escaped like TEXT, so strip every control character and space (a CR/LF in
+            // staff-entered data would otherwise start a new, attacker-chosen ICS property) and only accept an http(s) address.
+            $url = $this->icsUrl(! empty($ev['meeting_link']) ? (string) $ev['meeting_link'] : (string) $joinUrl);
+            if ($url !== null) {
+                $lines[] = 'URL:' . $url;
             }
             $lines[] = 'END:VEVENT';
         }

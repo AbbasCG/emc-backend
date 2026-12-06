@@ -42,6 +42,9 @@ class InstructorPlacementController extends Controller
             abort(403, 'ليس لديك صلاحية الوصول إلى هذه الدورة.');
         }
 
+        // a one-session workshop's roster belongs to the programs team, never to its own instructor
+        \App\Support\ProgramAccess::refuseWorkshopRoster($request->user(), (int) $course->id);
+
         if (! $course->requires_placement_test) {
             return response()->json([
                 'success' => false,

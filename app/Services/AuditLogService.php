@@ -257,11 +257,15 @@ class AuditLogService
         return (string) ($model->name ?? $model->title ?? $model->email ?? $model->getKey());
     }
 
+    /** Fields whose VALUE is masked (the change itself is still logged): an external meeting link must not be readable from the audit trail. */
+    private const MASKED_FIELDS = ['meeting_link', 'meeting_url'];
+
     /** Strip sensitive field values before persisting. */
     private static function sanitize(array $values): array
     {
         return collect($values)
             ->reject(fn ($v, $k) => in_array($k, static::SENSITIVE_FIELDS, true))
+            ->map(fn ($v, $k) => in_array($k, self::MASKED_FIELDS, true) && $v !== null && $v !== '' ? '[redacted]' : $v)
             ->toArray();
     }
 }

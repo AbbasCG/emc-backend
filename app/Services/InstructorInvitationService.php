@@ -13,6 +13,7 @@ use App\Models\NotificationLog;
 use App\Models\Registration;
 use App\Models\User;
 use App\Enums\RegistrationStatus;
+use App\Support\InstructorInvitationMailData;
 use App\Support\Permissions;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\UploadedFile;
@@ -74,11 +75,12 @@ final class InstructorInvitationService
     public const MAX_LOOKUPS_PER_HOUR = 60;
 
     /** What the public form asks for and the limits it enforces (mirrors today's instructor profile: name, title, bio, a photo and the password). */
-    public const REQUIRED_FIELDS = ['name', 'title', 'bio', 'password', 'password_confirmation', 'terms_accepted', 'age_confirmed'];
+    /** country_code (ISO 3166-1 alpha-2), city and timezone (IANA): where the instructor is, so program times reach them in THEIR time. */
+    public const REQUIRED_FIELDS = ['name', 'title', 'bio', 'country_code', 'city', 'timezone', 'password', 'password_confirmation', 'terms_accepted', 'age_confirmed'];
 
     public const OPTIONAL_FIELDS = ['image'];
 
-    public const LIMITS = ['name' => 255, 'title' => 255, 'bio' => 2000, 'password_min' => 8, 'password_max' => 128, 'image_max_kb' => 3072];
+    public const LIMITS = ['name' => 255, 'title' => 255, 'bio' => 2000, 'city' => 100, 'password_min' => 8, 'password_max' => 128, 'image_max_kb' => 3072];
 
     /** The route's rule exactly: a listed role AND the permission (super_admin / tech_admin pass both, as the middleware lets them). */
     public static function canManage(?User $user): bool
@@ -703,7 +705,7 @@ final class InstructorInvitationService
      * and burns the link. The course stays whatever it was (a draft). Nothing is created when the link is unusable, or when an account with
      * the email exists by now (the invitation then goes to `needs_review`).
      *
-     * @param  array{name: string, title: string, bio: string, password: string}  $data
+     * @param  array{name: string, title: string, bio: string, country_code: string, city: string, timezone: string, password: string}  $data
      * @return array{user: User, instructor: Instructor, course: Course}
      *
      * @throws InstructorInvitationException  unavailable | expired | used | cancelled | needs_review
@@ -786,6 +788,11 @@ final class InstructorInvitationService
                         'must_change_password' => false,
                         'email_verified_at'    => now(),   // opening the emailed link proves they control the mailbox
                         'avatar'               => $avatarPath,
+                        // where they are: the program mail and screens show times in this zone (they just confirmed it on the form)
+                        'country_code'         => strtoupper((string) $data['country_code']),
+                        'city'                 => $data['city'],
+                        'timezone'             => $data['timezone'],
+                        'timezone_confirmed_at' => now(),
                         // what was agreed to and when, exactly as a self-registration records it (the form required both)
                         'terms_accepted_at'    => now(),
                         'terms_version'        => (string) config('legal.documents_version'),
@@ -851,6 +858,13 @@ final class InstructorInvitationService
             event(new InstructorAssignedEvent($course->fresh(), $instructor, $senderId));
         } catch (Throwable $e) {
             Log::error('Instructor invitation: the assignment event failed', ['invitation_id' => $inv->id, 'error' => $e->getMessage()]);
+        }
+
+        // The program journey: the new instructor now has the program and its schedule (idempotent with the Course model's own hook).
+        try {
+            ProgramLifecycle::dispatchCourseChanged($course->fresh() ?? $course, ProgramLifecycle::CAUSE_INSTRUCTOR);
+        } catch (Throwable $e) {
+            Log::error('Instructor invitation: the program journey hook failed', ['invitation_id' => $inv->id, 'error' => $e->getMessage()]);
         }
 
         try {
@@ -1071,13 +1085,16 @@ final class InstructorInvitationService
             return 'failed';
         }
 
+        // what the message says about the program (kind, cover, excerpt, schedule) is built in one place, shared with the preview command
+        $program = InstructorInvitationMailData::fromCourse($course);
+
         $logId = EmailService::dispatch(
             self::MAIL_TYPE,
             $inv->email,
             '',
             null,
-            new InstructorCourseInvitationMail((string) $course->title, self::inviteUrl($token), $this->expiresText($this->validityHours($inv))),
-            InstructorCourseInvitationMail::subjectFor((string) $course->title),
+            new InstructorCourseInvitationMail((string) $course->title, self::inviteUrl($token), $this->expiresText($this->validityHours($inv)), null, null, $program),
+            InstructorCourseInvitationMail::subjectFor((string) $course->title, (string) $program['kind_label']),
             // the log keeps who and what, never the link
             ['invitation_id' => $invitationId, 'course_id' => $course->id],
             ['triggered_by_user_id' => $actorId, 'related_course_id' => $course->id],

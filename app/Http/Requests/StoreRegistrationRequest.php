@@ -62,6 +62,8 @@ class StoreRegistrationRequest extends FormRequest
             'registration_code' => ['nullable', 'string', 'max:100'],
             'payment_provider' => ['nullable', 'in:stripe,paypal,fake'],
             'receipt'          => ['nullable', 'file', 'mimes:jpg,jpeg,png,pdf', 'max:4096'],
+            // round 7: where the registration came from; never refused, an unknown value is stored as NULL (RegistrationSource::normalize)
+            'source'           => ['nullable'],
         ];
     }
 

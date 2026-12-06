@@ -63,5 +63,8 @@ class PublicIntakePathsTest extends TestCase
         $this->postJson('/api/contact', [], $spa)->assertStatus(422);              // exempt: reaches validation
         $this->postJson('/api/volunteer-requests', [], $spa)->assertStatus(422);
         $this->postJson('/api/forms/does-not-exist/submit', [], $spa)->assertNotFound();
+        // round 6 (on purpose): the evaluation link now requires the invitee's sign-in, so it is no longer a guest endpoint and keeps CSRF
+        $this->postJson('/api/program-evaluations/inspect', [], $spa)->assertStatus(419);
+        $this->postJson('/api/program-evaluations/submit', [], $spa)->assertStatus(419);
     }
 }

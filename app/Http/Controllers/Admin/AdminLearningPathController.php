@@ -580,6 +580,12 @@ class AdminLearningPathController extends Controller
                 $invitations->closeOpenForCourse($id, 'instructor_changed');
             }
         }
+
+        // the program journey: a bulk update raises no model event either, so each course is handed to the lifecycle here (it decides
+        // whether the schedule is confirmed now, and tells the new instructor; a removed instructor just clears the confirmed state)
+        foreach (Course::query()->whereIn('id', $ids)->get() as $course) {
+            \App\Services\ProgramLifecycle::dispatchCourseChanged($course, \App\Services\ProgramLifecycle::CAUSE_INSTRUCTOR);
+        }
     }
 
     /**

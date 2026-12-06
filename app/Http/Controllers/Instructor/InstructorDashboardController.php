@@ -13,6 +13,8 @@ use App\Models\LmsSession;
 use App\Models\PlatformNotification;
 use App\Models\Registration;
 use App\Models\Workshop;
+use App\Support\ProgramAccess;
+use App\Support\ProgramAttendanceSignal;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -63,10 +65,20 @@ class InstructorDashboardController extends Controller
         $todayDate   = $now->toDateString();
         $currentTime = $now->format('H:i:s');
 
+        // A one-session workshop's attendance belongs to the programs team: its own instructor gets neither its count nor its roster.
+        // (also the workshops whose live session is assigned to him without being the course's instructor)
+        $ownSessionCourseIds = ProgramAccess::canManage($user) ? collect() : LmsSession::query()->with('workshop:id,course_id')
+            ->where('instructor_id', $profile->id)->get(['id', 'course_id', 'workshop_id'])
+            ->map(fn (LmsSession $s) => $s->course_id ?: $s->workshop?->course_id);
+        $restrictedCourseIds = ProgramAccess::canManage($user) ? [] : ProgramAccess::oneSessionCourseIds($courseIds->merge($ownSessionCourseIds));
+
         $pendingAttendanceCount = LmsSession::where(function ($q) use ($courseIds, $profile) {
             $q->whereIn('course_id', $courseIds)
               ->orWhere('instructor_id', $profile->id);
-        })->where(function ($q) use ($todayDate, $currentTime) {
+        })->when($restrictedCourseIds !== [], fn ($q) => $q
+            ->where(fn ($c) => $c->whereNull('course_id')->orWhereNotIn('course_id', $restrictedCourseIds))
+            ->whereDoesntHave('workshop', fn ($w) => $w->whereIn('course_id', $restrictedCourseIds))
+        )->where(function ($q) use ($todayDate, $currentTime) {
             // Past sessions: date before today OR (today AND end_time has passed)
             $q->whereDate('session_date', '<', $todayDate)
               ->orWhere(function ($inner) use ($todayDate, $currentTime) {
@@ -106,6 +118,20 @@ class InstructorDashboardController extends Controller
             ->take(15)
             ->get();
 
+        // Explicit attendance signal on each upcoming / today session: the kind of its program and whether THIS user may take its attendance
+        $upcomingItems = LmsSessionResource::collection($upcomingSessions)->resolve();
+        $effectiveCourse = fn (LmsSession $s): ?int => $s->course_id ? (int) $s->course_id : ($s->workshop?->course_id ? (int) $s->workshop->course_id : null);
+        $kinds   = ProgramAttendanceSignal::kinds($upcomingSessions->map($effectiveCourse));
+        $manager = ProgramAccess::canManage($user);
+        foreach ($upcomingSessions->values() as $i => $session) {
+            $courseId = $effectiveCourse($session);
+            $kind     = $courseId !== null ? ($kinds[$courseId] ?? ProgramAttendanceSignal::KIND_COURSE) : ProgramAttendanceSignal::KIND_COURSE;
+            $owns     = ($courseId !== null && $courseIds->contains($courseId)) || (int) $session->instructor_id === (int) $profile->id;
+
+            $upcomingItems[$i]['program_kind']       = $kind;
+            $upcomingItems[$i]['attendance_allowed'] = ProgramAttendanceSignal::allowed($manager, $kind, $owns);
+        }
+
         $pendingReviews = \App\Models\AssignmentSubmission::query()
             ->where('status', 'submitted')
             ->whereHas('assignment', function ($q) use ($courseIds) {
@@ -115,8 +141,9 @@ class InstructorDashboardController extends Controller
             ->count();
 
         // Recent student registrations for instructor's courses
+        // (a workshop's registrants are not listed here: names and e-mails stay with the programs team)
         $recentRegistrations = Registration::with('course:id,title,slug')
-            ->whereIn('course_id', $courseIds)
+            ->whereIn('course_id', $courseIds->reject(fn ($id) => in_array((int) $id, $restrictedCourseIds, true))->values())
             ->where('status', 'Registered')
             ->latest()
             ->take(5)
@@ -141,8 +168,10 @@ class InstructorDashboardController extends Controller
                 'sessions_count'           => $sessionsCount,
                 'pending_reviews'          => $pendingReviews,
                 'pending_attendance_count' => $pendingAttendanceCount,
+                // the same number under the name the instructor screens read (a restricted workshop's sessions are never counted)
+                'attendance_pending_count' => $pendingAttendanceCount,
                 'unread_notifications'     => PlatformNotification::where('user_id', $user->id)->where('is_read', false)->count(),
-                'upcoming_sessions'        => LmsSessionResource::collection($upcomingSessions)->resolve(),
+                'upcoming_sessions'        => $upcomingItems,
                 'recent_registrations'     => $recentRegistrations->values()->all(),
             ],
         ]);

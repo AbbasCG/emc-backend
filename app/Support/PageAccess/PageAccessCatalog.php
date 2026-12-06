@@ -244,6 +244,8 @@ final class PageAccessCatalog
                 '/dashboard/programs-manager/certificates', '/dashboard/programs-manager/certificates/issue',
             ]],
             ['lms.programs', '/dashboard/admin/programs', 'البرامج', $C::Lms, $R::SafeDelegatable, true, P::MANAGE_PROGRAMS, true, [
+                // the details page of ONE program (overview, participants, attendance, evaluations, mail log)
+                '/dashboard/admin/programs/:courseId',
                 '/dashboard/super-admin/crud/programs', '/dashboard/executive/programs', '/dashboard/department/programs',
             ]],
             ['lms.learning_paths', '/dashboard/super-admin/crud/learning-paths', 'المسارات التعليمية', $C::Lms, $R::SafeDelegatable, true, P::MANAGE_TRACKS, true, [
@@ -395,6 +397,7 @@ final class PageAccessCatalog
                 '/dashboard/instructor/calendar', '/dashboard/instructor/institute', '/dashboard/instructor/classes/:groupId/sessions/:sessionId',
                 '/dashboard/instructor/workshops', '/dashboard/instructor/sessions', '/dashboard/instructor/attendance',
                 '/dashboard/instructor/attendance/dashboard', '/dashboard/instructor/attendance/reports',
+                '/dashboard/instructor/programs/:courseId/attendance',
                 '/dashboard/instructor/submissions', '/dashboard/instructor/submissions/:submissionId?', '/dashboard/instructor/assignments/dashboard',
                 '/dashboard/instructor/assignments/missing-submissions',
             ]],

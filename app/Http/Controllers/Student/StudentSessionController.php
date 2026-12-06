@@ -9,6 +9,8 @@ use App\Models\LmsSession;
 use App\Models\SessionLinkOpen;
 use App\Policies\LmsSessionPolicy;
 use App\Services\LmsEnrollmentService;
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -119,8 +121,10 @@ class StudentSessionController extends Controller
             ->visibleToClassGroupIn($myClassGroupIds)
             ->when($statusFilter, fn ($q) => $q->where('status', $statusFilter))
             ->when(! $statusFilter, fn ($q) => $q->whereNotIn('status', ['cancelled', 'archived']))
-            ->get()
-            ->map(fn (LmsSession $s) => $this->formatLmsSession($s));
+            ->get();
+        ProgramAccess::primeJoinPaths('lms_session', $lmsSessions);   // a fixed number of queries for the whole list, not per row
+        $lmsCodes = ProgramLinks::occurrenceCodes('lms_session', $lmsSessions->pluck('id'));
+        $lmsSessions = $lmsSessions->map(fn (LmsSession $s) => $this->formatLmsSession($s, $lmsCodes));
 
         // ── 2. Course Sessions (planned content sessions) ─────────────────────
         $courseSessions = CourseSession::with(['course:id,title,slug'])
@@ -129,8 +133,10 @@ class StudentSessionController extends Controller
             ->where('is_visible', true)
             ->when($statusFilter, fn ($q) => $q->where('status', $statusFilter))
             ->when(! $statusFilter, fn ($q) => $q->whereNotIn('status', ['cancelled', 'archived']))
-            ->get()
-            ->map(fn (CourseSession $s) => $this->formatCourseSession($s));
+            ->get();
+        ProgramAccess::primeJoinPaths('course_session', $courseSessions);
+        $courseCodes = ProgramLinks::occurrenceCodes('course_session', $courseSessions->pluck('id'));
+        $courseSessions = $courseSessions->map(fn (CourseSession $s) => $this->formatCourseSession($s, $courseCodes));
 
         // ── Merge + sort by starts_at desc ────────────────────────────────────
         $all = $lmsSessions
@@ -151,12 +157,14 @@ class StudentSessionController extends Controller
      * POST /api/student/sessions/{session}/open-link
      *
      * Records that the student opened the meeting link, then returns the URL.
-     * The {session} route-model-binding resolves CourseSession by default.
+     *
+     * The global {session} binder resolves an LmsSession first (then a CourseSession) and hands that MODEL to the action, so the id is
+     * read from the ORIGINAL route value instead: this endpoint is about CourseSession rows only, whatever the binder resolved.
      */
-    public function openLink(Request $request, LmsEnrollmentService $enrollment, int $session): JsonResponse
+    public function openLink(Request $request, LmsEnrollmentService $enrollment): JsonResponse
     {
-        $user        = $request->user();
-        $courseSession = CourseSession::findOrFail($session);
+        $user          = $request->user();
+        $courseSession = CourseSession::findOrFail((int) $request->route()->originalParameter('session'));
 
         // Verify enrollment
         $enrolledIds = $enrollment->enrolledCourseIds($user);
@@ -165,6 +173,29 @@ class StudentSessionController extends Controller
                 'success' => false,
                 'message' => 'غير مسجّل في هذه الدورة.',
             ], 403);
+        }
+
+        // A program meeting with an EMC join path (its occurrence, or a one-session program's page) is joined from that page (window +
+        // verified email + enrollment enforced, the attempt recorded in program_join_attempts): this endpoint never returns its external
+        // link and never writes a link-open row for it. A session with no join path keeps the legacy open-link below, for its own
+        // audience only. Decided by the course id (withTrashed): a soft-deleted program's meeting is still a program meeting.
+        $courseId = $courseSession->course_id !== null ? (int) $courseSession->course_id : null;
+        if (ProgramAccess::withholdsSessionFromAudience($user, $courseId, $courseSession->class_group_id !== null ? (int) $courseSession->class_group_id : null, $courseSession->is_visible)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'هذه الجلسة غير متاحة لك.',
+            ], 403);
+        }
+        if ($courseId !== null && ProgramAccess::concealsCourseSessionLink($user, $courseId, (int) $courseSession->id)) {   // no program meeting = no EMC join path: legacy open-link below
+            $code   = ProgramLinks::occurrenceCodes('course_session', [$courseSession->id])[(int) $courseSession->id] ?? null;
+            $course = ProgramAccess::courseById($courseId);
+
+            return response()->json([
+                'success'  => false,
+                'code'     => 'USE_PROGRAM_JOIN',
+                'message'  => 'الانضمام لهذا اللقاء من صفحة البرنامج.',
+                'join_url' => $course !== null ? ProgramLinks::joinPageUrl($course, $code) : null,
+            ], 409);
         }
 
         // Block ended / cancelled
@@ -213,11 +244,14 @@ class StudentSessionController extends Controller
         ]);
     }
 
-    private function formatLmsSession(LmsSession $s): array
+    /** @param array<int, string> $codes occurrence code by live-session id */
+    private function formatLmsSession(LmsSession $s, array $codes = []): array
     {
         $date     = $s->session_date?->toDateString();
         $startsAt = $date && $s->start_time ? $date . 'T' . $s->start_time . ':00' : $date;
         $endsAt   = $date && $s->end_time   ? $date . 'T' . $s->end_time   . ':00' : null;
+        $hide     = ProgramAccess::concealsLmsSessionLink(request()->user(), $s);
+        $joinCourse = $hide ? ProgramAccess::courseOfLmsSession($s) : null;
 
         return [
             'id'           => $s->id,
@@ -226,7 +260,7 @@ class StudentSessionController extends Controller
             'course_title' => $s->course?->title,
             'course_slug'  => $s->course?->slug,
             'title'        => $s->title,
-            'description'  => $s->description,
+            'description'  => $hide ? ProgramAccess::concealText($s->description, 'description') : $s->description,
             'starts_at'    => $startsAt,
             'start_at'     => $startsAt,
             'ends_at'      => $endsAt,
@@ -234,10 +268,11 @@ class StudentSessionController extends Controller
             'session_date' => $date,
             'start_time'   => $s->start_time,
             'end_time'     => $s->end_time,
-            'meeting_url'  => $s->meeting_url,
-            'meeting_link' => $s->meeting_url,
+            'meeting_url'  => $hide ? null : $s->meeting_url,
+            'meeting_link' => $hide ? null : $s->meeting_url,
+            'join_url'     => $joinCourse ? ProgramLinks::joinPageUrl($joinCourse, $codes[(int) $s->id] ?? null) : null,
             'recording_url'=> $s->recording_url,
-            'location'     => $s->location,
+            'location'     => $hide ? ProgramAccess::concealText($s->location, 'location') : $s->location,
             'status'       => $s->status ?? 'scheduled',
             'is_visible'   => true,
             'is_cancelled' => $s->status === 'cancelled',
@@ -245,10 +280,13 @@ class StudentSessionController extends Controller
         ];
     }
 
-    private function formatCourseSession(CourseSession $s): array
+    /** @param array<int, string> $codes occurrence code by course-session id */
+    private function formatCourseSession(CourseSession $s, array $codes = []): array
     {
         $startsAt = $s->start_at?->toIso8601String();
         $endsAt   = $s->end_at?->toIso8601String();
+        $hide     = ProgramAccess::concealsCourseSessionLink(request()->user(), $s->course_id !== null ? (int) $s->course_id : null, (int) $s->id);
+        $joinCourse = $hide ? ProgramAccess::courseById((int) $s->course_id) : null;
 
         return [
             'id'           => $s->id,
@@ -257,7 +295,7 @@ class StudentSessionController extends Controller
             'course_title' => $s->course?->title,
             'course_slug'  => $s->course?->slug,
             'title'        => $s->title,
-            'description'  => $s->description,
+            'description'  => $hide ? ProgramAccess::concealText($s->description, 'description') : $s->description,
             'starts_at'    => $startsAt,
             'start_at'     => $startsAt,
             'ends_at'      => $endsAt,
@@ -265,10 +303,11 @@ class StudentSessionController extends Controller
             'session_date' => $s->start_at?->toDateString(),
             'start_time'   => $s->start_at?->format('H:i'),
             'end_time'     => $s->end_at?->format('H:i'),
-            'meeting_url'  => $s->meeting_link,
-            'meeting_link' => $s->meeting_link,
+            'meeting_url'  => $hide ? null : $s->meeting_link,
+            'meeting_link' => $hide ? null : $s->meeting_link,
+            'join_url'     => $joinCourse ? ProgramLinks::joinPageUrl($joinCourse, $codes[(int) $s->id] ?? null) : null,
             'recording_url'=> null,
-            'location'     => $s->location,
+            'location'     => $hide ? ProgramAccess::concealText($s->location, 'location') : $s->location,
             'status'       => $s->status ?? 'draft',
             'is_visible'   => (bool) $s->is_visible,
             'is_cancelled' => $s->status === 'cancelled',

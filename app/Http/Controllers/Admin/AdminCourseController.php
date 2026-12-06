@@ -18,7 +18,12 @@ use App\Models\LmsSession;
 use App\Models\Registration;
 use App\Models\StudentProgress;
 use App\Services\AuditLogService;
+use App\Exceptions\ScheduleTimeException;
 use App\Services\ProgramFinanceApprovalService;
+use App\Services\ProgramLifecycle;
+use App\Services\ProgramOccurrenceService;
+use App\Services\ProgramScheduleValidator;
+use App\Support\AmsterdamWallClock;
 use App\Support\CourseDisplay;
 use App\Support\CourseComputedStatus;
 use Illuminate\Http\JsonResponse;
@@ -262,6 +267,10 @@ class AdminCourseController extends Controller
 
         $course = Course::create($data);
 
+        // The program journey: the schedule truth (idempotent with the Course model's own hook).
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->syncFromCourse($course));
+
         // Auto-submit paid courses for finance review immediately after creation
         if ($isPaid) {
             $this->financeService->submit($course, $request->user());
@@ -414,6 +423,20 @@ class AdminCourseController extends Controller
             }
         }
 
+        // Publishing needs a usable schedule: an invalid one (an end before the start, a workshop over two days, a time that does not
+        // exist) is reported with the reason instead of going live. Saved data is never rewritten here.
+        if ($newStatus === 'published' && $course->status !== 'published') {
+            $scheduleProblem = $this->schedulePublishProblem($course, $data);
+            if ($scheduleProblem !== null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $scheduleProblem,
+                    'code'    => 'SCHEDULE_INVALID',
+                    'errors'  => ['schedule' => [$scheduleProblem]],
+                ], 422);
+            }
+        }
+
         // Track who last updated the record
         $data['updated_by'] = $request->user()->id;
 
@@ -464,6 +487,10 @@ class AdminCourseController extends Controller
         );
 
         $fresh = $course->fresh(['instructor.user', 'track', 'features', 'department']);
+
+        // The program journey: the schedule truth (idempotent with the Course model's own hook; an unchanged schedule changes nothing).
+        $occurrences = app(ProgramOccurrenceService::class);
+        $occurrences->guard(fn () => $occurrences->syncFromCourse($fresh));
 
         if ($features !== null) {
             $course->features()->delete();
@@ -595,6 +622,9 @@ class AdminCourseController extends Controller
         if ($instructor) {
             event(new InstructorAssignedEvent($course, $instructor, $request->user()->id));
         }
+
+        // The program journey (idempotent with the Course model's own hook): the instructor now has this program and its schedule.
+        ProgramLifecycle::dispatchCourseChanged($course, ProgramLifecycle::CAUSE_INSTRUCTOR);
 
         AuditLogService::log('updated', 'Course', $course->id, $course->title,
             ['instructor_id' => $oldInstructorId],
@@ -792,10 +822,116 @@ class AdminCourseController extends Controller
             $data['registration_code'] = trim((string) $data['registration_code']) ?: null;
         }
 
+        $data = $this->applyOneSessionSchedule($data, $course);
+
         return CourseDisplay::applyOneSessionDefaults($data);
     }
 
     // ─── Image upload helper ──────────────────────────────────────────────────
+
+    /**
+     * A one-session program (workshop / «ورشة / لقاء واحد») happens on ONE day: the end date IS the start date, and the end time comes after
+     * the start time on that same day. Decided on the EFFECTIVE values (what the request says, else what the saved program already has), so
+     * an update that sends only the start date still moves the end date with it. Every save goes through here (create, update, and the draft
+     * saved together with an instructor invitation, which is the same update call); multi-day programs are not touched at all.
+     *
+     * @param  array<string, mixed>  $data  the validated request data
+     * @return array<string, mixed>
+     *
+     * @throws ValidationException
+     */
+    private function applyOneSessionSchedule(array $data, ?Course $course): array
+    {
+        // Same view of the request as CourseDisplay::applyOneSessionDefaults (request data only) when the request classifies the program
+        // (program_type / content_type): a saved workshop explicitly re-sent as «course» is multi-day, whatever its saved format.
+        // Only when the request says nothing about the classification do the saved values decide.
+        $classified    = array_key_exists('program_type', $data);
+        $programType   = $classified ? $data['program_type'] : $course?->program_type;
+        $sessionFormat = array_key_exists('session_format', $data) ? $data['session_format'] : ($classified ? null : $course?->session_format);
+        if (! CourseDisplay::isOneSession($programType, $sessionFormat)) {
+            return $data;
+        }
+
+        $ymd = static fn (mixed $v): ?string => ($v === null || $v === '') ? null : \Carbon\Carbon::parse($v)->format('Y-m-d');
+        $hm  = static fn (mixed $v): ?string => ($v === null || $v === '') ? null : substr((string) $v, 0, 5);
+
+        // ── dates ────────────────────────────────────────────────────────────────
+        $startInRequest = array_key_exists('start_date', $data);
+        $endInRequest   = array_key_exists('end_date', $data);
+        $start          = $startInRequest ? $ymd($data['start_date']) : $this->dateStr($course?->start_date);
+
+        if ($start !== null && ($startInRequest || $endInRequest)) {
+            $end = $endInRequest ? $ymd($data['end_date']) : null;
+
+            if ($end !== null && $end !== $start) {
+                throw ValidationException::withMessages(['end_date' => ['تاريخ انتهاء الورشة يجب أن يكون نفس تاريخ البداية']]);
+            }
+            if ($end === null) {
+                // omitted or blank: the end follows the start (the same raw value, stored the same way)
+                $data['end_date'] = $startInRequest ? $data['start_date'] : $start;
+            }
+        }
+
+        // ── times (wall-clock HH:mm of the program's own timezone: compared as written, never converted) ──
+        $startTimeInRequest = array_key_exists('start_time', $data);
+        $endTimeInRequest   = array_key_exists('end_time', $data);
+        if ($startTimeInRequest || $endTimeInRequest) {
+            $startTime = $startTimeInRequest ? $hm($data['start_time']) : $hm($course?->start_time);
+            $endTime   = $endTimeInRequest ? $hm($data['end_time']) : $hm($course?->end_time);
+
+            if ($endTime !== null && ($startTime === null || $endTime <= $startTime)) {
+                throw ValidationException::withMessages(['end_time' => ['وقت انتهاء الورشة يجب أن يكون بعد وقت البداية وفي نفس يوم البداية']]);
+            }
+        }
+
+        // ── a wall-clock time that does not exist (clocks go forward) or happens twice (clocks go back) in Amsterdam ──
+        // Only when the request touches the schedule: a saved program that already sits on such a time is never rejected, or rewritten,
+        // by an unrelated save (a title, a description, a cover...).
+        if ($start !== null && ($startInRequest || $endInRequest || $startTimeInRequest || $endTimeInRequest)) {
+            foreach ([
+                'start_time' => $startTimeInRequest ? $hm($data['start_time']) : $hm($course?->start_time),
+                'end_time'   => $endTimeInRequest ? $hm($data['end_time']) : $hm($course?->end_time),
+            ] as $field => $time) {
+                if ($time === null) {
+                    continue;
+                }
+                try {
+                    AmsterdamWallClock::toUtc($start, $time);
+                } catch (ScheduleTimeException $e) {
+                    throw ValidationException::withMessages([$field => [$e->getMessage()]]);
+                }
+            }
+        }
+
+        return $data;
+    }
+
+    /**
+     * The Arabic reason a program may NOT be published with its schedule as it will be after this request, or null. Publishing is one of
+     * the actions that need a usable schedule (a saved legacy schedule that contradicts itself is never fixed silently, but it cannot go
+     * live). An EMPTY schedule is not a contradiction: a program with no date yet is «next cohort pending».
+     *
+     * @param  array<string, mixed>  $data  the validated request (effective values = the request's, else the saved ones)
+     */
+    private function schedulePublishProblem(Course $course, array $data): ?string
+    {
+        $programType   = array_key_exists('program_type', $data) ? $data['program_type'] : $course->program_type;
+        $sessionFormat = array_key_exists('session_format', $data) ? $data['session_format'] : $course->session_format;
+
+        if (! CourseDisplay::isOneSession($programType, $sessionFormat)) {
+            return app(ProgramScheduleValidator::class)->reasonFor($course);
+        }
+
+        $ymd = static fn (mixed $v): ?string => ($v === null || $v === '') ? null : \Carbon\Carbon::parse($v)->format('Y-m-d');
+
+        return ProgramScheduleValidator::oneSessionProblem(
+            $ymd(array_key_exists('start_date', $data) ? $data['start_date'] : $course->start_date),
+            array_key_exists('start_time', $data) ? $data['start_time'] : $course->start_time,
+            $ymd(array_key_exists('end_date', $data) ? $data['end_date'] : $course->end_date),
+            array_key_exists('end_time', $data) ? $data['end_time'] : $course->end_time,
+            false,
+        );
+    }
 
     private function handleImageUpload(Request $request, ?string $existing): ?string
     {

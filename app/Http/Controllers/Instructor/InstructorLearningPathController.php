@@ -12,6 +12,7 @@ use App\Models\LearningPathEnrollment;
 use App\Models\LmsSession;
 use App\Services\CourseAssignmentBridgeService;
 use App\Support\AssignmentSubmissionStatus;
+use App\Support\ProgramAccess;
 use App\Models\AssignmentSubmission;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -119,10 +120,15 @@ class InstructorLearningPathController extends Controller
     {
         $path      = $this->resolveAssigned($id);
         $courseIds = $path->items()->pluck('course_id');
+        $viewer    = Auth::user();
+
+        // A path lists the meetings of SEVERAL courses and an instructor may teach only one of them: the external link (and any link
+        // pasted into the free text) is shown only for a course / live session the viewer himself teaches. Managers see everything.
+        $mayRead = fn ($course, ?int $sessionInstructorId = null): bool => ProgramAccess::seesRawMeetingLink($viewer, $course, $sessionInstructorId);
 
         // ── Live sessions (lms_sessions) ─────────────────────────────────────
         $lmsSessions = LmsSession::whereIn('course_id', $courseIds)
-            ->with('course:id,title')
+            ->with('course:id,title,instructor_id')
             ->orderBy('session_date')
             ->orderBy('start_time')
             ->get()
@@ -132,7 +138,7 @@ class InstructorLearningPathController extends Controller
                 'course_id'     => $s->course_id,
                 'course_title'  => $s->course?->title,
                 'title'         => $s->title,
-                'description'   => $s->description,
+                'description'   => $mayRead($s->course, $s->instructor_id !== null ? (int) $s->instructor_id : null) ? $s->description : ProgramAccess::concealText($s->description, 'description'),
                 'session_date'  => $s->session_date?->format('Y-m-d'),
                 'start_time'    => $s->start_time,
                 'end_time'      => $s->end_time,
@@ -142,15 +148,15 @@ class InstructorLearningPathController extends Controller
                 'ends_at'       => $s->session_date && $s->end_time
                     ? $s->session_date->format('Y-m-d') . 'T' . $s->end_time . ':00'
                     : null,
-                'meeting_url'   => $s->meeting_url,
+                'meeting_url'   => $mayRead($s->course, $s->instructor_id !== null ? (int) $s->instructor_id : null) ? $s->meeting_url : null,
                 'recording_url' => $s->recording_url,
                 'status'        => $s->status,
-                'location'      => $s->location,
+                'location'      => $mayRead($s->course, $s->instructor_id !== null ? (int) $s->instructor_id : null) ? $s->location : ProgramAccess::concealText($s->location, 'location'),
             ]);
 
         // ── Curriculum sessions (course_sessions) ─────────────────────────────
         $courseSessions = CourseSession::whereIn('course_id', $courseIds)
-            ->with('course:id,title')
+            ->with('course:id,title,instructor_id')
             ->orderBy('start_at')
             ->get()
             ->map(fn ($s) => [
@@ -160,15 +166,15 @@ class InstructorLearningPathController extends Controller
                 'course_title'  => $s->course?->title,
                 'module_id'     => $s->module_id,
                 'title'         => $s->title,
-                'description'   => $s->description,
+                'description'   => $mayRead($s->course) ? $s->description : ProgramAccess::concealText($s->description, 'description'),
                 'session_date'  => $s->start_at?->toDateString(),
                 'start_time'    => $s->start_at?->format('H:i'),
                 'end_time'      => $s->end_at?->format('H:i'),
                 'starts_at'     => $s->start_at?->toIso8601String(),
                 'ends_at'       => $s->end_at?->toIso8601String(),
                 'location_type' => $s->location_type,
-                'meeting_url'   => $s->meeting_link,
-                'location'      => $s->location,
+                'meeting_url'   => $mayRead($s->course) ? $s->meeting_link : null,
+                'location'      => $mayRead($s->course) ? $s->location : ProgramAccess::concealText($s->location, 'location'),
                 'status'        => $s->status,
                 'is_visible'    => (bool) $s->is_visible,
             ]);

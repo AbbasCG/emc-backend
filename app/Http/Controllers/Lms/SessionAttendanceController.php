@@ -10,11 +10,19 @@ use App\Models\AttendanceLock;
 use App\Models\Course;
 use App\Models\CourseSession;
 use App\Models\LmsSession;
+use App\Models\ProgramAttendance;
+use App\Models\ProgramOccurrence;
+use App\Models\ProgramAttendanceSheet;
 use App\Models\Registration;
 use App\Services\AttendanceSettingsService;
 use App\Services\AttendanceStatisticsService;
+use App\Services\ProgramAttendanceService;
 use App\Services\NotificationService;
+use App\Models\Workshop;
 use App\Support\AttendanceStatus;
+use App\Support\ProgramAccess;
+use App\Support\ProgramAttendanceSignal;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -45,7 +53,7 @@ class SessionAttendanceController extends Controller
         $perPage = min((int) $request->query('per_page', 25), 100);
 
         // ── LMS sessions ──────────────────────────────────────────────────────
-        $lmsSessions = LmsSession::with(['course:id,title,slug', 'attendances'])
+        $lmsRows = LmsSession::with(['course:id,title,slug', 'attendances'])
             ->where(function ($q) use ($profile, $courseIds) {
                 $q->whereIn('course_id', $courseIds);
                 if ($profile) {
@@ -54,8 +62,20 @@ class SessionAttendanceController extends Controller
             })
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->query('status')))
             ->orderByDesc('session_date')
-            ->get()
+            ->get();
+
+        $this->prefetchWorkshopCourses($lmsRows);
+
+        // A one-session workshop's attendance belongs to the programs team: its sessions are not listed for its own instructor.
+        $workshopCourseIds = $this->restrictedWorkshopCourseIds(
+            $request,
+            $lmsRows->map(fn (LmsSession $s) => $this->courseIdOfLmsSession($s))->merge($courseIds),
+        );
+
+        $lmsSessions = $lmsRows
+            ->reject(fn (LmsSession $s) => in_array($this->courseIdOfLmsSession($s), $workshopCourseIds, true))
             ->map(fn (LmsSession $s) => $this->formatLmsSessionSummary($s));
+        $courseIds = $courseIds->reject(fn ($id) => in_array((int) $id, $workshopCourseIds, true))->values();
 
         // ── Course sessions ───────────────────────────────────────────────────
         $courseSessions = CourseSession::with(['course:id,title,slug'])
@@ -148,8 +168,48 @@ class SessionAttendanceController extends Controller
                 'is_locked'     => $lock !== null,
                 'locked_at'     => $lock?->locked_at?->toIso8601String(),
                 'locked_by'     => $lock?->lockedBy?->name,
+                'program_sheet' => $this->programSheetHint($request->user(), $session),
             ],
         ]);
+    }
+
+    /**
+     * Where this meeting's attendance is approved in the program journey (null: not a journey meeting). Lets the old screen point the
+     * caller to the new sheet, notably for a sheet it locked earlier that still waits for its approval («اعتماد الكشف»).
+     * `can_approve` follows the agreement: a course sheet = its assigned instructor or programs management; a workshop sheet =
+     * programs management only.
+     *
+     * @return array{occurrence_id: int, course_id: int, kind: string, status: string, legacy_locked: bool, can_approve: bool}|null
+     */
+    private function programSheetHint(?\App\Models\User $user, $session): ?array
+    {
+        $occurrence = $this->journeyOccurrence($session);
+        if ($occurrence === null || $user === null) {
+            return null;
+        }
+        $sheet   = app(ProgramAttendanceService::class)->sheetPayload($occurrence);
+        $kind    = ProgramAttendanceSignal::kinds([(int) $occurrence->course_id])[(int) $occurrence->course_id] ?? ProgramAttendanceSignal::KIND_COURSE;
+        $manager = ProgramAccess::canManage($user);
+        // the very policy the approve routes apply (it also admits the instructor of the legacy live session), and the service's own
+        // gates: an approved sheet is not approved again, and only a manager signs off a meeting that has not started
+        $canApprove = $sheet['status'] !== ProgramAttendanceSheet::APPROVED
+            && \Illuminate\Support\Facades\Gate::forUser($user)->allows('approveAttendance', $occurrence)
+            && ($manager || $occurrence->starts_at === null || ! $occurrence->starts_at->isFuture());
+
+        return [
+            'occurrence_id' => (int) $occurrence->id,
+            'course_id'     => (int) $occurrence->course_id,
+            'kind'          => $kind,
+            'status'        => $sheet['status'],
+            'legacy_locked' => $sheet['legacy_locked'],
+            'can_approve'   => $canApprove,
+            // where the approval happens: programs management approves from the program page, the assigned instructor from his own
+            'approver'      => $canApprove ? ($manager ? 'manager' : 'instructor') : null,
+            // r5: a journey COURSE meeting accepts present | absent only on this screen (the save answers 422 INVALID_STATUS otherwise), so
+            // the screen hides «متأخر» / «معذور». null = not applicable: a workshop's sheet is read-only on this screen (its attendance is
+            // recorded by the accepted EMC join, every write is 409 WORKSHOP_ATTENDANCE_AUTOMATIC)
+            'allowed_statuses' => $kind === ProgramAttendanceSignal::KIND_COURSE ? ProgramAttendance::SHEET_STATUSES : null,
+        ];
     }
 
     // ─── PUT /api/instructor/attendance/{session} ─────────────────────────────
@@ -194,9 +254,9 @@ class SessionAttendanceController extends Controller
 
         [$courseId, $sessionId, $courseSessionId] = $this->sessionMeta($session);
 
-        // Instructors cannot re-edit once locked; admins bypass.
+        // Instructors cannot re-edit once locked; admins and the programs team (managers) bypass.
         $user = $request->user();
-        if (! $user->isSuperAdmin() && ! $user->isAdmin()) {
+        if (! $user->isSuperAdmin() && ! $user->isAdmin() && ! ProgramAccess::canManage($user)) {
             $existingLock = $this->findLock($sessionId, $courseSessionId);
             if ($existingLock) {
                 return response()->json([
@@ -251,6 +311,31 @@ class SessionAttendanceController extends Controller
 
         $classGroupId = $session->class_group_id;
 
+        // A meeting of the program journey has ONE attendance truth (program_attendances): the save goes through its service (approved
+        // sheet, legacy lock, registered-only rules) and, for a curriculum session, the service mirrors the legacy rows itself.
+        $occurrence = $this->journeyOccurrence($session);
+        // round 4: a COURSE meeting of the journey follows the new sheet's rules on this screen too (present | absent, a save after the
+        // start is the complete, confirmed save); a workshop meeting is refused by the service itself (409 WORKSHOP_ATTENDANCE_AUTOMATIC)
+        $journeyCourse = $occurrence !== null && ! app(ProgramAttendanceService::class)->isWorkshop($occurrence);
+        if ($journeyCourse && collect($validated['rows'])->contains(fn (array $row) => ! in_array($row['status'], ProgramAttendance::SHEET_STATUSES, true))) {
+            return response()->json([
+                'success' => false,
+                'code'    => 'INVALID_STATUS',
+                'message' => 'الحالة المسموح بها: «حاضر» أو «غائب» فقط.',
+                'errors'  => ['rows' => ['الحالة المسموح بها: «حاضر» أو «غائب» فقط.']],
+            ], 422);
+        }
+        if ($occurrence !== null) {
+            $isManager = ProgramAccess::canManage($user);
+            if (! $isManager && app(ProgramAttendanceService::class)->isApproved($occurrence)) {
+                return response()->json([
+                    'success' => false,
+                    'code'    => 'ATTENDANCE_SHEET_APPROVED',
+                    'message' => 'تم اعتماد كشف الحضور ولا يمكن تعديله إلا من فريق البرامج.',
+                ], 423);
+            }
+        }
+
         // Recovery gap closed: course enrollment alone isn't enough for a
         // class-scoped session — a student enrolled in the course but a
         // member of a DIFFERENT class group must not be markable for this
@@ -278,15 +363,32 @@ class SessionAttendanceController extends Controller
         // writes anything, so the notification loop below can detect an
         // actual threshold crossing rather than just the current state.
         $attendanceStatsBefore = [];
-        if ($courseId) {
+        if ($courseId && $occurrence === null) {
             $statsService = app(AttendanceStatisticsService::class);
             foreach ($validated['rows'] as $row) {
                 $attendanceStatsBefore[$row['user_id']] = $statsService->forStudent((int) $row['user_id'], $courseId);
             }
         }
 
-        DB::transaction(function () use ($session, $validated, $sessionId, $courseSessionId, $classGroupId) {
-            foreach ($validated['rows'] as $row) {
+        if ($occurrence !== null) {
+            app(ProgramAttendanceService::class)->record(
+                $occurrence,
+                $user,
+                collect($validated['rows'])->map(fn (array $row) => ['user_id' => (int) $row['user_id'], 'status' => $row['status'], 'notes' => $row['notes'] ?? null, 'source' => 'sheet'])->all(),
+                ProgramAccess::canManage($user),
+                confirmOnSave: $journeyCourse,
+            );
+            // the confirmed save already approved the sheet (and locked the legacy screen) in its own transaction; this is idempotent
+            if ($journeyCourse && $occurrence->starts_at !== null && ! $occurrence->starts_at->isFuture()) {
+                app(ProgramAttendanceService::class)->approve($occurrence, $user, ProgramAccess::canManage($user), requireComplete: true);
+            }
+        }
+
+        // a curriculum-session meeting was mirrored into `attendances` by the service above; every other session is written here
+        $legacyRows = $occurrence !== null && $occurrence->course_session_id !== null ? [] : $validated['rows'];
+
+        DB::transaction(function () use ($session, $legacyRows, $sessionId, $courseSessionId, $classGroupId) {
+            foreach ($legacyRows as $row) {
                 $match = ['user_id' => $row['user_id']];
 
                 if ($sessionId) {
@@ -312,9 +414,14 @@ class SessionAttendanceController extends Controller
         });
 
         // Create lock on first save (instructors cannot re-edit; admins skip lock creation too).
+        // A journey meeting that has not started yet: an early save keeps the data ONLY (no lock, no approval), so the instructor or the
+        // programs team can still enter and correct it before the sheet becomes final.
+        $earlyJourneySave = $occurrence !== null && $occurrence->starts_at !== null && $occurrence->starts_at->isFuture();
+
         $lock = $this->findLock($sessionId, $courseSessionId);
-        $justFinalized = ! $lock;
-        if (! $lock) {
+        // a journey course meeting is locked by the service ONLY when its confirmed save succeeded (never here, before or without it)
+        $justFinalized = ! $lock && ! $earlyJourneySave && ! $journeyCourse;
+        if ($justFinalized) {
             $lock = AttendanceLock::create([
                 'session_id'        => $sessionId,
                 'course_session_id' => $courseSessionId,
@@ -324,11 +431,18 @@ class SessionAttendanceController extends Controller
             $lock->load('lockedBy:id,name');
         }
 
+        // (round 4: a journey course meeting is approved by its complete, confirmed save above, and a workshop never gets this far, so the
+        // old «approve on the first final save» step for journey meetings is gone)
+
+        // A meeting of the program journey sends its attendance notices ONCE, when its sheet is approved
+        // (ProgramAttendanceService::approve), never per save or per correction: nothing is sent from here for it.
+        $legacyNotices = $occurrence === null ? $validated['rows'] : [];
+
         // Notify each student of their recorded attendance status.
         $courseTitle  = $session->course?->title ?? 'الدورة';
         $sessionTitle = $session->title ?? 'الجلسة';
 
-        foreach ($validated['rows'] as $row) {
+        foreach ($legacyNotices as $row) {
             NotificationService::attendanceMarked(
                 studentUserId: $row['user_id'],
                 courseTitle:   $courseTitle,
@@ -387,7 +501,7 @@ class SessionAttendanceController extends Controller
 
         // Ticket 6: fires exactly once — only on the save that creates the
         // lock, never on subsequent admin edits of already-finalized attendance.
-        if ($justFinalized && $courseId) {
+        if ($justFinalized && $courseId && $occurrence === null) {
             $instructorUserId = $session->course?->instructor?->user_id;
             if ($instructorUserId) {
                 $finalCounts = Attendance::where(function ($q) use ($sessionId, $courseSessionId) {
@@ -419,9 +533,9 @@ class SessionAttendanceController extends Controller
             'data'       => [
                 'session_id'  => $session->id,
                 'attendances' => AttendanceResource::collection($attendances),
-                'is_locked'   => true,
-                'locked_at'   => $lock->locked_at?->toIso8601String(),
-                'locked_by'   => $lock->lockedBy?->name,
+                'is_locked'   => $lock !== null,   // false after an early save of a journey meeting: it can still be corrected
+                'locked_at'   => $lock?->locked_at?->toIso8601String(),
+                'locked_by'   => $lock?->lockedBy?->name,
             ],
         ]);
     }
@@ -443,8 +557,23 @@ class SessionAttendanceController extends Controller
     {
         $user = $request->user();
 
-        if ($user->isSuperAdmin() || $user->isAdmin()) {
+        // admins and the programs team review and correct the attendance of every program (a workshop's and a course's)
+        if ($user->isSuperAdmin() || $user->isAdmin() || ProgramAccess::canManage($user)) {
             return;
+        }
+
+        // A one-session workshop's attendance is managed by the programs team only: even its assigned instructor is refused here.
+        $sessionCourseId = $session instanceof LmsSession ? $this->courseIdOfLmsSession($session) : ($session instanceof CourseSession ? (int) $session->course_id : null);
+        if ($sessionCourseId && ProgramAccess::oneSessionCourseIds([$sessionCourseId]) !== []) {
+            if (ProgramAccess::canManage($user)) {
+                return;
+            }
+
+            throw new HttpResponseException(response()->json([
+                'success' => false,
+                'code'    => ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED,
+                'message' => ProgramAccess::WORKSHOP_ATTENDANCE_RESTRICTED_AR,
+            ], 403));
         }
 
         $profile = $user->instructorProfile;
@@ -460,6 +589,72 @@ class SessionAttendanceController extends Controller
             || ($session instanceof LmsSession && $session->instructor_id === $profile->id);
 
         abort_if(! $ownedByInstructor, 403, 'You are not authorised to manage attendance for this session.');
+    }
+
+    /** The program-journey meeting a legacy session stands for (curriculum session or live session), if one was created for it. */
+    private function journeyOccurrence($session): ?ProgramOccurrence
+    {
+        if (! ($session instanceof CourseSession || $session instanceof LmsSession)) {
+            return null;
+        }
+
+        return ProgramOccurrence::query()
+            ->when($session instanceof CourseSession, fn ($q) => $q->where('course_session_id', $session->id))
+            ->when($session instanceof LmsSession, fn ($q) => $q->where('lms_session_id', $session->id))
+            ->first();
+    }
+
+    /** The course a live session belongs to: its own, or (legacy workshop sessions) its workshop's. */
+    private function courseIdOfLmsSession(LmsSession $session): ?int
+    {
+        if ($session->course_id) {
+            return (int) $session->course_id;
+        }
+        if (! $session->workshop_id) {
+            return null;
+        }
+
+        $courseId = array_key_exists($session->workshop_id, $this->workshopCourseMap)
+            ? $this->workshopCourseMap[$session->workshop_id]
+            : ($this->workshopCourseMap[$session->workshop_id] = Workshop::query()->whereKey($session->workshop_id)->value('course_id'));
+
+        return $courseId ? (int) $courseId : null;
+    }
+
+    /** workshop id => course id, filled once per list so deciding the course of N sessions costs one query, not N */
+    private array $workshopCourseMap = [];
+
+    private function prefetchWorkshopCourses($lmsRows): void
+    {
+        $ids = $lmsRows->filter(fn (LmsSession $s) => ! $s->course_id && $s->workshop_id)->pluck('workshop_id')->unique()->values()->all();
+        if ($ids === []) {
+            return;
+        }
+
+        $found = Workshop::query()->whereIn('id', $ids)->pluck('course_id', 'id')->all();
+        foreach ($ids as $id) {
+            $this->workshopCourseMap[(int) $id] = $found[$id] ?? null;
+        }
+    }
+
+    /**
+     * Of these course ids, the one-session workshops the acting user may NOT see attendance of (every non-manager; programs managers
+     * and admins keep their access).
+     *
+     * @param  iterable<int|null>  $courseIds
+     * @return list<int>
+     */
+    private function restrictedWorkshopCourseIds(Request $request, iterable $courseIds): array
+    {
+        return ProgramAccess::canManage($request->user()) ? [] : ProgramAccess::oneSessionCourseIds($courseIds);
+    }
+
+    /** @param \Illuminate\Support\Collection<int, int|string> $courseIds */
+    private function withoutRestrictedWorkshops(Request $request, $courseIds)
+    {
+        $restricted = $this->restrictedWorkshopCourseIds($request, $courseIds);
+
+        return $courseIds->reject(fn ($id) => in_array((int) $id, $restricted, true))->values();
     }
 
     /**
@@ -577,6 +772,8 @@ class SessionAttendanceController extends Controller
             ? Course::query()->where('instructor_id', $profile->id)->pluck('id')
             : collect();
 
+        $courseIds = $this->withoutRestrictedWorkshops($request, $courseIds);
+
         if ($courseIds->isEmpty()) {
             return response()->json(['success' => true, 'data' => [
                 'today_sessions' => 0, 'today_attendance_marked' => 0,
@@ -672,6 +869,8 @@ class SessionAttendanceController extends Controller
         $courseIds = $profile
             ? Course::query()->where('instructor_id', $profile->id)->pluck('id')
             : collect();
+
+        $courseIds = $this->withoutRestrictedWorkshops($request, $courseIds);
 
         if (! empty($request->query('course_id'))) {
             $courseIds = $courseIds->filter(fn ($id) => (int) $id === (int) $request->query('course_id'));

@@ -76,7 +76,7 @@ class UniversalLearnerCalendarAndStatsTest extends TestCase
     // ── calendar ─────────────────────────────────────────────────────────────
 
     #[DataProvider('everyRole')]
-    public function test_every_role_sees_the_sessions_of_what_it_is_enrolled_in_with_the_join_link(string $role): void
+    public function test_every_role_sees_the_sessions_of_what_it_is_enrolled_in_and_a_live_session_without_a_program_meeting_keeps_its_link(string $role): void
     {
         [$course, $session] = $this->courseWithSession('أ');
         $user = $this->userWithRole($role);
@@ -85,8 +85,12 @@ class UniversalLearnerCalendarAndStatsTest extends TestCase
         $events = $this->calendarOf($user);
 
         $this->assertArrayHasKey("lms_session_{$session->id}", $events, "[{$role}] must see an enrolled session");
-        $this->assertSame(self::LINK, $events["lms_session_{$session->id}"]['meeting_link']);
-        $this->assertTrue($events["lms_session_{$session->id}"]['can_join']);
+        $event = $events["lms_session_{$session->id}"];
+        // this live session of a multi-session course has no program meeting, so POST .../join cannot take anyone into it: it has no EMC
+        // join path and keeps its link for every enrolled role (it is a direct entry, not counted as an EMC join attempt). A live session WITH a
+        // program meeting is concealed: see ProgramMeetingLinkUnificationTest.
+        $this->assertSame(self::LINK, $event['meeting_link'], "[{$role}]");
+        $this->assertNull($event['join_url'], "[{$role}] no EMC page to send the learner to");
     }
 
     #[DataProvider('everyRole')]

@@ -53,6 +53,11 @@ final class EmailNotificationTypes
         'course_completion'        => ['audience' => 'المستخدم الذي أتمّ الدورة', 'roles' => null],
         'learning_path_completion' => ['audience' => 'المستخدم الذي أتمّ المسار', 'roles' => null],
         'assignment_graded'        => ['audience' => 'صاحب الواجب الذي قُيّم', 'roles' => null],
+        // ── Program journey (the person the event is about; each is sent at most once per event: the program_notifications ledger) ──
+        'program_schedule_confirmed'     => ['audience' => 'مدرّب البرنامج عند اعتماد الجدول (أو إسناده إليه بعد اعتماده)', 'roles' => null],
+        'program_schedule_updated'       => ['audience' => 'مدرّب البرنامج ومسجّلوه عند تغيّر موعد معتمد', 'roles' => null],
+        'program_registration_confirmed' => ['audience' => 'المشارك الذي فُعّل تسجيله في البرنامج (أو الذي سجّل قبل اعتماد الجدول، عند اعتماده)', 'roles' => null],
+        'program_evaluation_invite'      => ['audience' => 'من حضر البرنامج بعد انتهائه واعتماد الحضور', 'roles' => null],
         'session_reminder'         => ['audience' => 'المسجّلون في الجلسة', 'roles' => null],
         'assignment_submitted'     => ['audience' => 'مدرّب الدورة التي سُلّم فيها الواجب', 'roles' => ['instructor', 'admin', 'super_admin'], 'instructor_profile' => true],
         'admin_new_registration'   => ['audience' => 'المشرفون عند تسجيل طالب جديد', 'roles' => ['admin', 'super_admin', 'executive_admin']],

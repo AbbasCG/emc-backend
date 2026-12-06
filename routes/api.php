@@ -2351,6 +2351,8 @@ Route::middleware(['auth:sanctum'])->group(function () {
     Route::get('/profile',        [ProfileController::class, 'show']);
     Route::match(['put', 'patch'], '/profile', [ProfileController::class, 'update']);
     Route::post('/profile/avatar', [ProfileController::class, 'uploadAvatar']);
+    // «منطقتي الزمنية»: the zone program times are shown in for this person (also the confirmation the prompt waits for).
+    Route::put('/profile/timezone', [ProfileController::class, 'updateTimezone'])->middleware('throttle:30,1');
     // Deleting the account is never something an impersonator or a scoped token may do.
     Route::delete('/profile',     [ProfileController::class, 'destroy'])->middleware(['credential.first_party', 'throttle:account_erase']);
     // «تصدير بياناتي»: the person's own data only, never through an impersonation or a scoped token, and only with the current password.
@@ -2642,3 +2644,7 @@ Route::middleware('auth:sanctum')->prefix('v1/tickets')->group(function () {
         ->name('tickets.attachments.download');
 });
 
+// ─── Program journey (workshops + courses): schedule, mail, join, attendance, evaluation, admin overview ───
+// Each concern has its own file under routes/program_journey/ so the phases never edit the same lines. Required here, inside this
+// file, so the routes inherit the same `api` prefix and middleware group as everything above.
+require __DIR__.'/program_journey.php';

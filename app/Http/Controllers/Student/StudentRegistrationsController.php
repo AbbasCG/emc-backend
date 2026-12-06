@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Student;
 
+use App\Enums\RegistrationStatus;
 use App\Http\Controllers\Controller;
 use App\Models\Certificate;
 use App\Models\ClassGroupStudent;
@@ -13,6 +14,8 @@ use App\Models\StudentProgress;
 use App\Services\CourseAccessEligibilityService;
 use App\Services\PlacementProgressService;
 use App\Support\CourseComputedStatus;
+use App\Support\ProgramAccess;
+use App\Support\ProgramLinks;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -44,6 +47,7 @@ class StudentRegistrationsController extends Controller
         $courseIds       = $registrations->pluck('course_id')->unique()->filter()->values();
         $nextSessionsMap = $this->nextSessionsForCourses($courseIds->all());
 
+        ProgramLinks::programMeetings($registrations->pluck('course_id')->filter());   // one query for the program-link rule of every row
         $data = $registrations->map(fn ($reg) => [
             'id'             => $reg->id,
             'user_id'        => $reg->user_id,
@@ -81,7 +85,10 @@ class StudentRegistrationsController extends Controller
                 'ends_at'          => CourseComputedStatus::resolveEndDateTime($reg->course)?->toIso8601String(),
                 'timezone'         => 'Europe/Amsterdam',
                 'location_type'=> $reg->course->location_type,
-                'meeting_link' => $reg->course->meeting_link,
+                // the raw link only for an enrollment that grants access: never for pending_payment / failed / refunded
+                // (a program's external link is only returned by POST /api/programs/{slug}/join: `join_url` is its program page)
+                'meeting_link' => $this->grantsAccess($reg->status) && ! ProgramAccess::concealsProgramLink($user, $reg->course) ? $reg->course->meeting_link : null,
+                'join_url'     => ProgramAccess::programJoinUrl($user, $reg->course),
                 'track'        => $reg->course->track
                     ? ['id' => $reg->course->track->id, 'name' => $reg->course->track->title]
                     : null,
@@ -97,6 +104,14 @@ class StudentRegistrationsController extends Controller
             'success' => true,
             'data'    => $data,
         ]);
+    }
+
+    /** Whether a registration status is in the active enrollment set (the one set that opens a program's content and meeting link). */
+    private function grantsAccess(mixed $status): bool
+    {
+        $value = $status instanceof \BackedEnum ? (string) $status->value : (string) $status;
+
+        return in_array($value, RegistrationStatus::activeEnrollment(), true);
     }
 
     private function storageUrl(?string $path): ?string
@@ -162,6 +177,7 @@ class StudentRegistrationsController extends Controller
             ->filter(fn ($cgs) => $cgs->classGroup !== null)
             ->keyBy(fn ($cgs) => $cgs->classGroup->course_id);
 
+        ProgramLinks::programMeetings($registrations->pluck('course_id')->filter());
         $data = $registrations->map(function ($reg) use (
             $user, $progressMap, $certificateMap, $nextSessionsMap, $attemptMap, $bookingMap, $classAssignmentMap
         ) {
@@ -180,12 +196,13 @@ class StudentRegistrationsController extends Controller
                 'course_id'                => $reg->course_id,
                 'title'                    => $course?->title,
                 'slug'                     => $course?->slug,
-                'description'              => $course?->description,
+                'description'              => ProgramAccess::visibleText($user, $course, $course?->description, null, 'description'),
                 'type'                     => $course?->type,
                 'level'                    => $course?->level,
                 'thumbnail'                => $course?->course_image,
                 'location_type'            => $course?->location_type,
-                'meeting_link'             => $course?->meeting_link,
+                'meeting_link'             => ProgramAccess::concealsProgramLink($user, $course) ? null : $course?->meeting_link,
+                'join_url'                 => ProgramAccess::programJoinUrl($user, $course),
                 'start_date'               => $course?->start_date,
                 'start_time'               => $course?->start_time,
                 'end_date'                 => $course?->end_date,
@@ -246,7 +263,7 @@ class StudentRegistrationsController extends Controller
                     'schedule_day'    => $cg->schedule_day,
                     'schedule_time'   => $cg->schedule_time ? substr($cg->schedule_time, 0, 5) : null,
                     'location_type'   => $cg->location_type,
-                    'meeting_link'    => $cg->meeting_link,
+                    'meeting_link'    => $cg->meeting_link,   // a class group has no join path (no program occurrence): its link stays as it was
                     'start_date'      => $cg->start_date?->format('Y-m-d'),
                     'instructor_name' => $cg->instructor?->user?->name ?? $cg->instructor?->name,
                     'assigned_at'     => $cgs->assigned_at?->toIso8601String(),
@@ -342,7 +359,7 @@ class StudentRegistrationsController extends Controller
                 'id'                  => $c->id,
                 'title'               => $c->title,
                 'slug'                => $c->slug,
-                'description'         => $c->description,
+                'description'         => ProgramAccess::visibleText($request->user(), $c, $c->description, null, 'description'),
                 'short_description'   => $c->short_description,
                 'type'                => $c->type,
                 'price'               => (float) $c->price,
@@ -392,7 +409,8 @@ class StudentRegistrationsController extends Controller
                     'start_time'   => $session->start_time,
                     'end_time'     => $session->end_time,
                     'status'       => $session->status,
-                    'location'     => $session->location,
+                    // a pasted meeting link in the free text is the link too: only staff / the course's instructor read it
+                    'location'     => ProgramAccess::visibleText(request()->user(), (int) $cid, $session->location),
                 ];
             }
         }

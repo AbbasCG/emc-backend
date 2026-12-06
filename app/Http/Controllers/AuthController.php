@@ -53,6 +53,7 @@ class AuthController extends Controller
                 'permissions'         => $user->allPermissions(),
                 'token'               => $token,
                 'has_english_courses' => $this->hasEnglishCourses($user),
+                'has_attendance_courses' => $this->hasAttendanceCourses($user),
             ],
         ], 201);
     }
@@ -103,6 +104,7 @@ class AuthController extends Controller
                 'permissions'         => $user->allPermissions(),
                 'token'               => $token,
                 'has_english_courses' => $this->hasEnglishCourses($user),
+                'has_attendance_courses' => $this->hasAttendanceCourses($user),
             ],
         ]);
     }
@@ -247,6 +249,7 @@ class AuthController extends Controller
             'must_change_password' => (bool) $user->must_change_password,
             'is_impersonating'     => $isImpersonating,
             'has_english_courses'  => $this->hasEnglishCourses($user),
+            'has_attendance_courses' => $this->hasAttendanceCourses($user),
         ];
 
         if ($isImpersonating) {
@@ -277,6 +280,25 @@ class AuthController extends Controller
     private function hasEnglishCourses(User $user): bool
     {
         return $user->instructorProfile?->hasEnglishCourses() ?? false;
+    }
+
+    /**
+     * False only when the instructor teaches at least one program and EVERY one of them is a one-session workshop (a workshop's sheet belongs to
+     * programs management, so the sidebar must not offer «الحضور»). Anybody else, including an instructor with no program yet, keeps the entry.
+     */
+    private function hasAttendanceCourses(User $user): bool
+    {
+        $profileId = $user->instructorProfile?->id;
+        if (! $profileId) {
+            return true;
+        }
+
+        $ids = \App\Models\Course::query()->where('instructor_id', $profileId)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        if ($ids === []) {
+            return true;
+        }
+
+        return count(\App\Support\ProgramAccess::oneSessionCourseIds($ids)) < count($ids);
     }
 
     /**

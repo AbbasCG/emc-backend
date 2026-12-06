@@ -34,6 +34,38 @@ class ProfileController extends Controller
         ]);
     }
 
+    // ─── PUT /api/profile/timezone ───────────────────────────────────────────
+
+    /**
+     * «منطقتي الزمنية»: the person's own IANA timezone. Program times (mail, screens, calendar) are shown to them in it; with none, in
+     * the Netherlands time the programs are scheduled in. Saving it is also the confirmation (timezone_confirmed_at), so the prompt
+     * that asks for it stops asking. Open to every authenticated role, and to a volunteer too (it is not profile data kept by the
+     * organisation).
+     */
+    public function updateTimezone(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'timezone' => ['required', 'string', 'max:64', 'timezone:all'],
+        ], [
+            'timezone.required' => 'المنطقة الزمنية مطلوبة.',
+            'timezone.timezone' => 'المنطقة الزمنية غير صالحة.',
+        ]);
+
+        $user = $request->user();
+        $zone = \App\Support\RecipientLocalTime::validZone($data['timezone']) ?? $data['timezone'];   // the canonical spelling of the id
+        $old  = $user->timezone;
+
+        $user->forceFill(['timezone' => $zone, 'timezone_confirmed_at' => now()])->save();
+
+        AuditLogService::log('timezone_updated', 'User', $user->id, $user->name, ['timezone' => $old], ['timezone' => $zone], null, $request);
+
+        return response()->json([
+            'success'               => true,
+            'timezone'              => $user->timezone,
+            'timezone_confirmed_at' => $user->timezone_confirmed_at?->toIso8601String(),
+        ]);
+    }
+
     // ─── PUT /api/profile ────────────────────────────────────────────────────
 
     public function update(Request $request): JsonResponse

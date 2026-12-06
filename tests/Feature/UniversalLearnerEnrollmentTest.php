@@ -391,23 +391,44 @@ class UniversalLearnerEnrollmentTest extends TestCase
         $this->assertSame([$certificate->id], $ids);
     }
 
+    /**
+     * Learning is not a role, and neither is the join page: every enrolled learner gets the EMC join page, and NO learner of any role is
+     * handed the external meeting link by a payload (only the authorised join POST does). The link stays visible to the admin tier,
+     * the executive admin and programs management, who run the program.
+     */
     #[DataProvider('everyRole')]
-    public function test_the_meeting_link_is_shown_to_an_enrolled_learner_of_any_role_and_to_nobody_else(string $role): void
+    public function test_an_enrolled_learner_of_any_role_gets_the_join_page_and_never_the_external_link(string $role): void
     {
         $enrolled = $this->userWithRole($role);
         $outsider = $this->userWithRole('student');
         $course = $this->course(['meeting_link' => 'https://meet.example/room-1', 'is_online' => true]);
-        if (! in_array($role, ['admin', 'super_admin', 'tech_admin', 'executive_admin', 'instructor', 'teacher', 'programs_manager'], true)) {
-            $this->assertNull($this->linkSeenBy($outsider, $course));
-            $this->assertNull($this->linkSeenBy($enrolled, $course), 'not enrolled yet: no link');
-        }
+        // the program has its meeting, so the EMC page is the way in (a program with none keeps its link for those it admits)
+        \App\Models\ProgramOccurrence::query()->create([
+            'course_id' => $course->id, 'code' => app(\App\Services\ProgramOccurrenceService::class)->newCode(), 'sequence' => 1,
+            'starts_at' => now()->addDay()->format('Y-m-d H:i:s'), 'ends_at' => now()->addDay()->addHour()->format('Y-m-d H:i:s'),
+            'schedule_timezone' => 'Europe/Amsterdam', 'status' => 'scheduled', 'revision' => 0,
+        ]);
+        $staff = in_array($role, ['admin', 'super_admin', 'tech_admin', 'executive_admin', 'programs_manager', 'department_manager'], true);
+
+        $this->assertNull($this->linkSeenBy($outsider, $course));
 
         $this->enroll($enrolled, $course)->assertCreated();
 
-        $this->assertSame('https://meet.example/room-1', $this->linkSeenBy($enrolled, $course->fresh()));
-        if (! in_array($role, ['admin', 'super_admin', 'tech_admin', 'executive_admin', 'instructor', 'teacher', 'programs_manager'], true)) {
-            $this->assertNull($this->linkSeenBy($outsider, $course->fresh()));
+        if ($staff) {
+            $this->assertSame('https://meet.example/room-1', $this->linkSeenBy($enrolled, $course->fresh()));
+        } else {
+            $this->assertNull($this->linkSeenBy($enrolled, $course->fresh()), "[{$role}] an enrolled learner never receives the external link in a payload");
+            $this->assertStringEndsWith('/programs/'.$course->slug, (string) $this->joinUrlSeenBy($enrolled, $course->fresh()));
         }
+        $this->assertNull($this->linkSeenBy($outsider, $course->fresh()));
+    }
+
+    private function joinUrlSeenBy(User $user, Course $course): ?string
+    {
+        $request = Request::create('/');
+        $request->setUserResolver(fn () => $user);
+
+        return (new CourseResource($course))->toArray($request)['join_url'] ?? null;
     }
 
     private function linkSeenBy(User $user, Course $course): ?string

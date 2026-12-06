@@ -9,8 +9,22 @@ use Illuminate\Http\Resources\Json\JsonResource;
 
 class CourseResource extends JsonResource
 {
+    /** A list asks once which of its programs have a meeting to join (concealsProgramLink / programJoinUrl), not once per row. */
+    public static function collection($resource)
+    {
+        if (is_iterable($resource)) {
+            $rows = $resource instanceof \Illuminate\Pagination\AbstractPaginator ? $resource->getCollection() : collect($resource);
+            \App\Support\ProgramLinks::programMeetings($rows->map(fn ($c) => $c instanceof \App\Models\Course ? $c->getKey() : null));
+        }
+
+        return parent::collection($resource);
+    }
+
     public function toArray(Request $request): array
     {
+        // free text may hold a pasted meeting link: a viewer who may not see the link column does not see it there either
+        $concealed = \App\Support\ProgramAccess::concealsMeetingLink($request->user(), $this->resource);
+
         return [
             'id'                    => $this->id,
             'track_id'              => $this->track_id,
@@ -19,7 +33,7 @@ class CourseResource extends JsonResource
             'title_ar'              => $this->title,
             'title_en'              => null,
             'slug'                  => $this->slug,
-            'description'           => $this->description,
+            'description'           => $concealed ? \App\Support\ProgramAccess::concealText($this->description, 'description') : $this->description,
             'short_description'     => $this->short_description,
             'type'                  => $this->type,
             'price'                 => (float) $this->price,
@@ -47,8 +61,9 @@ class CourseResource extends JsonResource
             // Location / delivery
             'delivery_type'         => $this->location_type ?? 'unknown',
             'location_type'         => $this->location_type ?? 'unknown',
-            'location'              => $this->location,
+            'location'              => $concealed ? \App\Support\ProgramAccess::concealText($this->location, 'location') : $this->location,
             'meeting_link'          => $this->canSeeMeetingLink($request) ? $this->meeting_link : null,
+            'join_url'              => \App\Support\ProgramAccess::programJoinUrl($request->user(), $this->resource),
             'is_online'             => (bool) $this->is_online,
             'whatsapp_community_url' => $this->whatsapp_community_url,
 
@@ -136,15 +151,18 @@ class CourseResource extends JsonResource
         if (! $user) {
             return false;
         }
-        // Admins and staff always see it
-        if ($user->hasAnyRole(['admin', 'super_admin', 'tech_admin', 'executive_admin', 'instructor', 'teacher', 'programs_manager'])) {
+        // Staff and the instructor assigned to THIS course always see it (being an instructor elsewhere grants nothing)
+        if (\App\Support\ProgramAccess::seesRawMeetingLink($user, $this->resource)) {
             return true;
         }
-        // Students only if enrolled in this course
-        // Enrolled learners (whatever their role) see the meeting link of what they are enrolled in.
+        // Once the program has a meeting to join, a participant reaches it through POST /api/programs/{slug}/join only
+        if (\App\Support\ProgramAccess::concealsProgramLink($user, $this->resource)) {
+            return false;
+        }
+        // No meeting to join yet: the legacy link, for a learner (whatever the role) whose registration grants access to this course
         return $user->registrations()
             ->where('course_id', $this->id)
-            ->whereIn('status', ['active', 'registered', 'enrolled', 'completed'])
+            ->whereIn('status', \App\Enums\RegistrationStatus::activeEnrollment())
             ->exists();
     }
 
