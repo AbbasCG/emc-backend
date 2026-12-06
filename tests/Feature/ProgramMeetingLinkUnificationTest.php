@@ -480,6 +480,9 @@ class ProgramMeetingLinkUnificationTest extends TestCase
         $this->enroll($paid, $course, 'payment_confirmed');
         $unpaid = $this->user();
         $this->enroll($unpaid, $course, 'pending_payment');
+        // an account created AFTER e-mail verification launched (this test's clock is before the real 2026-10-13 launch, so the launch
+        // day is moved before it): no legacy grace (ProgramEmailCheck)
+        config(['program_journey.email_verification_required_since' => '2026-09-01']);
         $unverified = $this->user('student', ['email_verified_at' => null]);
         $this->enroll($unverified, $course, 'registered');
         $stranger = $this->user();

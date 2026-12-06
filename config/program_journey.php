@@ -15,6 +15,13 @@ return [
     'join_opens_minutes_before' => (int) env('PROGRAM_JOIN_OPENS_MINUTES_BEFORE', 10),
 
     /*
+     | E-mail verification shipped on this day (Y-m-d, the start of that day in Europe/Amsterdam). An account created BEFORE it that is
+     | still unverified (it never got a verification mail) may use the program journey (share page, join, join card): see
+     | App\Support\ProgramEmailCheck. Matching a guest registration by e-mail still needs a verified e-mail. Empty / invalid = no grace.
+     */
+    'email_verification_required_since' => (string) env('PROGRAM_EMAIL_VERIFICATION_REQUIRED_SINCE', '2026-10-13'),
+
+    /*
      | The dashboard join card (GET /api/student/program-join-cards) lists a meeting whose «انضمام» opens within this many hours (and
      | until it ends).
      */

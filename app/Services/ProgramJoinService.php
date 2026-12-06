@@ -10,6 +10,7 @@ use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Models\User;
 use App\Support\ProgramAccess;
+use App\Support\ProgramEmailCheck;
 use App\Support\ProgramJoinability;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -19,7 +20,7 @@ use Illuminate\Support\Facades\DB;
  * «انضمام»: the ONE place that turns an authenticated participant into the external meeting link.
  *
  * The link leaves the server only from join(), after every check below passed, and only to the participant who passed them:
- *   a) signed in with a verified email            EMAIL_NOT_VERIFIED
+ *   a) signed in with a verified email (or the legacy grace, ProgramEmailCheck)   EMAIL_NOT_VERIFIED
  *   b) an active enrollment of THIS user in the program, and not its instructor (LearnerEnrollmentGuard rule)   NOT_ENROLLED
  *   c) the meeting is not cancelled               CANCELLED
  *   d) inside the window: join_opens_minutes_before minutes before it starts, until it ends                      NOT_YET_OPEN / ENDED
@@ -49,10 +50,14 @@ class ProgramJoinService
         return CarbonImmutable::instance($occurrence->starts_at)->utc()->subMinutes($this->opensMinutesBefore());
     }
 
-    /** Whether the participant is enrolled with an enrollment that grants access (by account or by the account's email). */
+    /**
+     * Whether the participant is enrolled with an enrollment that grants access: by account, or by the account's e-mail once that e-mail
+     * is VERIFIED (Registration::scopeForStudentVerified). An account passing through the legacy grace (ProgramEmailCheck) only has the
+     * registrations that carry its own user_id: it never claims a guest registration of an address it has not proven.
+     */
     public function hasActiveEnrollment(User $user, Course $course): bool
     {
-        return Registration::query()->forStudent($user)->where('course_id', $course->id)->activeEnrollment()->exists();
+        return Registration::query()->forStudentVerified($user)->where('course_id', $course->id)->activeEnrollment()->exists();
     }
 
     /**
@@ -114,7 +119,8 @@ class ProgramJoinService
         $now ??= CarbonImmutable::now('UTC');
         $failures = [];
 
-        if ($user->email_verified_at === null) {
+        // a verified e-mail, or the legacy grace of an account created before e-mail verification existed (ProgramEmailCheck)
+        if (! ProgramEmailCheck::passes($user)) {
             $failures[] = new ProgramJourneyException('EMAIL_NOT_VERIFIED', 'وثّق بريدك الإلكتروني أولًا ثم عد للانضمام.', 403);
         }
 

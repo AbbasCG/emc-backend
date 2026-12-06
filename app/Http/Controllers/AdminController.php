@@ -532,17 +532,18 @@ class AdminController extends Controller
         $progressCreated = 0;
         $skipped         = 0;
 
-        // ── Step 1: Link guest registrations that share an email with a known user ──
+        // ── Step 1: Link guest registrations to the VERIFIED account of their e-mail (ProgramAccess::verifiedAccountIdForEmail) ──
+        // by id: linking a row takes it out of this whereNull('user_id') set, which would make an offset-based chunk() skip rows
         Registration::whereNull('user_id')
             ->whereNotNull('email')
             ->whereNotIn('status', [RegistrationStatus::CANCELLED->value])
-            ->chunk(200, function ($registrations) use (&$linked) {
+            ->chunkById(200, function ($registrations) use (&$linked) {
                 foreach ($registrations as $reg) {
-                    $user = User::where('email', mb_strtolower(trim((string) $reg->email)))->first();
-                    if (! $user) {
+                    $userId = \App\Support\ProgramAccess::verifiedAccountIdForEmail($reg->email);
+                    if ($userId === null) {
                         continue;
                     }
-                    $reg->update(['user_id' => $user->id]);
+                    $reg->update(['user_id' => $userId]);
                     $linked++;
                 }
             });

@@ -50,16 +50,22 @@ class CourseAccessEligibilityService
      *   block_reason: string,
      *   registration_id: int|null,
      * }
+     *
+     * $verifiedMatchOnly: read the registrations as Registration::scopeForStudentVerified does (by account, and by e-mail only once the
+     * account's e-mail is verified) instead of by account OR e-mail. The program share page passes it for an unverified account (the
+     * legacy grace, ProgramEmailCheck), so a guest's registration of an unproven address never decides its pay / wait state or hands
+     * it that guest's checkout link. For a verified account both readings are the same.
      */
-    public function forUserAndCourse(User $user, Course $course): array
+    public function forUserAndCourse(User $user, Course $course, bool $verifiedMatchOnly = false): array
     {
         $isPaidCourse = $course->type === 'paid' || (bool) ($course->is_paid ?? false);
+        $mine = fn () => $verifiedMatchOnly ? Registration::forStudentVerified($user) : Registration::forStudent($user);
 
         // Learning-path enrollment bypasses the direct-registration/payment
         // gate entirely — the path itself is the paid/granted unit, mirrors
         // PlacementTestRequired's pre-existing bypass and StudentLearnController's
         // fallback check.
-        $viaLearningPath = Registration::forStudent($user)
+        $viaLearningPath = $mine()
             ->where('course_id', $course->id)
             ->whereNotNull('learning_path_id')
             ->activeEnrollment()
@@ -68,7 +74,7 @@ class CourseAccessEligibilityService
         // Latest registration regardless of status — needed to distinguish
         // "never registered" from "registered but payment pending/failed"
         // for an honest block_reason and to surface the real payment_url.
-        $registration = Registration::forStudent($user)
+        $registration = $mine()
             ->where('course_id', $course->id)
             ->with('payments')
             ->latest()

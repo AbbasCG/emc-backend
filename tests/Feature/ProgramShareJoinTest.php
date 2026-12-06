@@ -206,6 +206,9 @@ class ProgramShareJoinTest extends TestCase
     {
         $course = $this->workshop();
         $this->occurrence($course);
+        // an account created AFTER e-mail verification launched (this test's clock is before the real 2026-10-13 launch, so the launch
+        // day is moved before it): no legacy grace (ProgramEmailCheck)
+        config(['program_journey.email_verification_required_since' => '2026-09-01']);
         Sanctum::actingAs($this->user(['email_verified_at' => null]));
 
         $this->share($course)->assertOk()->assertJsonPath('action.type', 'verify_email')->assertJsonPath('viewer.authenticated', true);
@@ -422,6 +425,9 @@ class ProgramShareJoinTest extends TestCase
 
         $this->postJson("/api/programs/{$course->slug}/join")->assertUnauthorized();
 
+        // an account created AFTER e-mail verification launched (this test's clock is before the real 2026-10-13 launch, so the launch
+        // day is moved before it): no legacy grace (ProgramEmailCheck)
+        config(['program_journey.email_verification_required_since' => '2026-09-01']);
         $unverified = $this->user(['email_verified_at' => null]);
         $this->enroll($unverified, $course);
         Sanctum::actingAs($unverified);

@@ -409,6 +409,27 @@ final class ProgramAccess
     }
 
     /**
+     * The account a guest registration of this e-mail may be LINKED to (registration.user_id written): only an account that PROVED it
+     * owns the address (email_verified_at), compared as LOWER(TRIM(email)), the oldest first when several match: the rule of
+     * effectiveUserIds below. ONE lookup for registrations:link-users, emc:repair-enrollments and POST /admin/registrations/repair-links.
+     */
+    public static function verifiedAccountIdForEmail(?string $email): ?int
+    {
+        $norm = mb_strtolower(trim((string) $email));
+        if ($norm === '') {
+            return null;
+        }
+
+        $id = User::query()
+            ->whereNotNull('email_verified_at')
+            ->whereRaw('LOWER(TRIM(email)) = ?', [$norm])
+            ->orderBy('id')
+            ->value('id');
+
+        return $id !== null ? (int) $id : null;
+    }
+
+    /**
      * The user each registration stands for, keyed by registration id: its own account, else the VERIFIED account that has the same
      * e-mail (a guest who registered first and opened an account later). ONE rule for join, attendance, participants and the
      * evaluation, so such a participant can be recorded and gets the invitation. SQL twin: ProgramParticipantsService::EFFECTIVE_USER_SQL.

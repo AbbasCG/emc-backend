@@ -120,6 +120,20 @@ class Registration extends Model
         return $this->scopeForStudent($query, $user);
     }
 
+    /**
+     * The guest registrations (no account) of this account's address that RegistrationController::store counts as «already registered»
+     * (not cancelled, LOWER(TRIM(email)) equal). An account whose e-mail is not verified cannot claim them (scopeForStudentVerified),
+     * yet cannot register again either: the program journey tells it to verify its e-mail to link the earlier registration.
+     */
+    public function scopeUnclaimedGuestOf(Builder $query, User $user): Builder
+    {
+        $email = mb_strtolower(trim((string) $user->email));
+
+        return $query->whereNull('user_id')
+            ->where('status', '!=', RegistrationStatus::CANCELLED->value)
+            ->when($email === '', fn (Builder $q) => $q->whereRaw('1 = 0'), fn (Builder $q) => $q->whereRaw('LOWER(TRIM(email)) = ?', [$email]));
+    }
+
     /** Statuses that grant LMS access — must stay aligned with StudentRegistrationsController::courses. */
     public function scopeActiveEnrollment(Builder $query): Builder
     {

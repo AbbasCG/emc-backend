@@ -241,10 +241,16 @@ class ProgramEvaluationService
         return $this->registrationAllows($course, $user);
     }
 
-    /** No registration row at all (a walk-in the instructor confirmed) or at least one that is still active; never only ended ones. */
+    /**
+     * No registration row at all (a walk-in the instructor confirmed) or at least one that is still active; never only ended ones.
+     * Read by account, and by e-mail only once the e-mail is verified (scopeForStudentVerified): an account present through the legacy
+     * grace (ProgramEmailCheck) is judged on its own registrations, never on a guest's registration of an address it has not proven.
+     * So an unverified account whose only same-e-mail row is a CANCELLED guest registration counts as a walk-in here: it still
+     * qualifies only through a confirmed present / late attendance row of its own (stillQualifies checks that first).
+     */
     private function registrationAllows(Course $course, User $user): bool
     {
-        $registrations = Registration::query()->forStudent($user)->where('course_id', $course->id);
+        $registrations = Registration::query()->forStudentVerified($user)->where('course_id', $course->id);
 
         return ! (clone $registrations)->exists() || (clone $registrations)->activeEnrollment()->exists();
     }

@@ -8,6 +8,7 @@ use App\Models\ProgramOccurrence;
 use App\Models\Registration;
 use App\Models\User;
 use App\Support\ProgramAccess;
+use App\Support\ProgramEmailCheck;
 use App\Support\ProgramLinks;
 use App\Support\ProgramPublication;
 use Carbon\CarbonImmutable;
@@ -37,6 +38,9 @@ use Illuminate\Support\Str;
  */
 class ProgramShareService
 {
+    /** The reason given to an unverified account that has an earlier guest registration of its address (share page and dashboard). */
+    public const VERIFY_TO_LINK_AR = 'وثّق بريدك الإلكتروني لربط تسجيلك السابق بحسابك';
+
     public function __construct(
         private readonly ProgramJoinService $join,
         private readonly EnrollmentAvailability $availability,
@@ -78,7 +82,8 @@ class ProgramShareService
             $focus = $occurrences->first();
         }
 
-        $registration = $viewer ? Registration::query()->forStudent($viewer)->where('course_id', $course->id)->latest('id')->first() : null;
+        // by account, and by e-mail only once the e-mail is verified (a legacy unverified account never claims a guest registration)
+        $registration = $viewer ? Registration::query()->forStudentVerified($viewer)->where('course_id', $course->id)->latest('id')->first() : null;
 
         return [
             'program'      => $this->programPayload($course, $oneSession),
@@ -174,7 +179,8 @@ class ProgramShareService
             return $this->result('unavailable', 'أنت المدرّب المسؤول عن هذا البرنامج، فلا يمكنك الانضمام إليه كمشارك.');
         }
 
-        if ($viewer->email_verified_at === null) {
+        // a verified e-mail, or the legacy grace of an account created before e-mail verification existed (ProgramEmailCheck)
+        if (! ProgramEmailCheck::passes($viewer)) {
             return $this->result('verify_email', 'وثّق بريدك الإلكتروني أولًا لتتمكن من التسجيل والانضمام.');
         }
 
@@ -215,7 +221,11 @@ class ProgramShareService
     /** @return array{type: string, label_ar: string, reason_ar: string|null, href: string|null, opens_at: string|null} */
     private function notEnrolled(Course $course, User $viewer): array
     {
-        $access = $this->eligibility->forUserAndCourse($viewer, $course);
+        // the payment states come from the platform's eligibility. An account whose e-mail is NOT verified (the legacy grace,
+        // ProgramEmailCheck) reads only its OWN registrations there (by user_id): a guest's registration of an address it has not
+        // proven never decides its pay / wait state nor hands it that guest's checkout link. A verified account reads them as before.
+        $unverified = $viewer->email_verified_at === null;
+        $access = $this->eligibility->forUserAndCourse($viewer, $course, $unverified);
 
         if (! $access['enrollment_active']) {
             if ($access['payment_under_review'] ?? false) {
@@ -225,6 +235,12 @@ class ProgramShareService
             if (in_array($access['block_reason'], ['payment_pending', 'payment_failed', 'payment_required'], true)) {
                 return $this->result('pay', 'أكمل الدفع لتأكيد تسجيلك.', $access['payment_url'] ?? null);
             }
+        }
+
+        // an earlier guest registration of this address: registering again is refused as «already registered» (409), and joining
+        // needs the registration linked to the account, which only a verified e-mail does: no dead end, ask for the verification
+        if ($unverified && Registration::query()->unclaimedGuestOf($viewer)->where('course_id', $course->id)->exists()) {
+            return $this->result('verify_email', self::VERIFY_TO_LINK_AR);
         }
 
         try {
