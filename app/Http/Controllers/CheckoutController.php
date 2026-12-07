@@ -287,7 +287,8 @@ class CheckoutController extends Controller
 
                 $frontendUrl = rtrim((string) config('app.frontend_url', config('app.url')), '/');
                 $successUrl  = $frontendUrl . '/dashboard/student/payment-success?session_id={CHECKOUT_SESSION_ID}';
-                $cancelUrl   = $frontendUrl . '/courses/' . $course->slug . '?payment=cancelled';
+                // the slug may be Arabic (a readable program slug): percent-encoded, or Stripe rejects / mangles the redirect
+                $cancelUrl   = \App\Support\ProgramLinks::coursePageUrl($course, ['payment' => 'cancelled']);
 
                 $session = $stripe->checkout->sessions->create([
                     'mode'        => 'payment',

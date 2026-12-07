@@ -92,14 +92,15 @@ class WorkshopController extends Controller
 
     public function show(Request $request, string $slug): JsonResponse
     {
-        $course = Course::with(['instructor.user', 'features'])
+        // the current slug, or an old one kept as an alias (a link sent before a rename); same public filters either way
+        $resolved = \App\Support\ProgramSlug::resolve($slug, fn ($q) => $q->with(['instructor.user', 'features'])
             ->withCount('registrations')
             ->withSeatsTaken()
-            ->where('slug', $slug)
             ->where('program_type', 'workshop')
             ->where('status', 'published')
-            ->financeApprovedForPublic()
-            ->firstOrFail();
+            ->financeApprovedForPublic());
+        abort_if($resolved === null, 404);
+        [$course, $viaAlias] = $resolved;
 
         $enrollCount = (int) ($course->seats_taken_count ?? $course->registrations_count ?? 0);
 
@@ -122,10 +123,15 @@ class WorkshopController extends Controller
         }
 
         return response()->json([
-            'success' => true,
-            'data'    => array_merge(
+            'success'        => true,
+            // reached through an old slug: the page replaces its address with the canonical one (same keys as GET /api/courses/{slug})
+            'canonical_slug' => $course->slug,
+            'via_alias'      => $viaAlias,
+            'data'           => array_merge(
                 $this->formatCourse($course),
                 [
+                    'canonical_slug'    => $course->slug,
+                    'via_alias'         => $viaAlias,
                     'full_description'  => $course->description,
                     'learning_outcomes' => $this->ensureArray($course->learning_outcomes),
                     'requirements'      => $this->ensureArray($course->requirements),

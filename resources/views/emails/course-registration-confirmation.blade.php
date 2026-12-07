@@ -11,7 +11,7 @@
 @php
     $course = $registration->course;
     $frontendUrl = rtrim(config('app.frontend_url', env('FRONTEND_URL', 'http://localhost:5173')), '/');
-    $courseUrl = $course?->slug ? $frontendUrl . '/courses/' . $course->slug : $frontendUrl . '/courses';
+    $courseUrl = $course?->slug ? \App\Support\ProgramLinks::coursePageUrl($course) : $frontendUrl . '/courses';
     $isPaid = ($course->type ?? null) === 'paid';
     $logoUrl = asset('logo.png');
 @endphp

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Course;
 use App\Models\LearningPath;
+use App\Support\ProgramSlug;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -172,7 +173,13 @@ class CatalogImportController extends Controller
 
         // كل الأنواع الأخرى → جدول الدورات، بنوعها الحقيقي في program_type
         $capacityRaw = trim((string) ($row['السعة (عدد المقاعد)'] ?? ''));
-        $existing    = Course::where('slug', $slug)->first();
+        // the sheet's slug is the update key: a program renamed since (its old slug kept as an alias) is still THIS row's program, so it
+        // is updated in place and keeps its current slug; a new row never takes a slug another program owns (slug or alias)
+        $resolved = ProgramSlug::resolve($slug, fn ($q) => $q->withTrashed());
+        $existing = $resolved[0] ?? null;
+        if ($existing === null && ProgramSlug::isTaken($slug)) {
+            return ['row' => $rowNo, 'status' => 'error', 'message' => "المعرف «{$slug}» مستخدم لبرنامج آخر"];
+        }
 
         $payload = [
             ...$common,
@@ -202,10 +209,11 @@ class CatalogImportController extends Controller
         ];
 
         if (! $dryRun) {
-            Course::updateOrCreate(
-                ['slug' => $slug],
-                [...$payload, 'created_by' => $existing?->created_by ?? $userId, 'updated_by' => $userId],
-            );
+            if ($existing !== null) {
+                $existing->fill([...$payload, 'updated_by' => $userId])->save();
+            } else {
+                Course::create([...$payload, 'slug' => $slug, 'created_by' => $userId, 'updated_by' => $userId]);
+            }
         }
 
         return [

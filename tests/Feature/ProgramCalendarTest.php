@@ -97,7 +97,7 @@ class ProgramCalendarTest extends TestCase
         $this->assertStringNotContainsString('meet.example.test', implode("
 ", $this->lines($ics)));
         $this->assertStringNotContainsString('LOCATION:', $ics, 'an online program has no venue');
-        $this->assertStringContainsString('المدرّب: منى الخالدي', implode("
+        $this->assertStringContainsString('المدرّب — منى الخالدي', implode("
 ", $this->lines($ics)));
         $this->assertContains('SUMMARY:ورشة التقويم', $this->lines($ics));
 
@@ -252,7 +252,7 @@ class ProgramCalendarTest extends TestCase
             $text = (string) file_get_contents($dir.'/'.$type.'-'.$kind.'.txt');
             $this->assertStringContainsString('dir="rtl"', $html);
             $this->assertStringContainsString('توقيت الرياض', $html);
-            $this->assertStringContainsString('عرض التفاصيل', $text);
+            $this->assertStringContainsString('فتح صفحة', $text);
             $this->assertStringNotContainsString('<script', $html);
         }
         $this->assertStringContainsString('أُلغي هذا اللقاء', (string) file_get_contents($dir.'/updated-course.html'));

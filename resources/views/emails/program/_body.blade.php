@@ -26,7 +26,19 @@
 @endif
 
 <p style="color:#27384B;line-height:1.9;font-size:15px;margin:0 0 6px;font-family:{!! $font !!};">{{ $d['greeting'] }}</p>
-<p style="color:#475569;line-height:1.9;font-size:15px;margin:0 0 20px;font-family:{!! $font !!};">{{ $d['intro'] }}</p>
+@php
+  // the program's name in the intro is a link to its EMC page (escaped first, then only «title» is turned into the link)
+  $introHtml = e($d['intro']);
+  $quotedTitle = e('«'.$d['title'].'»');
+  if (! empty($d['buttons']['details_url']) && $d['title'] !== '' && str_contains($introHtml, $quotedTitle)) {
+      $introHtml = \Illuminate\Support\Str::replaceFirst(
+          $quotedTitle,
+          '«<a href="'.e($d['buttons']['details_url']).'" style="color:#0077B6;font-weight:700;text-decoration:none;">'.e($d['title']).'</a>»',
+          $introHtml,
+      );
+  }
+@endphp
+<p style="color:#475569;line-height:1.9;font-size:15px;margin:0 0 20px;font-family:{!! $font !!};">{!! $introHtml !!}</p>
 
 @if (! empty($d['changes']))
 {{-- What changed: before and after, in the recipient's own time --}}
@@ -88,10 +100,11 @@
 <p style="color:#64748B;font-size:12px;line-height:1.9;margin:0 0 20px;font-family:{!! $font !!};">{{ $d['fallback_note'] }}</p>
 @endif
 
-@include('emails.program._button', ['href' => $d['buttons']['details_url'], 'text' => 'عرض التفاصيل'])
+{{-- Two separate actions: open the program's page in EMC, and (below, its own block) add it to a calendar --}}
+@include('emails.program._button', ['href' => $d['buttons']['details_url'], 'text' => $d['buttons']['details_label'] ?? ($isWorkshop ? 'فتح صفحة الورشة' : 'فتح صفحة الدورة')])
 
 @if ($d['buttons']['google_url'] || $d['buttons']['ics_url'])
-<p style="color:#27384B;font-size:14px;font-weight:700;line-height:1.8;margin:14px 0 8px;text-align:center;font-family:{!! $font !!};">إضافة إلى التقويم</p>
+<p style="color:#27384B;font-size:14px;font-weight:700;line-height:1.8;margin:22px 0 8px;text-align:center;font-family:{!! $font !!};">إضافة إلى التقويم</p>
 @if ($d['buttons']['google_url'])
 @include('emails.program._button', ['href' => $d['buttons']['google_url'], 'text' => 'Google Calendar', 'bg' => '#22334A'])
 @endif

@@ -11,6 +11,7 @@ use App\Support\ProgramAccess;
 use App\Support\ProgramEmailCheck;
 use App\Support\ProgramLinks;
 use App\Support\ProgramPublication;
+use App\Support\ProgramSlug;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Str;
 
@@ -41,6 +42,9 @@ class ProgramShareService
     /** The reason given to an unverified account that has an earlier guest registration of its address (share page and dashboard). */
     public const VERIFY_TO_LINK_AR = 'وثّق بريدك الإلكتروني لربط تسجيلك السابق بحسابك';
 
+    /** @var \WeakMap<Course, bool>|null  whether resolve() reached a course through an old slug (never stored on the model itself) */
+    private ?\WeakMap $viaAlias = null;
+
     public function __construct(
         private readonly ProgramJoinService $join,
         private readonly EnrollmentAvailability $availability,
@@ -51,13 +55,19 @@ class ProgramShareService
     }
 
     /**
-     * The course behind a public slug (slugs identify a program for a one-session workshop too).
+     * The course behind a public slug (slugs identify a program for a one-session workshop too). An old slug kept as an alias (a
+     * link sent before the program was renamed) reaches the same course; the payload then names the canonical slug so the page can
+     * replace its address.
      *
      * @return array{0: Course, 1: bool}  the course, and whether it is public (false only for a staff preview)
      */
     public function resolve(string $slug, ?User $viewer): array
     {
-        $course = Course::query()->where('slug', $slug)->firstOrFail();
+        $resolved = ProgramSlug::resolve($slug);
+        abort_if($resolved === null, 404);
+        [$course, $viaAlias] = $resolved;
+        $this->viaAlias ??= new \WeakMap();
+        $this->viaAlias[$course] = $viaAlias;
 
         $public = ProgramPublication::isPublished((string) $course->status)
             && Course::query()->whereKey($course->id)->financeApprovedForPublic()->exists();
@@ -113,6 +123,8 @@ class ProgramShareService
         return [
             'id'              => $course->id,
             'slug'            => $course->slug,
+            'canonical_slug'  => $course->slug,
+            'via_alias'       => (bool) ($this->viaAlias[$course] ?? false),
             'kind'            => $oneSession ? 'workshop' : 'course',
             'title'           => $course->title,
             'cover_url'       => $this->imageUrl($course->course_image),

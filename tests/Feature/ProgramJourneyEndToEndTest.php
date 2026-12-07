@@ -389,7 +389,7 @@ class ProgramJourneyEndToEndTest extends TestCase
         $this->assertSame('تأكيد تسجيلك في ورشة «E2E Free Workshop»', $regMail->envelope()->subject);
         $regHtml = $this->html($regMail);
         $this->assertStringContainsString("https://app.emc.test/programs/{$slug}", $regHtml);
-        $this->assertStringContainsString('عرض التفاصيل', $regHtml);
+        $this->assertStringContainsString('فتح صفحة الورشة', $regHtml);
         $this->assertStringContainsString('إضافة إلى التقويم', $regHtml);
         $this->assertStringContainsString('calendar.google.com/calendar/render', $regHtml);
         $this->assertStringContainsString($this->when('الاثنين', '14 ديسمبر 2026', '20:00', '22:00', 'توقيت الرياض'), $regHtml);

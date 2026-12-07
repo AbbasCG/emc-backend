@@ -26,6 +26,7 @@ use App\Services\ProgramScheduleValidator;
 use App\Support\AmsterdamWallClock;
 use App\Support\CourseDisplay;
 use App\Support\CourseComputedStatus;
+use App\Support\ProgramSlug;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -232,7 +233,8 @@ class AdminCourseController extends Controller
 
         $data = $this->validateCourse($request, null);
 
-        $data['slug']       = $data['slug'] ?? $this->uniqueSlug($data['title']);
+        // the readable, name-based link (Arabic stays Arabic); a clash gets -2, -3 ... instead of a 422
+        $data['slug']       = ($data['slug'] ?? null) ?: $this->uniqueSlug($data['title']);
         $data['created_by'] = $request->user()->id;
         $data['updated_by'] = $request->user()->id;
         $data['status']     = $data['status'] ?? 'draft';
@@ -357,10 +359,10 @@ class AdminCourseController extends Controller
         $instructorChanged = array_key_exists('instructor_id', $data)
             && ((int) $data['instructor_id'] !== (int) $course->instructor_id);
 
-        if (isset($data['slug'])) {
-            $data['slug'] = Str::slug($data['slug']) ?: $data['slug'];
-        } elseif (isset($data['title'])) {
-            $data['slug'] = $course->slug;
+        // a title change never changes the link; only an explicit slug does (already normalized and checked in validateCourse), and
+        // the old slug is then kept as an alias by the Course model, so links already sent keep working
+        if (array_key_exists('slug', $data) && ($data['slug'] === null || $data['slug'] === '')) {
+            unset($data['slug']);
         }
 
         if (isset($data['type'])) {
@@ -653,19 +655,17 @@ class AdminCourseController extends Controller
             $request->merge(['session_format' => $normalized]);
         }
 
-        if ($request->filled('slug')) {
-            $slug = Str::slug((string) $request->input('slug')) ?: (string) $request->input('slug');
-            $request->merge(['slug' => $slug]);
-        } elseif (! $isUpdate && $request->filled('title')) {
-            $slug = Str::slug((string) $request->input('title'));
-            if ($slug !== '') {
-                $request->merge(['slug' => $slug]);
-            }
+        // an explicit slug is normalized the program way (Arabic accepted as Arabic). With none, store() builds a unique one from the
+        // title AFTER validation, so two titles that read the same get -2 instead of a 422.
+        if ($request->filled('slug') && is_string($request->input('slug'))) {
+            $slug = ProgramSlug::normalizeInput((string) $request->input('slug'));
+            $request->merge(['slug' => $slug !== '' ? $slug : null]);
         }
 
         $messages = [
             'required'               => 'الحقل مطلوب.',
             'title.required'         => 'الحقل مطلوب.',
+            'slug.unique'            => 'هذا الرابط مستخدم لبرنامج آخر.',
             'status.in'              => 'حالة النشر غير صحيحة.',
             'learning_outcomes.array'        => 'نوع البيانات غير صحيح.',
             'learning_outcomes.*.string'     => 'نوع البيانات غير صحيح.',
@@ -700,10 +700,16 @@ class AdminCourseController extends Controller
                 Rule::unique('courses', 'title')->ignore($course?->id),
             ],
             'slug'                  => [
+                'bail',
                 'nullable',
                 'string',
                 'max:255',
                 Rule::unique('courses', 'slug')->ignore($course?->id),
+                function (string $attribute, mixed $value, \Closure $fail) use ($course) {
+                    if (is_string($value) && $value !== '' && ProgramSlug::isTaken($value, $course?->id)) {
+                        $fail('هذا الرابط مستخدم لبرنامج آخر.');
+                    }
+                },
             ],
             'description'           => 'nullable|string',
             'short_description'     => 'nullable|string',
@@ -1302,19 +1308,6 @@ class AdminCourseController extends Controller
 
     private function uniqueSlug(string $title, ?int $ignoreId = null): string
     {
-        $base  = Str::slug($title);
-        $slug  = $base ?: 'course';
-        $count = 1;
-
-        while (
-            Course::query()
-                ->when($ignoreId, fn ($q) => $q->where('id', '!=', $ignoreId))
-                ->where('slug', $slug)
-                ->exists()
-        ) {
-            $slug = $base . '-' . $count++;
-        }
-
-        return $slug;
+        return ProgramSlug::unique(ProgramSlug::fromTitle($title), $ignoreId);
     }
 }
