@@ -39,6 +39,12 @@ class CourseController extends Controller
             ->where(fn ($q) => $q->whereNull('program_type')->orWhere('program_type', '!=', 'workshop'))
             ->latest();
 
+        // The public /courses page lists courses only: every workshop (a one-session program too) is on /workshops. Opt-in, because
+        // other readers of this list (registration, search, the student dashboard, related programs) still offer one-session workshops.
+        if ($request->boolean('exclude_workshops')) {
+            $query->notListedAsWorkshop();
+        }
+
         if ($request->filled('track_id')) {
             $query->where('track_id', $request->query('track_id'));
         }

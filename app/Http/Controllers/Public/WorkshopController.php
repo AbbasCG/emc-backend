@@ -13,7 +13,7 @@ use Illuminate\Support\Facades\Auth;
 /**
  * Public workshop listing and detail endpoints.
  *
- * Source of truth: courses with program_type = 'workshop' and status = 'published'.
+ * Source of truth: published courses listed as workshops (Course::scopeListedAsWorkshop: one-session programs + legacy program_type 'workshop').
  * The separate Workshop scheduling model is not the public catalog — it tracks
  * specific sessions/occurrences. The course record is what users browse and register for.
  */
@@ -26,9 +26,20 @@ class WorkshopController extends Controller
         $query = Course::with(['instructor.user'])
             ->withCount('registrations')
             ->withSeatsTaken()
-            ->where('program_type', 'workshop')
-            ->where('status', 'published')
+            ->listedAsWorkshop()
+            // the same public visibility as the /courses catalog these one-session workshops moved from: the legacy 'active' status,
+            // registration open (or already ended), and not inside a published learning path (only reachable through the path page)
+            ->whereIn('status', ['published', 'active'])
+            ->where(fn ($q) => $q->whereNull('registration_open')
+                ->orWhere('registration_open', true)
+                ->orWhere(fn ($ended) => $ended->whereNotNull('end_date')->whereDate('end_date', '<', now())))
+            ->publiclyVisible()
             ->financeApprovedForPublic();
+
+        // Finance manual payments: only the legacy program_type 'workshop' rows (its purchasable is the separate workshops table)
+        if ($request->query('program_type') === 'workshop') {
+            $query->where('program_type', 'workshop');
+        }
 
         // Search across title, short_description, description
         if ($request->filled('search')) {
@@ -96,8 +107,9 @@ class WorkshopController extends Controller
         $resolved = \App\Support\ProgramSlug::resolve($slug, fn ($q) => $q->with(['instructor.user', 'features'])
             ->withCount('registrations')
             ->withSeatsTaken()
-            ->where('program_type', 'workshop')
+            ->listedAsWorkshop()
             ->where('status', 'published')
+            ->publiclyVisible()
             ->financeApprovedForPublic());
         abort_if($resolved === null, 404);
         [$course, $viaAlias] = $resolved;
