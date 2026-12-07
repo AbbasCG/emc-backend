@@ -74,6 +74,77 @@ class ProgramMailBuilder
         return $location !== '' && in_array(self::mode($course), ['offline', 'hybrid'], true) ? $location : null;
     }
 
+    /** How the program is delivered, as the calendar event says it. */
+    public static function deliveryLabel(string $mode): string
+    {
+        return match ($mode) {
+            'offline' => 'حضوري',
+            'hybrid'  => 'حضوري وعن بُعد عبر EMC',
+            default   => 'عن بُعد عبر EMC',
+        };
+    }
+
+    /**
+     * «ورشة التسويق الرقمي» / «دورة إدارة المشاريع»: the kind, then the name. A title that already starts with the kind («ورشة
+     * التقويم») is not prefixed twice.
+     */
+    public static function heading(Course $course): string
+    {
+        $title = trim((string) $course->title);
+        $label = self::kindLabel(self::kind($course));
+
+        return self::startsWithLabel($title, $label) ? $title : trim($label.' '.$title);
+    }
+
+    /** Whether a title already begins with the kind word («ورشة ...», «دورة»). */
+    public static function startsWithLabel(string $title, string $label): bool
+    {
+        return $title === $label || str_starts_with($title, $label.' ');
+    }
+
+    /**
+     * The name of a calendar file: readable, from the program's name.
+     *   Arabic title  → «ورشة-التسويق-الرقمي.ics»; a meeting of a course adds «-اللقاء-3», the schedule / update files «-الجدول» / «-تحديث»
+     *   Latin title   → «digital-marketing.ics»; «-session-3», «-schedule» / «-update»
+     *   nothing left  → the old «emc-program-{id}…ics»
+     *
+     * @param  ''|'schedule'|'update'  $suffix
+     */
+    public static function calendarFileName(Course $course, ?ProgramOccurrence $occurrence = null, string $suffix = ''): string
+    {
+        $title  = (string) $course->title;
+        $arabic = \App\Support\ProgramSlug::hasArabic($title);
+        $name   = \App\Support\ProgramSlug::fromTitle($arabic ? self::heading($course) : $title);
+        if ($name === '') {
+            return self::legacyCalendarFileName($course, $occurrence, $suffix);
+        }
+
+        if ($occurrence !== null && self::kind($course) === 'course') {
+            $name .= ($arabic ? '-اللقاء-' : '-session-').(int) $occurrence->sequence;
+        }
+        $name .= match ($suffix) {
+            'schedule' => $arabic ? '-الجدول' : '-schedule',
+            'update'   => $arabic ? '-تحديث' : '-update',
+            default    => '',
+        };
+
+        return $name.'.ics';
+    }
+
+    /** The old ASCII name, kept as the download's plain fallback (a client that cannot read a UTF-8 file name). */
+    public static function legacyCalendarFileName(Course $course, ?ProgramOccurrence $occurrence = null, string $suffix = ''): string
+    {
+        $name = 'emc-program-'.$course->id;
+        if ($occurrence !== null) {
+            $name .= '-'.(int) $occurrence->sequence;
+        }
+        if ($suffix === 'schedule' || $suffix === 'update') {
+            $name .= '-'.$suffix;
+        }
+
+        return $name.'.ics';
+    }
+
     /** The EMC page of a meeting (one-session program: the program page). Never the external meeting link. */
     public static function linkFor(Course $course, ProgramOccurrence $occurrence): string
     {
@@ -158,7 +229,7 @@ class ProgramMailBuilder
         $data['mail_kind'] = 'confirmed';
         $data['closing']   = 'نشكر لك تعاونك، ونتمنى لك لقاءً مثمرًا مع المشاركين.';
 
-        return new ProgramScheduleConfirmedMail($data, $this->icsFiles($course, $occurrences, $kind === 'workshop' ? 'emc-program-'.$course->id.'.ics' : 'emc-program-'.$course->id.'-schedule.ics'));
+        return new ProgramScheduleConfirmedMail($data, $this->icsFiles($course, $occurrences, $kind === 'workshop' ? self::calendarFileName($course) : self::calendarFileName($course, null, 'schedule')));
     }
 
     /**
@@ -183,7 +254,7 @@ class ProgramMailBuilder
         $data['manual_note'] = self::MANUAL_CALENDAR_NOTE;
         $data['closing']     = $isInstructor ? 'يرجى مراجعة الموعد الجديد، وللاستفسار تواصل مع فريق البرامج.' : 'نعتذر عن أي إزعاج، ونتطلع إلى مشاركتك.';
 
-        return new ProgramScheduleUpdatedMail($data, $this->icsFiles($course, $all, 'emc-program-'.$course->id.'-update.ics'));
+        return new ProgramScheduleUpdatedMail($data, $this->icsFiles($course, $all, self::calendarFileName($course, null, 'update')));
     }
 
     /**
@@ -203,7 +274,7 @@ class ProgramMailBuilder
         $data['mail_kind'] = 'registration';
         $data['closing']   = 'نتمنى لك تجربة تعلّم مفيدة.';
 
-        return new ProgramRegistrationConfirmedMail($data, $this->icsFiles($course, $occurrences, 'emc-program-'.$course->id.'.ics'));
+        return new ProgramRegistrationConfirmedMail($data, $this->icsFiles($course, $occurrences, self::calendarFileName($course)));
     }
 
     // ── shared data ──────────────────────────────────────────────────────────
@@ -220,7 +291,12 @@ class ProgramMailBuilder
 
         [$coverUrl, $coverEmbed] = InstructorInvitationMailData::cover($course->course_image);
 
-        $buttons = ['details_url' => ProgramLinks::programUrl($course), 'google_url' => null, 'ics_url' => null];
+        $buttons = [
+            'details_url'   => ProgramLinks::programUrl($course),
+            'details_label' => $kind === 'workshop' ? 'فتح صفحة الورشة' : 'فتح صفحة الدورة',
+            'google_url'    => null,
+            'ics_url'       => null,
+        ];
         if ($withLinks && $occurrences->isNotEmpty()) {
             if ($kind === 'workshop' || $occurrences->count() === 1) {
                 $first = $occurrences->first();

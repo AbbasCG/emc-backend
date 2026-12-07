@@ -9,6 +9,7 @@ use App\Services\CalendarService;
 use App\Services\ProgramMailBuilder;
 use App\Support\ProgramPublication;
 use Illuminate\Http\Response;
+use Symfony\Component\HttpFoundation\HeaderUtils;
 
 /**
  * The calendar (.ics) links in program mail. Public on purpose (a mail client opens them with no session) and protected by a signed URL
@@ -26,7 +27,12 @@ class ProgramCalendarController extends Controller
         $meeting = ProgramOccurrence::query()->where('course_id', $program->id)->find($occurrence);
         abort_if($meeting === null, 404);
 
-        return $this->download($program, [$meeting], 'emc-program-'.$program->id.'-'.$meeting->sequence.'.ics');
+        return $this->download(
+            $program,
+            [$meeting],
+            ProgramMailBuilder::calendarFileName($program, $meeting),
+            ProgramMailBuilder::legacyCalendarFileName($program, $meeting),
+        );
     }
 
     /** Every meeting of the program, once its schedule is CONFIRMED (404 before that). */
@@ -38,7 +44,12 @@ class ProgramCalendarController extends Controller
         $meetings = ProgramOccurrence::query()->where('course_id', $program->id)->orderBy('starts_at')->orderBy('id')->get();
         abort_if($meetings->isEmpty(), 404);
 
-        return $this->download($program, $meetings, 'emc-program-'.$program->id.'.ics');
+        return $this->download(
+            $program,
+            $meetings,
+            ProgramMailBuilder::calendarFileName($program, null, ProgramMailBuilder::kind($program) === 'workshop' ? '' : 'schedule'),
+            ProgramMailBuilder::legacyCalendarFileName($program),
+        );
     }
 
     private function publicProgram(int $id): Course
@@ -49,14 +60,18 @@ class ProgramCalendarController extends Controller
         return $program;
     }
 
-    /** @param  iterable<ProgramOccurrence>  $meetings */
-    private function download(Course $course, iterable $meetings, string $filename): Response
+    /**
+     * @param  iterable<ProgramOccurrence>  $meetings
+     * @param  string  $filename       the readable name (may be Arabic): sent as RFC 6266 `filename*`
+     * @param  string  $asciiFallback  the old ASCII name, for a client that cannot read `filename*`
+     */
+    private function download(Course $course, iterable $meetings, string $filename, string $asciiFallback): Response
     {
         $body = $this->calendar->programIcs($course, $meetings, ProgramMailBuilder::instructorName($course));
 
         return response($body, 200, [
             'Content-Type'        => 'text/calendar; charset=utf-8; method=PUBLISH',
-            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+            'Content-Disposition' => HeaderUtils::makeDisposition(HeaderUtils::DISPOSITION_ATTACHMENT, $filename, $asciiFallback),
             'Cache-Control'       => 'no-store',
             'X-Content-Type-Options' => 'nosniff',
         ]);

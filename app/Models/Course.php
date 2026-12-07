@@ -69,6 +69,31 @@ class Course extends Model
 
     protected static function booted(): void
     {
+        // A program link must never die: when the slug changes (any write path), the old one is kept as an alias of this course, and
+        // renaming back to one of its own aliases removes that alias (the slug lives in one place only).
+        static::updated(function (Course $course) {
+            if (! $course->wasChanged('slug') || ! \App\Support\ProgramSlug::aliasesReady()) {
+                return;
+            }
+            $old = trim((string) $course->getOriginal('slug'));
+            $new = (string) $course->slug;
+            if ($old !== '' && $old !== $new) {
+                $kept = CourseSlugAlias::query()->insertOrIgnore([
+                    'course_id' => $course->id, 'slug' => $old, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+                // ignored because ANOTHER program already owns that slug as an alias: links sent with it reach that program, not this one
+                $owner = $kept === 0 ? CourseSlugAlias::query()->where('slug', $old)->value('course_id') : null;
+                if ($owner !== null && (int) $owner !== (int) $course->id) {
+                    \Illuminate\Support\Facades\Log::warning('course.slug_alias_not_kept', [
+                        'course_id' => $course->id, 'slug' => $old, 'owned_by_course_id' => (int) $owner,
+                    ]);
+                }
+            }
+            if ($new !== '') {
+                CourseSlugAlias::query()->where('course_id', $course->id)->where('slug', $new)->delete();
+            }
+        });
+
         // «دعوة مدرب جديد»: an open invitation of this course must never be able to change its assignment later. Choosing an instructor
         // (through ANY path: the course form, assign-instructor, a learning path...) or deleting the course closes it, so the emailed link
         // becomes «cancelled». The service never throws into this write.
@@ -253,6 +278,12 @@ class Course extends Model
     public function assignedBy()
     {
         return $this->belongsTo(User::class, 'assigned_by');
+    }
+
+    /** Old slugs of this program, kept so links already sent keep working. */
+    public function slugAliases(): HasMany
+    {
+        return $this->hasMany(CourseSlugAlias::class);
     }
 
     public function features()

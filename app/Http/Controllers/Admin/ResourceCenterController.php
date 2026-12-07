@@ -32,10 +32,8 @@ class ResourceCenterController extends Controller
             ->pluck('course_id')
             ->all();
 
-        $frontendUrl = rtrim(config('app.frontend_url', config('app.url')), '/');
-
-        $payload['data'] = collect($payload['data'])->map(function ($course) use ($favoriteIds, $frontendUrl) {
-            $course['public_url'] = $frontendUrl . '/courses/' . $course['slug'];
+        $payload['data'] = collect($payload['data'])->map(function ($course) use ($favoriteIds) {
+            $course['public_url'] = \App\Support\ProgramLinks::coursePageUrlForSlug((string) ($course['slug'] ?? ''));
             $course['is_favorite'] = in_array($course['id'], $favoriteIds, true);
 
             return $course;
@@ -86,7 +84,7 @@ class ResourceCenterController extends Controller
             'الحالة' => $c->status,
             'المدرب' => $c->instructor?->user?->name ?? '—',
             'التصنيف' => $c->track?->title ?? '—',
-            'الرابط العام' => rtrim(config('app.frontend_url', config('app.url')), '/') . '/courses/' . $c->slug,
+            'الرابط العام' => \App\Support\ProgramLinks::coursePageUrl($c),
             'تاريخ الإنشاء' => optional($c->created_at)->format('Y-m-d'),
         ]);
 

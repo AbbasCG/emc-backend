@@ -167,7 +167,8 @@ class ProgramScheduleMailTest extends TestCase
         $this->assertStringContainsString('https://app.emc.test/programs/'.$c->slug, $html);
         $this->assertSame(1, substr_count($html, '<img '), 'only the logo (no cover)');
         $this->assertMatchesRegularExpression('#>\s*مركز EMC\s*</div>#u', $html, 'the centre name is also plain text');
-        $this->assertStringContainsString('عرض التفاصيل', $html);
+        $this->assertStringContainsString('فتح صفحة الورشة', $html);
+        $this->assertStringContainsString('<a href="https://app.emc.test/programs/'.e($c->slug).'"', $html, 'the program name in the body links to its EMC page');
         $this->assertStringContainsString('إضافة إلى التقويم', $html);
         $this->assertStringContainsString('calendar.google.com/calendar/render', $html);
         $this->assertStringContainsString('signature=', $html);
@@ -441,7 +442,7 @@ class ProgramScheduleMailTest extends TestCase
             $this->assertStringContainsString('الأربعاء 10 مارس 2027، من 18:00 إلى 20:00 — بتوقيت هولندا', $body);
             $this->assertStringContainsString('انضم من صفحة البرنامج في EMC', $body);
             $this->assertStringContainsString('https://app.emc.test/programs/'.$c->slug, $body);
-            $this->assertStringContainsString('عرض التفاصيل', $body);
+            $this->assertStringContainsString('فتح صفحة الورشة', $body);
             $this->assertStringContainsString('إضافة إلى التقويم', $body);
             $this->assertStringContainsString('calendar.google.com/calendar/render', $body);
             $this->assertStringContainsString('/api/calendar/programs/'.$c->id.'/occurrences/', $body);
@@ -557,7 +558,9 @@ class ProgramScheduleMailTest extends TestCase
         $this->assertSame($mail->envelope()->subject, $restored->envelope()->subject);
         $attachments = $restored->attachments();
         $this->assertCount(1, $attachments);
-        $this->assertSame('emc-program-'.$c->id.'.ics', $attachments[0]->as);
+        $this->assertSame(\App\Services\ProgramMailBuilder::calendarFileName($c), $attachments[0]->as);
+        $this->assertStringEndsWith('.ics', $attachments[0]->as);
+        $this->assertStringNotContainsString('emc-program-', $attachments[0]->as, 'the file is named after the program');
     }
 
     public function test_every_program_message_type_is_recorded_in_the_ledger_and_the_notification_log(): void

@@ -16,6 +16,26 @@ final class ProgramLinks
         return rtrim((string) (config('program_journey.frontend_url') ?: config('app.frontend_url') ?: 'http://localhost'), '/');
     }
 
+    /**
+     * The public catalog page of a course (`/courses/{slug}`), on the SPA origin every catalog link already used (app.frontend_url).
+     * The slug is percent-encoded: it may be Arabic (a readable program slug), and a raw one breaks a payment redirect or a mail link.
+     *
+     * @param  array<string, scalar>  $query
+     */
+    public static function coursePageUrl(Course $course, array $query = []): string
+    {
+        return self::coursePageUrlForSlug((string) $course->slug, $query);
+    }
+
+    /** @param  array<string, scalar>  $query */
+    public static function coursePageUrlForSlug(string $slug, array $query = []): string
+    {
+        $base = rtrim((string) config('app.frontend_url', config('app.url')), '/');
+        $url  = $base.'/courses'.($slug !== '' ? '/'.rawurlencode($slug) : '');
+
+        return $query === [] ? $url : $url.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
     public static function programUrl(Course $course): string
     {
         return self::frontendUrl().'/programs/'.rawurlencode((string) $course->slug);

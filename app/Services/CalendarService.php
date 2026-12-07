@@ -129,7 +129,7 @@ class CalendarService
             'action'  => 'TEMPLATE',
             'text'    => $this->programSummary($course, $occurrence),
             'dates'   => $this->formatIcsDate($occurrence->starts_at).'/'.$this->formatIcsDate($occurrence->ends_at),
-            'details' => $this->programDescription($course, $occurrence, $instructorName, false),
+            'details' => $this->googleDetails($course, $occurrence, $instructorName),
         ];
         $venue = ProgramMailBuilder::venue($course);
         if ($venue !== null) {
@@ -151,7 +151,7 @@ class CalendarService
             'DTSTART:'.$this->formatIcsDate($occurrence->starts_at),
             'DTEND:'.$this->formatIcsDate($occurrence->ends_at),
             'SUMMARY:'.$this->escapeText(($cancelled ? 'ملغى: ' : '').$this->programSummary($course, $occurrence)),
-            'DESCRIPTION:'.$this->programDescription($course, $occurrence, $instructorName, true),
+            'DESCRIPTION:'.$this->escapeText($this->programDescription($course, $occurrence, $instructorName)),
             'URL:'.ProgramMailBuilder::linkFor($course, $occurrence),
             'STATUS:'.($cancelled ? 'CANCELLED' : 'CONFIRMED'),
             'TRANSP:'.($cancelled ? 'TRANSPARENT' : 'OPAQUE'),
@@ -165,28 +165,106 @@ class CalendarService
         return $lines;
     }
 
-    private function programSummary(Course $course, ProgramOccurrence $occurrence): string
+    /** The event title (SUMMARY / Google `text`): «ورشة · {title}», «دورة · {title} — {meeting}». Not direction-wrapped. */
+    public function programSummary(Course $course, ProgramOccurrence $occurrence): string
     {
-        $title = (string) $course->title;
-        if (ProgramMailBuilder::kind($course) === 'workshop') {
-            return $title;
-        }
+        $title = trim((string) $course->title);
+        $kind  = ProgramMailBuilder::kind($course);
+        $label = ProgramMailBuilder::kindLabel($kind);
+        $named = ProgramMailBuilder::startsWithLabel($title, $label) ? $title : $label.' · '.$title;
 
-        return $title.' — '.(trim((string) $occurrence->title) !== '' ? $occurrence->title : 'اللقاء '.$occurrence->sequence);
+        return $kind === 'workshop' ? $named : $named.' — '.$this->meetingName($occurrence);
     }
 
-    /** The DESCRIPTION value. `$escaped` = ready for an ICS line (escaped line breaks), otherwise plain text with real newlines. */
-    private function programDescription(Course $course, ProgramOccurrence $occurrence, ?string $instructorName, bool $escaped): string
+    /** The ICS DESCRIPTION, as plain text with real line breaks (escaped by the caller). */
+    public function programDescription(Course $course, ProgramOccurrence $occurrence, ?string $instructorName = null): string
     {
-        $parts = ['البرنامج: '.$course->title];
-        if ($instructorName !== null && trim($instructorName) !== '') {
-            $parts[] = 'المدرّب: '.$instructorName;
+        return $this->renderDescription($this->programDescriptionLines($course, $occurrence, $instructorName), false);
+    }
+
+    /**
+     * The Google Calendar `details`: the same lines as the .ics, with the first line an HTML link to the EMC page (Google renders it;
+     * checked live) and the plain URL still on the last line, so it works where the HTML is stripped. The ONE place to change the
+     * Google format.
+     */
+    public function googleDetails(Course $course, ProgramOccurrence $occurrence, ?string $instructorName = null): string
+    {
+        return $this->renderDescription($this->programDescriptionLines($course, $occurrence, $instructorName), true);
+    }
+
+    /**
+     * The description, line by line (empty values already left out):
+     *   ورشة التسويق الرقمي / اللقاء — … / المدرّب — … / طريقة التقديم — … / المكان — … / (blank) / what to do / the EMC URL
+     *
+     * @return array{heading: string, details: list<string>, action: string, url: string}
+     */
+    private function programDescriptionLines(Course $course, ProgramOccurrence $occurrence, ?string $instructorName): array
+    {
+        $kind    = ProgramMailBuilder::kind($course);
+        $mode    = ProgramMailBuilder::mode($course);
+        $venue   = ProgramMailBuilder::venue($course);
+        $details = [];
+
+        if ($kind === 'course') {
+            $details[] = 'اللقاء — '.$this->meetingName($occurrence);
         }
-        $parts[] = 'صفحة البرنامج في EMC: '.ProgramMailBuilder::linkFor($course, $occurrence);
+        if ($instructorName !== null && trim($instructorName) !== '') {
+            $details[] = 'المدرّب — '.trim($instructorName);
+        }
+        $details[] = 'طريقة التقديم — '.ProgramMailBuilder::deliveryLabel($mode);
+        if ($venue !== null) {
+            $details[] = 'المكان — '.$venue;
+        }
 
-        $text = implode("\n", $parts);
+        $page   = $kind === 'workshop' ? 'صفحة الورشة' : 'صفحة اللقاء';
+        $action = $mode === 'offline'
+            ? 'افتح '.$page.' في EMC لتفاصيل الحضور.'
+            : 'افتح '.$page.' في EMC، ثم اضغط «انضم الآن» عند إتاحة الدخول.';
 
-        return $escaped ? $this->escapeText($text) : $text;
+        return [
+            'heading' => ProgramMailBuilder::heading($course),
+            'details' => $details,
+            'action'  => $action,
+            'url'     => ProgramMailBuilder::linkFor($course, $occurrence),
+        ];
+    }
+
+    /** RLE … PDF around one line: lays an Arabic line out right to left inside a left-to-right box. */
+    public const RTL_OPEN = "\u{202B}";
+
+    public const RTL_CLOSE = "\u{202C}";
+
+    /**
+     * Join the lines. Every Arabic text line is wrapped in RLE (U+202B) … PDF (U+202C): Google's description box is left to right and
+     * scrambles a line that mixes Arabic and Latin (checked live); the wrap makes each line read right to left. The same text goes in
+     * the .ics. The bare URL line and the blank line are never wrapped.
+     *
+     * `$html` (Google): Google renders the details as HTML, so EVERY value is HTML-escaped (title, meeting title, instructor, venue,
+     * instruction, URL: all of them can carry text an admin typed) and only the heading becomes a link, built here from the escaped
+     * URL and name. Plain (.ics): the text as is; the caller applies the RFC 5545 escaping.
+     *
+     * @param  array{heading: string, details: list<string>, action: string, url: string}  $parts
+     */
+    private function renderDescription(array $parts, bool $html): string
+    {
+        $esc = $html ? fn (string $s) => htmlspecialchars($s, ENT_QUOTES | ENT_HTML5, 'UTF-8') : fn (string $s) => $s;
+        $rtl = fn (string $line) => self::RTL_OPEN.$line.self::RTL_CLOSE;
+
+        $lines = [$rtl($html ? '<a href="'.$esc($parts['url']).'">'.$esc($parts['heading']).'</a>' : $parts['heading'])];
+        foreach ($parts['details'] as $line) {
+            $lines[] = $rtl($esc($line));
+        }
+        $lines[] = '';
+        $lines[] = $rtl($esc($parts['action']));
+        $lines[] = $esc($parts['url']);
+
+        return implode("\n", $lines);
+    }
+
+    /** The meeting's own title, else «اللقاء {n}». */
+    private function meetingName(ProgramOccurrence $occurrence): string
+    {
+        return trim((string) $occurrence->title) !== '' ? trim((string) $occurrence->title) : 'اللقاء '.$occurrence->sequence;
     }
 
     /** RFC 5545 TEXT escaping (backslash first, then semicolon, comma and line breaks). */

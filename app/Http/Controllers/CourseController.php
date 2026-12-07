@@ -7,7 +7,7 @@ use App\Models\Course;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
-use Illuminate\Support\Str;
+use App\Support\ProgramSlug;
 
 class CourseController extends Controller
 {
@@ -64,19 +64,22 @@ class CourseController extends Controller
 
     public function show(string $slug): JsonResponse
     {
-        $course = Course::with(['instructor.user', 'features', 'track'])
+        // the current slug, or an old one kept as an alias (a link sent before a rename); the same public filters apply either way
+        $resolved = ProgramSlug::resolve($slug, fn ($q) => $q->with(['instructor.user', 'features', 'track'])
             ->withCount('registrations')
             ->withSeatsTaken()
-            ->where('slug', $slug)
             ->whereIn('status', ['published', 'active'])
             ->financeApprovedForPublic()
-            ->publiclyVisible()
-            ->firstOrFail();
+            ->publiclyVisible());
+        abort_if($resolved === null, 404);
+        [$course, $viaAlias] = $resolved;
 
         return (new CourseResource($course))
             ->additional([
-                'success' => true,
-                'message' => 'Course retrieved successfully',
+                'success'        => true,
+                'message'        => 'Course retrieved successfully',
+                'canonical_slug' => $course->slug,
+                'via_alias'      => $viaAlias,
             ])
             ->response();
     }
@@ -113,7 +116,7 @@ class CourseController extends Controller
             'whatsapp_community_url' => ['nullable', 'string', 'starts_with:https://chat.whatsapp.com/'],
         ]);
 
-        $validated['slug']       = $this->uniqueSlug($validated['title']);
+        $validated['slug']       = ProgramSlug::unique(ProgramSlug::fromTitle($validated['title']));
         $validated['price']      = $validated['type'] === 'free' ? 0 : ($validated['price'] ?? 0);
         $validated['status']     = $validated['status'] ?? 'draft';
         $validated['created_by'] = $request->user()->id;
@@ -179,10 +182,20 @@ class CourseController extends Controller
             'features'          => 'nullable|array',
             'features.*'        => 'string|max:255',
             'whatsapp_community_url' => ['nullable', 'string', 'starts_with:https://chat.whatsapp.com/'],
+            'slug'              => 'sometimes|nullable|string|max:255',
         ]);
 
-        if (isset($validated['title']) && ! isset($validated['slug'])) {
-            $validated['slug'] = $this->uniqueSlug($validated['title'], $course->id);
+        // a title change never changes the link (links already sent must keep working); only an explicit slug does, normalized the
+        // program way, and the old one is kept as an alias by the Course model
+        unset($validated['slug']);
+        if ($request->filled('slug') && is_string($request->input('slug'))) {
+            $slug = ProgramSlug::normalizeInput((string) $request->input('slug'));
+            if ($slug !== '' && $slug !== $course->slug) {
+                if (ProgramSlug::isTaken($slug, $course->id)) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['slug' => 'هذا الرابط مستخدم لبرنامج آخر.']);
+                }
+                $validated['slug'] = $slug;
+            }
         }
 
         if (isset($validated['type'])) {
@@ -213,23 +226,5 @@ class CourseController extends Controller
         $course->delete();
 
         return response()->json(['success' => true, 'message' => 'Course deleted successfully']);
-    }
-
-    private function uniqueSlug(string $title, ?int $ignoreId = null): string
-    {
-        $base  = Str::slug($title);
-        $slug  = $base;
-        $count = 1;
-
-        while (
-            Course::query()
-                ->when($ignoreId, fn ($q) => $q->where('id', '!=', $ignoreId))
-                ->where('slug', $slug)
-                ->exists()
-        ) {
-            $slug = $base . '-' . $count++;
-        }
-
-        return $slug;
     }
 }

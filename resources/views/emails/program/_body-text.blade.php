@@ -4,6 +4,9 @@
 {!! $d['greeting'] !!}
 
 {!! $d['intro'] !!}
+
+{!! $d['buttons']['details_label'] ?? 'فتح صفحة البرنامج' !!} «{!! $d['title'] !!}»:
+{!! $d['buttons']['details_url'] !!}
 @if (! empty($d['changes']))
 
 ما الذي تغيّر؟
@@ -53,9 +56,6 @@
 
 {!! $d['fallback_note'] !!}
 @endif
-
-عرض التفاصيل:
-{!! $d['buttons']['details_url'] !!}
 @if ($d['buttons']['google_url'] || $d['buttons']['ics_url'])
 
 إضافة إلى التقويم:
