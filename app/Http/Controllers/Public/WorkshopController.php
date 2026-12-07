@@ -13,7 +13,7 @@ use Illuminate\Support\Facades\Auth;
 /**
  * Public workshop listing and detail endpoints.
  *
- * Source of truth: courses with program_type = 'workshop' and status = 'published'.
+ * Source of truth: published courses listed as workshops (Course::scopeListedAsWorkshop: one-session programs + legacy program_type 'workshop').
  * The separate Workshop scheduling model is not the public catalog — it tracks
  * specific sessions/occurrences. The course record is what users browse and register for.
  */
@@ -26,7 +26,7 @@ class WorkshopController extends Controller
         $query = Course::with(['instructor.user'])
             ->withCount('registrations')
             ->withSeatsTaken()
-            ->where('program_type', 'workshop')
+            ->listedAsWorkshop()
             ->where('status', 'published')
             ->financeApprovedForPublic();
 
@@ -96,7 +96,7 @@ class WorkshopController extends Controller
         $resolved = \App\Support\ProgramSlug::resolve($slug, fn ($q) => $q->with(['instructor.user', 'features'])
             ->withCount('registrations')
             ->withSeatsTaken()
-            ->where('program_type', 'workshop')
+            ->listedAsWorkshop()
             ->where('status', 'published')
             ->financeApprovedForPublic());
         abort_if($resolved === null, 404);

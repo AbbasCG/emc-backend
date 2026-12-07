@@ -400,6 +400,30 @@ class Course extends Model
         });
     }
 
+    /**
+     * Listed on the public /workshops page (and NOT on /courses): a one-session program (the same rule as CourseDisplay::isOneSession,
+     * which is how the program form saves a workshop: program_type 'one_session' + session_format 'workshop_single_session') or a
+     * legacy row with program_type 'workshop'. Every column is COALESCEd so the negation (scopeNotListedAsWorkshop) keeps NULL rows.
+     */
+    public function scopeListedAsWorkshop($query)
+    {
+        return $query->where(fn ($q) => self::workshopListingCondition($q));
+    }
+
+    /** Everything scopeListedAsWorkshop leaves out: what the public /courses catalog lists. */
+    public function scopeNotListedAsWorkshop($query)
+    {
+        return $query->whereNot(fn ($q) => self::workshopListingCondition($q));
+    }
+
+    private static function workshopListingCondition($q): void
+    {
+        $q->whereRaw("LOWER(TRIM(COALESCE(courses.program_type, ''))) IN ('workshop', 'one_session', 'workshop_one_session')")
+            ->orWhereRaw("LOWER(TRIM(COALESCE(courses.session_format, ''))) IN ('workshop_single_session', 'workshop_one_session')")
+            ->orWhereRaw("LOWER(COALESCE(courses.session_format, '')) LIKE '%one_session%'")
+            ->orWhereRaw("COALESCE(courses.session_format, '') LIKE ?", ['%لقاء واحد%']);
+    }
+
     /** Defense in depth: paid catalog entries are public only after finance approval. */
     public function scopeFinanceApprovedForPublic($query)
     {
