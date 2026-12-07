@@ -27,8 +27,19 @@ class WorkshopController extends Controller
             ->withCount('registrations')
             ->withSeatsTaken()
             ->listedAsWorkshop()
-            ->where('status', 'published')
+            // the same public visibility as the /courses catalog these one-session workshops moved from: the legacy 'active' status,
+            // registration open (or already ended), and not inside a published learning path (only reachable through the path page)
+            ->whereIn('status', ['published', 'active'])
+            ->where(fn ($q) => $q->whereNull('registration_open')
+                ->orWhere('registration_open', true)
+                ->orWhere(fn ($ended) => $ended->whereNotNull('end_date')->whereDate('end_date', '<', now())))
+            ->publiclyVisible()
             ->financeApprovedForPublic();
+
+        // Finance manual payments: only the legacy program_type 'workshop' rows (its purchasable is the separate workshops table)
+        if ($request->query('program_type') === 'workshop') {
+            $query->where('program_type', 'workshop');
+        }
 
         // Search across title, short_description, description
         if ($request->filled('search')) {
@@ -98,6 +109,7 @@ class WorkshopController extends Controller
             ->withSeatsTaken()
             ->listedAsWorkshop()
             ->where('status', 'published')
+            ->publiclyVisible()
             ->financeApprovedForPublic());
         abort_if($resolved === null, 404);
         [$course, $viaAlias] = $resolved;
